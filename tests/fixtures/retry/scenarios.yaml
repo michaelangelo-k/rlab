@@ -1,0 +1,13 @@
+scenarios:
+  - name: slowdown
+    duration: 8s
+    workload:
+      - { journey: submit, rps: 100 }
+    journeys:
+      - entry: checkout.submit
+        alias: submit
+        calls: [{target: gateway.reserve}]
+      - entry: gateway.reserve
+        calls: [{target: stock.hold}]
+    events:
+      - { at: 0ms, duration: 1s, target: stock, extra_ms: 2900 }

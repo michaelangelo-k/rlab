@@ -1,0 +1,13 @@
+scenarios:
+  - name: sale
+    duration: 1s
+    workload:
+      - { journey: browse, rps: 24000, duration: 100ms }
+      - { journey: price, rps: 1000, start: 30ms }
+    journeys:
+      - entry: search.find
+        alias: browse
+        calls: [{target: catalog.read}]
+      - entry: checkout.price
+        alias: price
+        calls: [{target: catalog.read}]

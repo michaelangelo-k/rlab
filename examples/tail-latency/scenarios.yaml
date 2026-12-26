@@ -1,0 +1,58 @@
+scenarios:
+  - name: feed
+    duration: 6s
+    seed: 42
+    workload:
+      - {journey: read, rps: 10000, deadline_ms: 300}
+    journeys:
+      - entry: feed.page
+        alias: read
+        calls:
+          - {id: p00, target: shard_00.candidates}
+          - {id: p01, target: shard_01.candidates}
+          - {id: p02, target: shard_02.candidates}
+          - {id: p03, target: shard_03.candidates}
+          - {id: p04, target: shard_04.candidates}
+          - {id: p05, target: shard_05.candidates}
+          - {id: p06, target: shard_06.candidates}
+          - {id: p07, target: shard_07.candidates}
+          - {id: p08, target: shard_08.candidates}
+          - {id: p09, target: shard_09.candidates}
+          - {id: p10, target: shard_10.candidates}
+          - {id: p11, target: shard_11.candidates}
+          - {id: p12, target: shard_12.candidates}
+          - {id: p13, target: shard_13.candidates}
+          - {id: p14, target: shard_14.candidates}
+          - {id: p15, target: shard_15.candidates}
+          - {id: p16, target: shard_16.candidates}
+          - {id: p17, target: shard_17.candidates}
+          - {id: p18, target: shard_18.candidates}
+          - {id: p19, target: shard_19.candidates}
+          - {id: p20, target: shard_20.candidates}
+          - {id: p21, target: shard_21.candidates}
+          - {id: p22, target: shard_22.candidates}
+          - {id: p23, target: shard_23.candidates}
+          - {id: p24, target: shard_24.candidates}
+          - {id: p25, target: shard_25.candidates}
+          - {id: p26, target: shard_26.candidates}
+          - {id: p27, target: shard_27.candidates}
+          - {id: p28, target: shard_28.candidates}
+          - {id: p29, target: shard_29.candidates}
+          - {id: p30, target: shard_30.candidates}
+          - {id: p31, target: shard_31.candidates}
+          - target: profiles.get
+          - target: preferences.read
+          - target: privacy.check
+          - target: locale.select
+          # Metadata can load independently. Ranking waits for all 32 shards.
+          - target: ranker.score
+            id: rank
+            after: [p00, p01, p02, p03, p04, p05, p06, p07,
+              p08, p09, p10, p11, p12, p13, p14, p15,
+              p16, p17, p18, p19, p20, p21, p22, p23,
+              p24, p25, p26, p27, p28, p29, p30, p31]
+          - {target: media.thumbnail, after: [rank]}
+          - {target: badges.resolve, after: [rank]}
+          - {target: links.embed, after: [rank]}
+          - {target: translations.fill, after: [rank]}
+          - {target: authors.describe, after: [rank]}

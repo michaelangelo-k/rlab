@@ -1,0 +1,803 @@
+actors:
+  - type: service
+    name: sync
+    replicas: 20
+    workers: 192
+    routes:
+      - {endpoint_name: open, protocol: http1, local_work_ms: 3}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 50
+        cancel_ms: 70
+        pool: {size: 180}
+        balance: least_loaded
+        retry: {max_attempts: 2, initial_delay_ms: 2}
+      - {target: channels, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: threads, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: presence, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: workspaces, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: preferences, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: messages
+    replicas: 8
+    workers: 128
+    routes:
+      - {endpoint_name: post, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: content, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: quotas, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: dedupe, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: retention, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: links, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: directory
+    replicas: 4
+    workers: 560
+    # Only membership does local work. The other routes wait on their own dependencies.
+    routes:
+      - {endpoint_name: members, protocol: http1, local_work_ms: 9}
+      - {endpoint_name: can_post, protocol: http1, local_work_ms: 0}
+      - {endpoint_name: profile, protocol: http1, local_work_ms: 0}
+    connections:
+      - {target: permissions, protocol: http1, timeout_ms: 45, pool: {size: 96}}
+      - {target: identity, protocol: http1, timeout_ms: 45, pool: {size: 96}}
+  - type: service
+    name: channels
+    replicas: 8
+    workers: 96
+    routes:
+      - {endpoint_name: recent, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: threads
+    replicas: 8
+    workers: 96
+    routes:
+      - {endpoint_name: unread, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: presence
+    replicas: 8
+    workers: 96
+    routes:
+      - {endpoint_name: online, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: workspaces
+    replicas: 8
+    workers: 96
+    routes:
+      - {endpoint_name: info, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: preferences
+    replicas: 8
+    workers: 96
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: content
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: sanitize, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: quotas
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: allow, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: dedupe
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: retention
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: policy, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: links
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: scan, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: permissions
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 8}
+  - type: service
+    name: identity
+    replicas: 5
+    workers: 96
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: search
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: query, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: lexicon, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: index, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: snippets, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: relevance, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: highlights, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: suggestions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: lexicon
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: expand, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: index
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: match, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: snippets
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: extract, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: relevance
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: score, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: highlights
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: render, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: suggestions
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: complete, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: notifications
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: unread, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: mentions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: reactions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: device, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: reminders, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: filters, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: unread
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: count, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: mentions
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: reactions
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: device
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: status, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: reminders
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: fetch, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: filters
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: files
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: ownership, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: antivirus, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: metadata, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: attachments, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: signing, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: storage, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: ownership
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: antivirus
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: result, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: metadata
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: attachments
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: signing
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: url, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: storage
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: locate, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: calls
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: join, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: rooms, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: regions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: microphone, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: participants, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: lobby, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: conferencing, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: rooms
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: details, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: regions
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: nearest, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: microphone
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: policy, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: participants
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: lobby
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: admit, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: conferencing
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: token, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: previews
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: fetcher, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: cards, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: thumbnails, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: reputation, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: trust, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: bookmarks, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: fetcher
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: fetch, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: cards
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: render, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: thumbnails
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: load, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: reputation
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: score, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: trust
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: bookmarks
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: lookup, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: sessions
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: login, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: tokens, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: users, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: compliance, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: challenges, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: geofence, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: names, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: tokens
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: verify, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: users
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: preferences, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: compliance
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: challenges
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: status, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: geofence
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: check, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: names
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: resolve, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: media
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: create, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: limits, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: scanner, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: buckets, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: signatures, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: folders, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: versions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: limits
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: upload, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: scanner
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: submit, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: buckets
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: select, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: signatures
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: create, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: folders
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: ensure, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: versions
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: next, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: plans
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: status, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: invoices, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: licenses, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: trials, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: planscatalog, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: entitlements, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: credits, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: invoices
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: licenses
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: count, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: trials
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: active, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: planscatalog
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: entitlements
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: resolve, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: credits
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: balance, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: teams
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: view, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: memberships, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: invites, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: groups, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: guests, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: owners, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: aliases, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: memberships
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: invites
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: groups
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: guests
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: count, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: owners
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: aliases
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: lookup, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: settings
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: page, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: themes, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: languages, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: announcements, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: shortcuts, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: privacy, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: integrations, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: themes
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: load, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: languages
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: announcements
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: shortcuts
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: privacy
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: integrations
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: activity
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: timeline, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: edits, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: uploads, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: events, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: mentions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: summaries, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: priorities, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: edits
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: uploads
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: events
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: recent, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: summaries
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: load, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: priorities
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: sort, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: canvas
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: blocks, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: comments, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: history, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: collaborators, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: cursors, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: drafts, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: blocks
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: fetch, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: comments
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: history
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: recent, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: collaborators
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: cursors
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: drafts
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: read, protocol: http1, local_work_ms: 2}
+  - type: service
+    name: marketplace
+    replicas: 4
+    workers: 80
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 90
+        pool: {size: 96}
+      - {target: apps, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: manifests, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: categories, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: icons, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: reviews, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+      - {target: updates, protocol: http1, timeout_ms: 90, pool: {size: 96}}
+  - type: service
+    name: apps
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: installed, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: manifests
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: categories
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: rank, protocol: http1, local_work_ms: 5}
+  - type: service
+    name: icons
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: get, protocol: http1, local_work_ms: 3}
+  - type: service
+    name: reviews
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: latest, protocol: http1, local_work_ms: 4}
+  - type: service
+    name: updates
+    replicas: 3
+    workers: 64
+    routes:
+      - {endpoint_name: list, protocol: http1, local_work_ms: 3}

@@ -1,0 +1,8 @@
+database_pools_fit_capacity: true
+database_connection_utilization: 95%
+connection_pool_utilization: 100%
+worker_utilization: { threshold: 100%, sustained_for: 1s }
+queue_utilization: { threshold: 100%, sustained_for: 1s }
+retry_budget_fits_deadline: true
+connection_acquisition_fits_timeout: true
+latency_below_timeout: true

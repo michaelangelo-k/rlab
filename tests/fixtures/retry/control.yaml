@@ -1,0 +1,27 @@
+actors:
+  - type: service
+    name: checkout
+    workers: 1000
+    routes:
+      - {endpoint_name: submit, protocol: http1, local_work_ms: 2}
+    connections:
+      - target: gateway
+        protocol: http1
+        timeout_ms: 5000
+        pool: {size: 1000}
+  - type: service
+    name: gateway
+    workers: 1000
+    routes:
+      - {endpoint_name: reserve, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: stock
+        protocol: http1
+        timeout_ms: 4500
+        retry: {max_attempts: 1}
+        pool: {size: 1000}
+  - type: service
+    name: stock
+    workers: 1000
+    routes:
+      - {endpoint_name: hold, protocol: http1, local_work_ms: 1200}

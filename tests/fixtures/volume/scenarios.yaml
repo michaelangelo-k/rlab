@@ -1,0 +1,26 @@
+scenarios:
+  - name: peak_traffic
+    duration: 60s
+    seed: 42
+    workload:
+      - { journey: homepage, rps: 10000 }
+    journeys:
+      - entry: A.homepage
+        alias: homepage
+        calls:
+          - target: B.get_profile
+          - target: B.get_preferences
+          - target: C.get_inventory
+          - target: D.get_pricing
+      - entry: B.get_profile
+        calls: [{target: shared_db.read, count: 2}]
+      - entry: B.get_preferences
+        calls: [{target: shared_db.read, count: 2}]
+      - entry: C.get_inventory
+        calls: [{target: shared_db.read, count: 2}]
+      - entry: D.get_pricing
+        calls:
+          - { target: shared_db.read, count: 2 }
+          - target: E.get_exchange_rate
+      - entry: E.get_exchange_rate
+        calls: [{target: private_db.read, count: 2}]

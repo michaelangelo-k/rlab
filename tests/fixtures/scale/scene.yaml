@@ -1,0 +1,30 @@
+actors:
+  - type: service
+    name: search
+    replicas: 12
+    workers: 48
+    queue: {capacity: 1500}
+    routes:
+      - {endpoint_name: find, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: catalog
+        protocol: postgres_simple
+        timeout_ms: 100
+        pool: {size: 50}
+  - type: service
+    name: checkout
+    workers: 64
+    routes:
+      - {endpoint_name: price, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: catalog
+        protocol: postgres_simple
+        timeout_ms: 100
+        pool: {size: 64}
+
+  - type: postgres
+    name: catalog
+    max_connections: 400
+    workers: 400
+    operations:
+      - {operation_name: read, protocol: postgres_simple, local_work_ms: 20}

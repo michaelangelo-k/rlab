@@ -1,0 +1,28 @@
+actors:
+  - type: service
+    name: search
+    workers: 1200
+    routes:
+      - {endpoint_name: typeahead, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: catalog
+        protocol: http1
+        timeout_ms: 100
+        cancel_ms: 100
+        pool: {size: 1200}
+  - type: service
+    name: checkout
+    workers: 200
+    routes:
+      - {endpoint_name: submit, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: catalog
+        protocol: http1
+        timeout_ms: 50
+        pool: {size: 200}
+  - type: service
+    name: catalog
+    workers: 1000
+    routes:
+      - {endpoint_name: suggest, protocol: http1, local_work_ms: 250}
+      - {endpoint_name: price, protocol: http1, local_work_ms: 10}

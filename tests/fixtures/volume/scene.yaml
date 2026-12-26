@@ -1,0 +1,58 @@
+actors:
+  - type: service
+    name: A
+    replicas: 12
+    workers: 128
+    routes:
+      - {endpoint_name: homepage, protocol: http1, local_work_ms: 1}
+    connections:
+      - {target: B, protocol: http1, timeout_ms: 100, pool: {size: 128}}
+      - {target: C, protocol: http1, timeout_ms: 100, pool: {size: 128}}
+      - {target: D, protocol: http1, timeout_ms: 100, pool: {size: 128}}
+  - type: service
+    name: B
+    replicas: 24
+    workers: 128
+    routes:
+      - {endpoint_name: get_profile, protocol: http1, local_work_ms: 1}
+      - {endpoint_name: get_preferences, protocol: http1, local_work_ms: 1}
+    connections:
+      - {target: shared_db, protocol: postgres_simple, timeout_ms: 20, pool: {size: 128}}
+  - type: service
+    name: C
+    replicas: 16
+    workers: 128
+    routes:
+      - {endpoint_name: get_inventory, protocol: http1, local_work_ms: 1}
+    connections:
+      - {target: shared_db, protocol: postgres_simple, timeout_ms: 20, pool: {size: 128}}
+  - type: service
+    name: D
+    replicas: 12
+    workers: 128
+    routes:
+      - {endpoint_name: get_pricing, protocol: http1, local_work_ms: 1}
+    connections:
+      - {target: shared_db, protocol: postgres_simple, timeout_ms: 20, pool: {size: 128}}
+      - {target: E, protocol: http1, timeout_ms: 50, pool: {size: 128}}
+  - type: service
+    name: E
+    replicas: 8
+    workers: 128
+    routes:
+      - {endpoint_name: get_exchange_rate, protocol: http1, local_work_ms: 1}
+    connections:
+      - {target: private_db, protocol: postgres_simple, timeout_ms: 20, pool: {size: 128}}
+
+  - type: postgres
+    name: shared_db
+    max_connections: 6656
+    workers: 512
+    operations:
+      - {operation_name: read, protocol: postgres_simple, local_work_ms: 2}
+  - type: postgres
+    name: private_db
+    max_connections: 1024
+    workers: 128
+    operations:
+      - {operation_name: read, protocol: postgres_simple, local_work_ms: 2}

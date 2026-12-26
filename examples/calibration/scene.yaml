@@ -1,0 +1,16 @@
+actors:
+  - type: service
+    name: api
+    workers: 240
+    routes:
+      - {endpoint_name: get, protocol: http1, latency_ms: 100}
+    connections:
+      - target: data
+        protocol: http1
+        timeout_ms: 105
+        pool: {size: 200}
+  - type: service
+    name: data
+    workers: 200
+    routes:
+      - {endpoint_name: read, protocol: http1, latency_ms: 80}

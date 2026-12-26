@@ -1,0 +1,11 @@
+invariants:
+  - name: messages_post_availability
+    target: messages.post
+    metric: success_rate
+    window: 1s
+    min: 99.9%
+  - name: sync_open_availability
+    target: sync.open
+    metric: success_rate
+    window: 1s
+    min: 99.9%

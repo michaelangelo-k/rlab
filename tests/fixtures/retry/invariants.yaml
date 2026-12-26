@@ -1,0 +1,6 @@
+invariants:
+  - name: checkout_availability
+    target: checkout.submit
+    metric: success_rate
+    window: 8s
+    min: 99.9%

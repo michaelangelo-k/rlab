@@ -1,0 +1,29 @@
+actors:
+  - type: service
+    name: reports
+    replicas: 12
+    workers: 50
+    routes:
+      - {endpoint_name: export, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: orders
+        protocol: postgres_simple
+        timeout_ms: 100
+        pool: {size: 50, min_size: 30}
+  - type: service
+    name: checkout
+    workers: 200
+    routes:
+      - {endpoint_name: submit, protocol: http1, local_work_ms: 1}
+    connections:
+      - target: orders
+        protocol: postgres_simple
+        timeout_ms: 100
+        pool: {size: 200}
+
+  - type: postgres
+    name: orders
+    max_connections: 400
+    workers: 400
+    operations:
+      - {operation_name: insert, protocol: postgres_simple, local_work_ms: 20}

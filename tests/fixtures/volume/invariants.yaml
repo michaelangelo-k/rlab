@@ -1,0 +1,7 @@
+invariants:
+  - name: complete_all_pages
+    target: A.homepage
+    metric: success_rate
+    window: 60s
+    min: 100%
+    min_samples: 600000

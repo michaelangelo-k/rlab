@@ -1,0 +1,10 @@
+scenarios:
+  - name: homepage
+    duration: 10s
+    seed: 42
+    workload:
+      - { journey: render, rps: 10000 }
+    journeys:
+      - entry: home.page
+        alias: render
+        calls: [{target: offers.get}, {target: stock.get}, {target: reviews.get}, {target: profile.get}]

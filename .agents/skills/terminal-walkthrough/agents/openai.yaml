@@ -1,0 +1,4 @@
+interface:
+  display_name: "Terminal Walkthrough"
+  short_description: "Record an rlab experiment in a real terminal"
+  default_prompt: "Use $terminal-walkthrough to draw a request journey, explain a proposed change, run the experiment and test a control."

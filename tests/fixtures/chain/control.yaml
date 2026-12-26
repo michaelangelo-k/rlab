@@ -1,0 +1,12 @@
+scenarios:
+  - name: promotion
+    duration: 1s
+    workload:
+      - { journey: checkout.submit, rps: 10000, deadline_ms: 100 }
+    journeys:
+      - entry: checkout.submit
+        calls:
+          - target: pricing.quote
+          - target: payments.authorize
+    events:
+      - { target: pricing, at: 400ms, duration: 200ms, extra_ms: 40 }

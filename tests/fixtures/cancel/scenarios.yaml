@@ -1,0 +1,11 @@
+scenarios:
+  - name: burst
+    duration: 2100ms
+    workload:
+      - { journey: search.typeahead, rps: 10000, duration: 100ms }
+      - { journey: checkout.submit, rps: 5000, start: 100ms }
+    journeys:
+      - entry: search.typeahead
+        calls: [{target: catalog.suggest}]
+      - entry: checkout.submit
+        calls: [{target: catalog.price}]
