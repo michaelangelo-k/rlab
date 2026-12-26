@@ -1,0 +1,16 @@
+/* Time-aligned service activity and selected-service evidence. */
+#page.system {
+  --ink:#192334;--muted:#607084;--line:#e0e5eb;--indigo:#414ac5;--teal:#007f78;--alarm:#d64d31;
+  --service:134px;--peers:58px;--calls:119px;--right:102px;
+  --columns:var(--service) var(--peers) minmax(0,1fr) var(--calls) var(--right);
+  background:white;color:var(--ink);width:100%;height:calc(100dvh - var(--bar));display:flex;flex-direction:column;
+  min-height:460px;margin:0;padding:0;font-size:13px;
+}
+dialog.sys-list {width:min(540px,94vw);font-size:14px;max-height:80dvh;padding:23px}
+.sys-list h2 {font-size:19px;display:flex;align-items:center;justify-content:space-between;margin:0 0 12px}
+.sys-list :is(h2,article) {font-size:15px}
+.sys-list h1 {font-size:22px}
+.sys-list section {margin:0}
+.sys-list article {padding:0}
+.sys-list>button {float:right}
+.sys-list input,.sys-list>div>button {width:100%;text-align:left;margin-bottom:6px;white-space:normal;overflow-wrap:anywhere}

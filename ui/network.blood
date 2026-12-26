@@ -1,0 +1,165 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Network {
+    title: str
+    study: bool
+    observed: bool
+    bins: Vec<u64>
+    alerts: Vec<u64>
+}
+
+pub fn network(s: Network) -> str {
+    let h = "<div class='net-stage'><div class='net-tools'>"
+    if s.study {
+        h.push("<div class='net-switch'><button data-mode='sample' aria-pressed='${s.observed}'>Observed</button><button data-mode='model' aria-pressed='${!s.observed}'>Simulation</button></div><button id='method'>Source</button>")
+    } else {
+        h.push("<b>${esc(s.title)}</b>")
+    }
+    h.push("<span id='net-count' aria-live='polite'></span>")
+    if s.observed {
+        h.push("<div class='net-criteria'><label>Min calls<input type='number' id='net-min' min='1' max='1000000000' step='1' aria-label='Minimum calls per link'></label>
+        <button id='net-slow' aria-pressed='false' title='Keep links with at least one call lasting 100 ms or longer'>Any ≥100 ms</button></div>")
+    }
+    if !s.observed {
+        h.push("<div class='layers' aria-label='Highlight on map'><button data-layer='all' aria-pressed='true'>Traffic</button><button data-layer='queue'>Queues</button><button data-layer='pools'>Pools</button><button data-layer='failed'>Failures</button></div>")
+    }
+    h.push("</div>
+    <div id='request-bar' hidden></div>
+    <div class='net-map'>
+      <canvas tabindex='0' aria-label='Directed service graph. Drag or use arrow keys to pan. Plus and minus zoom. Use the service index to select a service and follow a link.'></canvas>")
+    if !s.observed {
+        h.push("<canvas aria-hidden='true' id='pressure-layer'></canvas><canvas aria-hidden='true' id='traffic-layer'></canvas>")
+    }
+    h.push("<div id='request-tree' hidden></div><div id='net-rail'></div><div id='net-tip' hidden></div>
+      <div class='net-legend'><span id='net-key'></span><button id='net-help' aria-label='How to read the graph' title='How to read the graph'>?</button></div>
+      <div class='net-zoom'><button id='net-less' aria-label='Zoom out'>−</button><button id='net-fit' title='Fit graph' aria-label='Fit graph'></button><button id='net-more' aria-label='Zoom in'>+</button>
+      <button id='net-full' title='Expand graph' aria-label='Expand graph' aria-pressed='false'><svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'><path d='M2 6V2H6 M10 2H14V6 M2 10V14H6 M10 14H14V10'/></svg></button></div>
+      <button id='net-reset' hidden>Clear filters ×</button>
+    </div>")
+    if s.observed {
+        h.push("<div class='net-time main-wave'>
+        <div><b>Sampled calls <span>Drag to select a time range</span></b><button id='net-window' title='Reset time range'></button></div>
+        <div id='net-brush' class='pulse' role='slider' aria-label='Call start time in seconds. Drag to select a range or use arrow keys for one second.' tabindex='0' aria-valuemin='0' aria-valuemax='179'>${stripe(s.bins,s.alerts,false)}<i hidden></i><output hidden></output>
+        <div class='net-scale'><span>0s</span><span>30s</span><span>60s</span><span>90s</span><span>120s</span><span>150s</span><span>180s</span></div></div></div>")
+    }
+    h.push("<div id='rack'><div id='loading-motion' role='status'>Reading recorded intervals…</div></div></div><aside class='net-side' aria-label='Graph inspector'>
+    <div class='net-search'><svg width='17' height='17' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'><circle cx='6.5' cy='6.5' r='5'/><path d='M10 10l4 4'/></svg>
+    <input type='search' aria-label='Find a service' placeholder='Find a service' autocomplete='off' spellcheck='false'><kbd>/</kbd></div>
+    <div id='net-panel'></div><div id='investigation' hidden></div></aside>")
+    h
+}
+
+@derive(std.Json)
+pub struct Inspector {
+    view: str
+    observed: bool
+    title: str
+    actor: str
+    target: str
+    city: str
+    actor_label: str
+    target_label: str
+    note: str
+    back: str
+    stats: Vec<Item>
+    tabs: Vec<Item>
+    active: str
+    actions: bool
+    reverse: bool
+}
+
+pub fn inspector(s: Inspector) -> str {
+    let h = "<div class='net-summary'>"
+    if !s.back.is_empty() {
+        h.push("<button id='net-home' aria-label='Return to service index' title='Return to service index'>×</button><button id='net-back'>← ${esc(s.back)}</button>")
+    }
+    if !s.city.is_empty() { h.push("<div class='net-city'>${esc(s.city)}</div>") }
+    if s.view=="edge" || s.view=="path" {
+        h.push("<div class='net-endpoints'><button data-node='${esc(s.actor)}'>${esc(s.actor_label)}</button><span>→</span><button data-node='${esc(s.target)}'>${esc(s.target_label)}</button>")
+        if s.reverse {
+            h.push("<button id='net-reverse' aria-label='Reverse direction' title='Reverse direction'>⇄</button>")
+        }
+        h.push("</div>")
+    } else {
+        h.push("<h2>${esc(s.title)}</h2>")
+    }
+    if !s.note.is_empty() { h.push("<p>${esc(s.note)}</p>") }
+    if s.stats.len()>0 {
+        h.push("<div class='net-stats'>")
+        for r in s.stats {
+            let cls = if r.bad { " class='alert'" } else { "" }
+            h.push("<div><span>${esc(r.label)}</span><b$cls>${esc(r.value)}</b></div>")
+        }
+        h.push("</div>")
+    }
+    if !s.observed { h.push("<div id='snapshot'></div>") }
+    if s.view=="node" {
+        h.push("<div class='net-actions'><select id='net-depth' aria-label='Neighborhood depth'><option value='0'>Full graph</option><option value='1'>1 hop</option><option value='2'>2 hops</option></select>
+        <select id='net-dir' aria-label='Neighborhood direction'><option value='both'>Both ways</option><option value='in'>Callers</option><option value='out'>Callees</option></select>
+        <button id='net-path'>Find path</button></div>")
+    }
+    if s.actions {
+        h.push("<div class='net-jump'><button id='net-metrics'>Telemetry ↗</button>")
+        if !s.observed { h.push("<button id='net-capacity'>Capacity ↗</button>") }
+        h.push("<button data-do='edit' data-value='${esc(s.actor)}'>Edit service ↗</button></div>")
+    }
+    h.push("</div>")
+    if s.tabs.len()>0 {
+        h.push("<div class='net-tabs'>")
+        for t in s.tabs {
+            h.push("<button data-tab='${esc(t.id)}' aria-pressed='${s.active==t.id}'>${esc(t.label)}</button>")
+        }
+        h.push("</div>")
+    }
+    h.push("<div id='net-grid'></div>")
+    h
+}
+
+@derive(std.Json)
+pub struct NetworkRow {
+    id: str
+    label: str
+    sub: str
+    qty: str
+    metric: str
+    color: u32
+    strength: u32
+    alert: bool
+}
+@derive(std.Json)
+pub struct NetworkRows {
+    action: str
+    label: str
+    qty: str
+    metric: str
+    empty: str
+    more: str
+    rows: Vec<NetworkRow>
+}
+
+pub fn network_rows(s: NetworkRows) -> str {
+    let h = "<div class='net-cols'><span>${esc(s.label)}</span><span>${esc(s.qty)}</span><span>${esc(s.metric)}</span></div><div class='net-scroll'>"
+    if s.rows.len()==0 { h.push(empty(s.empty)) }
+    for r in s.rows {
+        let cls = if r.alert { " class='alert'" } else { "" }
+        let start = if s.action.is_empty() { "<div class='net-row'>" } else { "<button class='net-row' data-${esc(s.action)}='${esc(r.id)}'>" }
+        h.push(start)
+        if r.strength>0 { h.push("<svg aria-hidden='true' preserveAspectRatio='none' viewBox='0 0 100 1'><rect width='${r.strength}' height='1'/></svg>") }
+        h.push("<b>")
+        if r.color>0 { h.push("<i class='group-${r.color}'></i>") }
+        h.push("${esc(r.label)}")
+        if !r.sub.is_empty() { h.push("<span>${esc(r.sub)}</span>") }
+        h.push("</b><span>${esc(r.qty)}</span><span$cls>${esc(r.metric)}</span>")
+        h.push(if s.action.is_empty() { "</div>" } else { "</button>" })
+    }
+    if !s.more.is_empty() { h.push("<button id='net-next'>${esc(s.more)}</button>") }
+    h.push("</div>")
+    h
+}
+
+test "graph inspector escapes user labels and routes" {
+    let h = network_rows(NetworkRows{action:"node",label:"Actor",qty:"",metric:"",empty:"",more:"",rows:[NetworkRow{id:"a'b",label:"<name>",sub:"",qty:"1",metric:"2",color:1,strength:50,alert:false}]})
+    assert h.contains("&lt;name&gt;")
+    assert h.contains("data-node='a&#39;b'")
+}

@@ -1,0 +1,161 @@
+namespace studio
+
+// Keys are paths into the draft. The host resolves them only against the
+// current version, after input from the previous control is committed.
+@derive(std.Json)
+pub struct Control {
+    key: str
+    label: str
+    kind: str
+    value: str
+    placeholder: str
+    help: str
+    advanced: bool
+    choices: Vec<Item>
+}
+
+@derive(std.Json)
+pub struct Panel {
+    title: str
+    subtitle: str
+    parent: str
+    controls: Vec<Control>
+    advanced: bool
+    removable: bool
+    ordered: bool
+}
+
+priv fn control(f: Control) -> str {
+    let name = esc(f.label)
+    let key = esc(f.key)
+    let value = esc(f.value)
+    let hint = esc(f.placeholder)
+    let h = ""
+    if f.kind=="list" {
+        h.push("<div class='collection'><div><b>$name</b><button aria-label='Add $name' data-op='add' data-k='$key'>+ Add</button></div>")
+        for r in f.choices {
+            h.push("<button data-op='open' data-k='$key' data-n='${esc(r.id)}'><span>${esc(r.label)}</span> <small>${esc(r.note)}</small> ›</button>")
+        }
+        h.push("</div>")
+    } else if f.kind=="object" {
+        h.push("<button class='subobject' data-op='open' data-k='$key'><b>$name</b><span>$hint</span> $value</button>")
+    } else if f.kind=="multi" {
+        h.push("<fieldset><legend>$name</legend>")
+        if f.choices.is_empty() { h.push("<span>$hint</span>") }
+        for r in f.choices {
+            let yes = if r.bad { " checked" } else { "" }
+            h.push("<label><input data-field='$key' type='checkbox' value='${esc(r.id)}'$yes> ${esc(r.label)}</label>")
+        }
+        h.push("</fieldset>")
+    } else {
+        h.push("<label class='formline'><span>$name</span>")
+        if f.kind=="switch" || f.kind=="choice" {
+            h.push("<select data-field='$key' aria-label='$name'>${options(f.choices,f.value)}</select>")
+        } else {
+            let mode = if f.kind=="int" { " inputmode='numeric'" } else { "" }
+            h.push("<input aria-label='$name' data-field='$key' value='$value' placeholder='$hint' autocomplete='off' $mode>")
+        }
+        h.push("</label>")
+    }
+    if !f.help.is_empty() { h.push("<p class='explain'>${esc(f.help)}</p>") }
+    h
+}
+
+pub fn panel(p: Panel) -> str {
+    let h = ""
+    if !p.parent.is_empty() {
+        h.push("<button class='parent' data-op='parent'>← ${esc(p.parent)}</button>")
+    }
+    h.push("<h2>${esc(p.title)}</h2><p>${esc(p.subtitle)}</p>")
+    let advanced = ""
+    for f in p.controls {
+        if f.advanced { advanced.push(control(f)) } else { h.push(control(f)) }
+    }
+    if !advanced.is_empty() {
+        let open = if p.advanced { " open" } else { "" }
+        h.push("<details$open><summary>Advanced</summary>$advanced</details>")
+    }
+    if p.removable {
+        h.push("<div class='edits'>")
+        if p.ordered {
+            h.push("<button data-op='up' aria-label='Move earlier'>↑</button><button data-op='down' aria-label='Move later'>↓</button>")
+        }
+        h.push("<button class='push' data-op='remove'>Remove</button></div>")
+    }
+    h
+}
+
+@derive(std.Json)
+pub struct Workbench {
+    examples: Vec<Item>
+    active: str
+    source: str
+}
+
+pub fn workbench(w: Workbench) -> str {
+    let h = "<header class='editbar'><button class='brand' data-op='exit' aria-label='Return to recording'>${mark()}RLab</button>
+    <select id='examples' aria-label='Starting model'>${options(w.examples,w.source)}</select>
+    <div class='buildmodes'>"
+    for m in ["Scene","Scenarios","Invariants","Source"] {
+        let flag = if w.active==m { " aria-current='page'" } else { "" }
+        h.push("<button data-op='mode' data-k='$m'$flag>$m</button>")
+    }
+    h.push("</div><button class='push ghost' data-op='exit'>Back</button>
+    <button class='primary' data-op='prepare'>Run…</button></header>
+    <main class='work'><div id='canvas'><div id='actions'></div><div id='board'></div></div><aside id='properties'></aside>
+    <footer><button data-op='undo' title='Undo (⌘ Z)' aria-label='Undo'>↶</button><button data-op='redo' title='Redo (⇧ ⌘ Z)' aria-label='Redo'>↷</button>
+    <button data-op='validate'>Validate</button><span id='feedback' role='status'></span><button class='push' data-op='save'>Export model ↓</button></footer></main>")
+    h
+}
+
+@derive(std.Json)
+pub struct Lane {
+    name: str
+    index: u64
+    action: str
+    from: u64
+    width: u64
+    caption: str
+    value: str
+    selected: bool
+}
+
+@derive(std.Json)
+pub struct Board {
+    mode: str
+    title: str
+    subtitle: str
+    duration: str
+    lanes: Vec<Lane>
+}
+
+pub fn board(b: Board) -> str {
+    let h = "<div class='paper'><h1>${esc(b.title)}</h1><p>${esc(b.subtitle)}</p>"
+    let last = ""
+    for l in b.lanes {
+        let key = esc(l.action)
+        if last!=key {
+            let times = if key=="workload" || key=="events" { "<div><span>0 ms</span><span>${esc(b.duration)}</span></div>" } else { "" }
+            h.push("<div class='lanehead'><small>$key</small>$times</div>")
+            last = key.clone()
+        }
+        let selected = if l.selected { " selected" } else { "" }
+        h.push("<button class='lane$selected' data-op='pick' data-k='$key' data-n='${l.index}'><b>${esc(l.name)}</b>")
+        if key=="workload" || key=="events" {
+            h.push("<svg class='duration' aria-label='Drag to set the interval' viewBox='0 0 1000 18' preserveAspectRatio='none'><rect x='${l.from}' width='${l.width}' height='18' rx='4'/></svg>")
+        }
+        h.push("<span>${esc(l.caption)}</span><strong>${esc(l.value)}</strong></button>")
+    }
+    if b.mode=="Invariants" {
+        h.push("<details><summary>Built-in checks · always on</summary><p>RLab checks database and pool capacity, worker and queue saturation, retry budgets, acquisition timeouts and expired calls. Your rules apply alongside these checks.</p></details>")
+    } else if last=="events" || last=="workload" {
+        h.push("<p class='edgehint'>Drag on a traffic or event bar to set its interval. Overlapping streams add traffic.</p>")
+    }
+    h.push("</div>")
+    h
+}
+
+test "model input cannot close an editor control" {
+    let f = Control {key:"name",label:"Name",kind:"text",value:"' x='y",placeholder:"",help:"",advanced:false,choices:[]}
+    assert control(f).contains("value='&#39; x=&#39;y'")
+}

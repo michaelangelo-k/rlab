@@ -180,6 +180,16 @@ impl World<'_> {
         let Some(req) = self.k.jobs.take(id) else {
             return;
         };
+        // A detached receiver can outlive its caller-visible outcome.
+        // Finish a traced operation only when the arena releases its slot.
+        if let Some(t) = self
+            .obs
+            .as_mut()
+            .and_then(|o| o.trace.as_mut())
+            .filter(|t| t.root == req.root)
+        {
+            t.finish();
+        }
         if let Some(probe) = &mut self.probe
             && let Some(measurement) = &self.m.routes[req.route].measurement
         {

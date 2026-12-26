@@ -1,0 +1,111 @@
+namespace studio
+
+@derive(std.Json)
+pub struct ImpactTab {
+    id: str
+    label: str
+    count: u64
+    current: bool
+}
+
+@derive(std.Json)
+pub struct ImpactItem {
+    name: str
+    distance: str
+    selected: bool
+}
+
+@derive(std.Json)
+pub struct ImpactHop {
+    name: str
+    note: str
+    more: str
+    summary: str
+    failed: bool
+    current: bool
+}
+
+@derive(std.Json)
+pub struct Impact {
+    route: str
+    summary: str
+    tabs: Vec<ImpactTab>
+    query: str
+    items: Vec<ImpactItem>
+    prev: bool
+    next: bool
+    range: str
+    hops: Vec<ImpactHop>
+    paths: str
+    multiple: bool
+}
+
+priv fn impact_hop(hop: ImpactHop) -> str {
+    let name = esc(hop.name)
+    let fail = if hop.failed { " ip-bad" } else { "" }
+    let h = "<div class='ip-hop'><div class='ip-track' aria-hidden='true'></div>"
+    if hop.current {
+        h.push("<strong title='$name'>$name</strong>")
+    } else {
+        h.push("<button type='button' data-center='$name' title='Focus $name' aria-label='Focus $name'>$name</button>")
+    }
+    h.push("<details class='ip-note'><summary>${esc(hop.note)}</summary><span>${esc(hop.more)}</span></details><span class='ip-total$fail'>${esc(hop.summary)}</span></div>")
+    h
+}
+
+pub fn impact_view(x: Impact) -> str {
+    let h = "<div class='impact'><div class='ip-head'><strong>${esc(x.route)}</strong><span>Recorded · ${esc(x.summary)}</span></div>"
+    h.push("<div class='ip-bar'><div class='ip-tabs' role='group' aria-label='Route relationships'>")
+    for t in x.tabs {
+        let pressed = if t.current { "true" } else { "false" }
+        h.push("<button type='button' data-mode='${esc(t.id)}' aria-pressed='$pressed'>${esc(t.label)} <b>${num(t.count)}</b></button>")
+    }
+    h.push("</div><select aria-label='Route relationships'>")
+    for t in x.tabs {
+        let selected = if t.current { " selected" } else { "" }
+        h.push("<option value='${esc(t.id)}'$selected>${esc(t.label)} · ${num(t.count)}</option>")
+    }
+    h.push("</select></div><div class='ip-body'><div class='ip-source'><div class='ip-search'><input type='search' aria-label='Filter related routes' placeholder='Filter routes' value='${esc(x.query)}'></div>")
+    h.push("<div class='ip-list' role='group' aria-label='Related routes'>")
+    for item in x.items {
+        let picked = if item.selected { "true" } else { "false" }
+        let name = esc(item.name)
+        h.push("<button type='button' data-pick='$name' aria-pressed='$picked' title='$name · shortest connection'><b>$name</b><span>${esc(item.distance)}</span></button>")
+    }
+    if x.items.is_empty() {
+        let msg = if x.query.is_empty() { "No routes in this direction." } else { "No matching routes." }
+        h.push("<div class='ip-muted'>$msg</div>")
+    }
+    h.push("</div>")
+    if x.prev || x.next {
+        h.push("<div class='ip-pager'>")
+        if x.prev { h.push("<button type='button' data-page='-1' aria-label='Previous routes'>←</button>") }
+        h.push("<span>${esc(x.range)}</span>")
+        if x.next { h.push("<button type='button' data-page='1' aria-label='More routes'>→</button>") }
+        h.push("</div>")
+    }
+    h.push("</div><div class='ip-path'>")
+    if !x.hops.is_empty() {
+        h.push("<div class='ip-caption'><b aria-live='polite'>Possible path ${esc(x.paths)}</b>")
+        if x.multiple {
+            h.push("<button type='button' data-path='-1' aria-label='Previous path'>←</button><button type='button' data-path='1' aria-label='Next path'>→</button>")
+        }
+        h.push("<span>Failed / attempts</span></div><div class='ip-walk'>")
+        for hop in x.hops { h.push(impact_hop(hop)) }
+        h.push("</div>")
+    } else {
+        h.push("<div class='ip-muted'>Try another direction or clear the route filter.</div>")
+    }
+    h.push("</div></div><div class='ip-foot'>Counts cover all paths in this run. Select a route to refocus.</div></div>")
+    h
+}
+
+test "impact hop escapes both navigation and measurement labels" {
+    let hop = ImpactHop {name: "a'b.<c>", note:"<&>", more:"'a'", summary:"0 / 3", failed:false, current:false}
+    let h = impact_hop(hop)
+    assert h.contains("data-center='a&#39;b.&lt;c&gt;'")
+    assert h.contains("&lt;&amp;&gt;")
+    assert h.contains("<span>&#39;a&#39;</span>")
+    hop.current = true
+    assert !impact_hop(hop).contains("data-center=")
+}

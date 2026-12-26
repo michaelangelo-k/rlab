@@ -1,0 +1,155 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Browser {
+    query: str
+    caption: str
+    selected: str
+    action: str
+    items: Vec<Item>
+    model: Model
+}
+
+pub fn browser(b: Browser) -> str {
+    let h = "<div class='split'><div><input id='filter' type='search' aria-label='${esc(b.caption)}' placeholder='${esc(b.caption)}' value='${esc(b.query)}'>"
+    for r in b.items {
+        let html = row(r, b.action)
+        if r.id == b.selected { h.push(html.replace("class='item", "aria-current='true' class='item active")) }
+        else { h.push(html) }
+    }
+    if b.items.is_empty() { h.push(empty("No matches.")) }
+    h.push("</div>${sheet(detail(b.model))}</div>")
+    h
+}
+
+@derive(std.Json)
+pub struct Violation {
+    name: str
+    evidence: str
+    occurrences: u64
+    first_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Findings {
+    requests: u64
+    failed_requests: u64
+    violations: Vec<Violation>
+    insufficient: Vec<str>
+    inapplicable: Vec<str>
+    routes: Vec<Item>
+    events: Vec<Event>
+    offset: u64
+    next: Option<u64>
+}
+
+pub fn findings(f: Findings) -> str {
+    let title = "${num(f.failed_requests)} of ${num(f.requests)} requests failed"
+    let intro = if f.insufficient.is_empty() { "External replies across the full run. Each downstream attempt is counted separately below." } else { "Insufficient evidence for some checks. Inspect the missing observations below." }
+    let h = "<article class='failures'><h1>$title</h1><p>$intro</p><details><summary>Failed checks · ${num(f.violations.len())}</summary>"
+    for v in f.violations {
+        let count = if v.occurrences == 1 { "1 occurrence" } else { "${num(v.occurrences)} occurrences" }
+        let time = if v.first_ms is .Some(t) { "${num(t)} ms" } else { "Configuration" }
+        let id = v.name.clone()
+        h.push(row(Item {id, label: v.name.replace("_"," "), note: "${v.evidence}\n$count · ${v.name}", value: time, bad: true}, "finding"))
+    }
+    if f.violations.is_empty() { h.push(empty("No violations reported.")) }
+    for reason in f.insufficient { h.push("<p>Insufficient · ${esc(reason)}</p>") }
+    for reason in f.inapplicable { h.push("<p>Inapplicable · ${esc(reason)}</p>") }
+    h.push("</details>")
+    if !f.routes.is_empty() { h.push("<details><summary>Routes with failures · ${num(f.routes.len())}</summary>")
+        for r in f.routes { h.push(row(r,"route")) }
+        h.push("</details>") }
+
+    h.push("<section><h3>Failure events · chronological order</h3>")
+    h.push("<div class='row'>")
+    if f.offset > 0 { h.push(link(Link { action: "offset", value: "${f.offset-50}", label: "← Previous", cls: "" })) }
+    if f.next is .Some(n) { h.push(link(Link { action: "offset", value: "$n", label: "Next →", cls: "push" })) }
+    h.push("</div>")
+    for e in f.events {
+        let root = if e.root is .Some(request) { "$request" } else { "" }
+        h.push(row(Item {id: "${e.tick_ms}:${e.target}:$root", label: e.target, note: if root.is_empty() { "${e.kind} × ${num(e.count)}" } else { "${e.kind} · Request #$root" }, value: "${num(e.tick_ms)} ms", bad: false}, "event"))
+    }
+    if f.events.is_empty() { h.push(empty("No events recorded for this selection.")) }
+    h.push("</section></article>")
+    h
+}
+
+@derive(std.Json)
+pub struct Stream {
+    route: str
+    min_rps: u64
+    max_rps: u64
+    start_ms: u64
+    end_ms: u64
+    deadline_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Scenario {
+    name: str
+    duration: u64
+    seed: str
+    streams: Vec<Stream>
+    calls: Vec<Item>
+    route: str
+}
+
+pub fn scenario(s: Scenario) -> str {
+    let h = "<article class='scenario'><h1>${esc(s.name)}</h1><p>${num(s.duration)} ms of load · Seed ${esc(s.seed)} · Overlapping streams add traffic.</p>"
+    h.push("<div class='row journey-name'><h2>${esc(s.route)}</h2>")
+    h.push(link(Link { action:"route", value:s.route.clone(), label:"Dependencies ↗", cls:"push" }))
+    h.push(link(Link { action:"service", value:s.route.split(".")[0].clone(), label:"Service ↗", cls:"" }))
+    h.push("</div>")
+    if s.calls.is_empty() { h.push(empty("No calls from this route.")) }
+    else { h.push(section(Section {title:"Calls in declaration order",action:"journey",rows:s.calls.clone()})) }
+    h.push("<section><h3>Offered traffic · ${num(s.streams.len())} streams</h3>")
+    h.push("<div class='scale'><span>Journey</span><div><span>0 ms</span><span>${num(s.duration/2)} ms</span><span>${num(s.duration)} ms</span></div><span>Rate</span></div>")
+    for w in s.streams {
+        let x = w.start_ms*1000/s.duration
+        let width = (w.end_ms-w.start_ms)*1000/s.duration
+        let rate = if w.min_rps == w.max_rps { num(w.max_rps) } else { "${num(w.min_rps)}–${num(w.max_rps)}" }
+        let deadline = if w.deadline_ms is .Some(d) { "${num(d)} ms deadline" } else { "No caller deadline" }
+        let highlight = if s.route == w.route { " active" } else { "" }
+        h.push("<button class='item stream$highlight' data-do='journey' data-value='${esc(w.route)}'><span class='copy'><b>${esc(w.route)}</b><span>${num(w.start_ms)}–${num(w.end_ms)} ms · $deadline</span></span><svg viewBox='0 0 1000 16' preserveAspectRatio='none'><rect x='$x' width='$width' height='16'/></svg><span class='datum'>$rate req/s</span></button>")
+    }
+    if s.streams.is_empty() { h.push(empty("No matching traffic.")) }
+    h.push("</section></article>")
+    h
+}
+
+@derive(std.Json)
+pub struct Neighbors {
+    name: str
+    callers: Vec<str>
+    targets: Vec<str>
+    replicas: u64
+}
+
+pub fn neighbors(n: Neighbors) -> str {
+    let count = if n.callers.len()>n.targets.len() { n.callers.len() } else { n.targets.len() }
+    if count==0 { return empty("No declared connections.") }
+    let rows = if count > 5 { 5u64 } else { count }
+    let height = rows*40+48
+    let mid = 28+rows*20
+    let h = "<div class='topology'><svg viewBox='0 0 760 $height' aria-label='Connections for ${esc(n.name)}' role='group'>"
+    for side in 0..2u64 {
+        let list = if side==0 { n.callers[..] } else { n.targets[..] }
+        let title = if side==0 { "Callers" } else { "Dependencies" }
+        let x = if side==0 { 14u64 } else { 565u64 }
+        let length = if list.len()>5 { 5u64 } else { list.len() }
+        h.push("<text class='muted' x='$x' y='16'>$title · ${list.len()}</text>")
+        for j in 0..length {
+            let y = mid+j*40-(length-1)*20
+            let label = esc(list[j])
+            let path = if side==0 { "M194 $y C244 $y 225 $mid 284 $mid" } else { "M476 $mid C536 $mid 515 $y 565 $y" }
+            let edge = if side==0 { 284u64 } else { 565u64 }
+            let tip = if side==0 { mid } else { y }
+            h.push("<g role='button' tabindex='0' aria-label='Inspect $label' data-do='service' data-value='$label'><path d='$path'/><path d='M${edge-6} ${tip-4}l6 4 -6 4'/><rect x='$x' y='${y-15}' width='180' height='30' rx='5'/><text x='${x+90}' y='${y+5}' text-anchor='middle'>$label</text></g>")
+        }
+    }
+    h.push("<rect class='core' x='284' y='${mid-24}' width='192' height='48' rx='7'/><text text-anchor='middle' x='380' y='${mid+5}'>${esc(n.name)} · ${n.replicas}×</text></svg>")
+    if count > 5 { h.push("<span>First five connections per side. All connections are listed below.</span>") }
+    h.push("</div>")
+    h
+}

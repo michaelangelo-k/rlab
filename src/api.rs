@@ -140,6 +140,7 @@ impl Session {
             | "recording.describe"
             | "metrics.query"
             | "events.query"
+            | "request.inspect"
             | "invariants.results"
             | "simulation.inspect"
             | "experiments.compare" => {
@@ -192,6 +193,7 @@ impl Session {
                     }
                     "metrics.query" => ok(query::series(r, &decode(p)?)?),
                     "events.query" => ok(query::events(r, &decode(p)?)?),
+                    "request.inspect" => ok(query::inspect_request(r, decode(p)?, |t| c.tick(t))?),
                     "invariants.results" => {
                         done(&p)?;
                         ok(json!(r.report()?.findings))

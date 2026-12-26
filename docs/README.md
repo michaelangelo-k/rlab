@@ -11,6 +11,8 @@ those three chapters form one executable model.
 
 | Question | Where to start |
 | --- | --- |
+| How do I size a service from a production trace? | [Alibaba trace study](manual/trace-study.md) |
+| How do I replay a failure in the browser? | [RLab Studio](manual/studio.md) |
 | How should I describe measured response times? | [Timing inputs](manual/scene.md#distributions), [latency curves](architecture/curves.md) and [calibration](architecture/calibration.md) |
 | Which command should I run and which exit codes matter? | [CLI manual](manual/cli.md) |
 | Could a different replica count break a shared dependency? | [Plan and explore deployments](manual/exploration.md) |

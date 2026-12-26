@@ -775,3 +775,13 @@ A checkpoint at the requested tick therefore requires one transition.
 For example, inspecting 2673 ms from the 2000 ms checkpoint evaluates
 674 frames. It skips 2,000 frames of a direct replay. At an invalid
 tick there is no frame to return.
+
+A [request inspection](../reference/api.md#follow-a-failure) takes a
+recorded failure `(tick, target, kind, operation, root)`. For a grouped
+row the operation and root are those of its first member. Select the
+greatest checkpoint tick `c ≤ tick` whose last allocated serial in `S(c)`
+is less than `root`. Replay from `c` and retain the ordered events and
+launches of that root. For each launch project the operation serial,
+parent serial if present, and attempt number. Stop after the first tick
+by which the root has launched and all its operations have released.
+Reject missing evidence, exceeded bounds or an absent matching failure.

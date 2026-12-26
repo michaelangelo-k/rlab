@@ -96,9 +96,54 @@ session selection unchanged.
 | `recording.report` | None | The completed run's report array. |
 | `invariants.results` | None | Final checks including configuration and window decisions. |
 | `metrics.query` | `metric`, optional `service`, `replica`, `destination`, `protocol`, `route`, `status`, `from_ms`, `to_ms`, `bucket_ms` | [Points with label dimensions](metrics.md) and their source. |
-| `events.query` | Optional `kind`, `target`, `from_ms`, `to_ms`, `limit`, `offset` | [Event rows](metrics.md#event-rows) and next offset. |
+| `events.query` | Optional `kind`, `target`, `root`, `failures_only`, `from_ms`, `to_ms`, `limit`, `offset` | [Event rows](metrics.md#event-rows) and next offset. |
+| `request.inspect` | `tick_ms`, `target`, `kind`, `operation`, `root` from one failure row | [One replayed request](#follow-a-failure) with parent links, attempts and events. Requires replay or detailed mode. |
 | `simulation.inspect` | `at_ms` | The same frame document as `simulation.replay`. Requires a replay or detailed recording. |
 | `experiments.compare` | `other`, the second path | The [comparison](../manual/cli.md#test-a-change) of the two recordings. |
+
+Use `failures_only: true` to restrict `events.query` to failure outcomes,
+including cancellation, downstream errors, HTTP 4xx and 5xx responses and
+database connection refusals. It defaults to false. On a detailed recording,
+take the numeric `root` from an event and query again with that `root` alone
+to see the request's operations, including starts and successful outcomes.
+Grouped and metrics-only recordings reject the root filter. All filters
+apply together before the offset and limit. Keep the filters unchanged
+when following `next_offset`.
+
+### Follow a failure
+
+Select one row from `events.query` with `failures_only: true`. Copy its five
+identifying fields into `request.inspect`, omitting `count`. Use the same
+recording. The engine checks all five fields together and requires the
+failure to occur again during replay.
+
+For the [store example](#inspect-a-run), the fifth call supplies this
+failure. Send the next line to the same process.
+
+```jsonl
+{"jsonrpc":"2.0","id":7,"method":"request.inspect","params":{"tick_ms":1015,"target":"catalog.price","kind":"connection_limit","operation":153451,"root":153307}}
+```
+
+Checkout 153307 called `catalog.price` in operation 153451. The database
+refused the connection and checkout failed in the same millisecond.
+The response follows the first of four refusals.
+
+The reply describes the external request that contained the selected
+operation. The selected operation can fail even if the request eventually
+succeeds on a retry.
+
+| Field | Meaning |
+| --- | --- |
+| `group_count` | Number of failures in the original row. A grouped row identifies the first operation only. Several attempts from one caller can count toward this total. |
+| `requests` | Operations in launch order. Each has an `id`, a `parent` operation ID (null at ingress) and a one-based `attempt`. Retries get new IDs. |
+| `events` | Individual [event rows](metrics.md#event-rows) in execution order with `count: 1`. Join `operation` to `requests[].id`. A refusal can occur in the same tick as launch. |
+| `from_ms`, `to_ms` | Replay interval, from the restored checkpoint to the exclusive end of the last tick processed. Use event timestamps for the request's own timing. Detached work can outlive the caller's reply. |
+
+Inspection reads at most 64 checkpoints and runs at most 10,000 ticks,
+including the interval before the request starts. The result can contain
+up to 10,000 events. A missing checkpoint, an unmatched failure or a
+limit that prevents complete replay returns an error. Keep the original
+failure visible in that case.
 
 ## Read a report
 

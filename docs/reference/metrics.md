@@ -144,6 +144,13 @@ individual rows in execution order. Use `--limit` from 1 to 10,000
 (default 1,000). Pass the returned `next_offset` as `--offset` on an
 otherwise identical query until it becomes null.
 
+For a failure in replay or detailed mode, use
+[`request.inspect`](api.md#follow-a-failure) to follow the request
+identified by the row. For example, a group of four connection refusals
+supplies one operation ID. The returned trace follows that first refusal
+and its caller. The other three refusals may belong to different callers.
+Metrics-only mode lacks the checkpoints needed to reconstruct a request.
+
 ## Render outside the engine
 
 `--format csv` returns a flat table. `--format vega-lite` emits a

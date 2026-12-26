@@ -492,6 +492,16 @@ Omitting the expiry from one state changes who acquires the worker.
 [The CLI checks](../../tests/recordings.rs) compare reports across paths
 to catch such omissions within their tested scenarios.
 
+For [one request](specification.md#checkpoint-boundary), the root ID is
+the serial allocated at ingress. Allocation increases the serial even
+when a slot is reused. A smaller last serial at the checkpoint therefore
+places it before ingress. The same induction preserves all subsequent
+launches, parent links, attempts and releases. Filtering by root keeps
+their order. A later child or retry needs a live parent, so once the
+root has launched and no operation in its tree remains live, the trace
+is complete. A caller outcome alone cannot establish that condition
+because a detached receiver may still be running.
+
 ## Can an idle replica be omitted from sustained-pressure checks?
 
 Worker capacity is positive. At the end of settlement, a worker waiter

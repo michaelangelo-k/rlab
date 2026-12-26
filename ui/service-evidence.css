@@ -1,0 +1,14 @@
+.service-evidence {
+  flex:none;padding:7px var(--pad) 8px;border-block:1px solid var(--line);
+  color:var(--muted);font-size:12px;line-height:1.55;overflow-wrap:anywhere;
+}
+.service-evidence>div {display:flex;align-items:center;gap:0 10px;justify-content:space-between;flex-wrap:wrap}
+.service-evidence b {font-weight:550;color:var(--ink)}
+.service-evidence select {
+  flex:1;min-width:0;height:26px;margin:0;padding:0 5px;
+  color:var(--ink);font:12px var(--mono);border:1px solid var(--control);border-radius:4px;
+}
+.service-evidence button {color:var(--indigo);text-align:left;white-space:normal;min-height:25px}
+.service-evidence .first-loss {color:var(--red)}
+.service-evidence button:hover {text-decoration:underline;text-underline-offset:3px}
+#net-panel:has(.service-evidence:not([hidden])) .net-summary {max-height:calc(65% - 60px)}

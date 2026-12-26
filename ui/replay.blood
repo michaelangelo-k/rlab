@@ -1,0 +1,205 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Client {
+    name: str
+    replicas: u64
+    busy: u64
+    idle: u64
+    minimum: u64
+}
+
+@derive(std.Json)
+pub struct Event {
+    root: Option<u64>
+    tick_ms: u64
+    kind: str
+    target: str
+    count: u64
+}
+
+@derive(std.Json)
+pub struct Frame {
+    tick: u64
+    name: str
+    busy: u64
+    workers: u64
+    queued: u64
+    open: u64
+    refused: u64
+    limit: u64
+    clients: Vec<Client>
+    events: Vec<Event>
+    replicas: Vec<Replica>
+    requests: Vec<str>
+}
+
+priv fn use_grid(f: Frame) -> bool {
+    if f.limit == 0 || f.limit > 900 || f.clients.is_empty() || f.clients.len() > 2 || f.name.len() > 12 {
+        return false
+    }
+    let held: u64 = 0
+    for c in f.clients {
+        if c.replicas > 16 || c.name.len() > 13 { return false }
+        held += c.busy + c.idle
+    }
+    held == f.open
+}
+
+priv fn housing() -> str {
+    "<defs>
+    <linearGradient id='porcelain' x2='0.8' y2='1'><stop stop-color='#fff'/><stop offset='.46' stop-color='#fcfcff'/><stop offset='1' stop-color='#e0e1e9'/></linearGradient>
+    <linearGradient id='edge'><stop stop-color='#c2c3cc'/><stop offset='.02' stop-color='#e1e2e8'/><stop offset='.47' stop-color='#d5d6e0'/><stop offset='.50' stop-color='#c9cad7'/><stop offset='.53' stop-color='#aaabba'/><stop offset='.96' stop-color='#bfc0cc'/><stop offset='1' stop-color='#a7a9b5'/></linearGradient>
+    <linearGradient id='glass' x1='0' x2='.9' y2='.65'><stop stop-color='#ffffff'/><stop offset='.6' stop-color='#f9f9ff'/><stop offset='1' stop-color='#e3e5f1'/></linearGradient>
+    <radialGradient id='shadow'><stop stop-color='#292b4d' stop-opacity='.33'/><stop offset='.62' stop-color='#353955' stop-opacity='.10'/><stop offset='1' stop-color='#55597e' stop-opacity='0'/></radialGradient>
+    <g id='layer'>
+    <path d='M-79 0v5q0 3 6 6l64 32q9 4.5 18 0l64-32q6-3 6-6v-5' fill='url(#edge)' stroke='#9495a3' stroke-width='.6'/>
+    <path d='M-73 -5 L-9 -37 Q0 -41 9 -37 L73 -5 Q85 0 73 6 L9 38 Q0 42 -9 38 L-73 6 Q-85 0 -73 -5' fill='url(#porcelain)' stroke='#aeb0bc' stroke-width='.8'/>
+    <path d='M-61 14l9 4.5' stroke='currentColor' stroke-width='2.1' stroke-linecap='round'/>
+    <path d='M12 38L68 10' stroke='currentColor' opacity='.68' stroke-width='1.8'/>
+    </g>
+    <g id='seat'><path d='M-7 0v2.6l7 3.5 7-3.5V0' fill='currentColor' stroke='currentColor' stroke-linejoin='round'/><path d='M-7 0l7-3.5 7 3.5L0 3.5Z' fill='currentColor' stroke='currentColor' stroke-linejoin='round'/><path d='M-7 0l7-3.5 7 3.5L0 3.5Z' fill='white' opacity='.22'/><path d='M0 3.5l7-3.5v2.6L0 6Z' fill='#18174c' opacity='.27'/></g>
+    </defs>"
+}
+
+priv fn chip(c: Client, tier: u64) -> str {
+    let name = esc(c.name)
+    let held = c.busy + c.idle
+    let base = if tier==0 { 155u64 } else { 335u64 }
+    let y = if tier==0 { 113u64 } else { 321u64 }
+    let tint = if tier==0 { "violet" } else { "sea" }
+    let h = "<g class='component $tint' role='button' tabindex='0' aria-label='Inspect $name' data-do='inspect' data-value='$name'><title>$name · ${num(c.busy)} leased · ${num(c.idle)} idle</title>
+    <rect x='14' y='${y-65}' width='337' height='148' fill='transparent'/>
+    <ellipse cx='262' cy='${base+25}' rx='126' ry='52' fill='url(#shadow)'/>
+    <g class='lift'>"
+    for j in 0..c.replicas {
+        let v = base-j*7
+        h.push("<use href='#layer' x='254' y='$v'/>")
+    }
+    let top = base-(c.replicas-1)*7
+    h.push("<g transform='translate(254 $top) scale(1 .5) rotate(45)' fill='none' stroke='currentColor' stroke-width='3' opacity='.85'>")
+    for j in 0..3u64 {
+        h.push("<path d='M-18 ${j*9}h36' transform='translate(0 -9)' stroke-linecap='round'/>")
+    }
+    let copies = if c.minimum>0 { "${c.replicas} replicas · min ${c.minimum}" } else if c.replicas==1 { "1 replica" } else { "${c.replicas} replicas" }
+    h.push("</g></g><text x='27' y='${y-16}' class='name'>$name</text>
+    <text x='27' y='${y+9}' class='muted copies'>$copies</text>
+    <text x='27' y='${y+35}' class='amount'>${num(held)} sessions</text><text x='27' y='${y+60}' class='muted leases'>${num(c.busy)} leased · ${num(c.idle)} idle</text></g>")
+    h
+}
+
+pub fn diagram(f: Frame) -> str {
+    let name = esc(f.name)
+    let h = "<svg class='circuit' viewBox='0 0 1120 430' aria-label='Connections to $name' role='group'>${housing()}"
+    let count = f.clients.len()
+    for i in 0..count {
+        let tint = if i==0 { "violet" } else { "sea" }
+        let line = if i==0 { "M306 148 L383 185 Q402 194 421 185 L481 155 Q501 145 521 155 L615 202" } else { "M306 329 L373 295 Q391 286 410 295 L464 322 Q483 332 502 322 L626 260" }
+        h.push("<g class='$tint'><path class='cable' d='$line'/><path class='wire' d='$line'/><path class='flow' d='$line'/></g>")
+    }
+    for i in 0..count { h.push(chip(f.clients[i],i)) }
+    h.push("<g class='component' tabindex='0' role='button' aria-label='Inspect $name' data-do='inspect' data-value='$name'>
+    <ellipse cx='744' cy='271' rx='293' ry='128' fill='url(#shadow)'/>
+    <g class='lift'>
+    <g transform='translate(741 226) scale(2.62 2.62)' color='#545967'><use href='#layer'/></g>
+    <path d='M542 207v20l199 98 197-99v-20' fill='#616375'/>
+
+    <g transform='translate(741 210) scale(2.62 2.62)' color='#b6b7c3'><use href='#layer'/></g>
+    <path d='M741 117l186 93-186 93-186-93Z' fill='url(#glass)' stroke='#b6b7c3' stroke-width='1.3'/>")
+    let side = 1u64
+    while side * side < f.limit { side += 1 }
+    let gap = 180.0/side.to_f64()
+    let scale = if gap>35.0 { 3.8 } else { gap/9.0 }
+    let first = if count>0 { f.clients[0].busy+f.clients[0].idle } else { 0u64 }
+    for i in 0..f.limit {
+        let tint = if i >= f.open { "free" } else if i < first { "violet" } else { "sea" }
+        let idle = i<f.open && ((i<first && i>=f.clients[0].busy) || (i>=first && count>1 && i>=first+f.clients[1].busy))
+        let col = i%side
+        let r = i/side
+        let x = 741.0+col.to_f64()*gap-r.to_f64()*gap
+        let y = 116.0+(col+r+1).to_f64()*gap/2.0
+        if idle { tint.push(" idle") }
+        h.push("<use class='$tint' transform='translate($x $y) scale($scale)' href='#seat'/>")
+    }
+    h.push("</g><text class='name' x='969' y='182'>$name</text>
+    <text class='muted' x='969' y='207'>PostgreSQL</text>
+    <text class='amount' x='969' y='233'>${num(f.open)} / ${num(f.limit)} open</text><text x='969' y='259' class='muted'>${num(f.busy)} / ${num(f.workers)} workers</text></g>")
+    if f.refused > 0 {
+        h.push("<g class='trip' tabindex='0' role='button' aria-label='${f.refused} refused' data-do='events'><rect x='413' y='186' width='123' height='83' rx='7' fill='transparent'/><path d='M536 228h-35' stroke='currentColor'/>")
+        for i in 0..f.refused {
+            if i>=6 { break }
+            h.push("<path class='refused' d='M${537+5*i} ${218+4*i}l10 5'/>")
+        }
+        h.push("<text x='491' y='234' text-anchor='end' class='amount'>${num(f.refused)} refused</text></g>")
+    } else { h.push("<text x='491' y='234' text-anchor='end' class='muted'>0 refused</text>") }
+    h.push("</svg>")
+    h
+}
+test "full sessions are not refusals" {
+    let f = Frame { tick: 1014, name: "catalog", busy: 196, workers: 400, queued: 0, open: 400, refused: 0, limit: 400, clients: [], events: [], replicas: [], requests: [] }
+    assert diagram(f).contains("400 / 400 open")
+    assert diagram(f).contains("0 refused")
+    f.tick += 1
+    f.refused = 4
+    f.events.push(Event {root: .None, tick_ms: 1015, target: "catalog.price", kind: "connection_limit", count: 4})
+    f.events.push(Event {root: .None, tick_ms: 1015, target: "checkout.quote", kind: "downstream", count: 4})
+    assert diagram(f).contains("4 refused")
+}
+
+@derive(std.Json, Copy)
+pub struct Replica {
+    open: u64
+    busy: u64
+    workers: u64
+    queued: u64
+}
+
+priv fn capacity(f: Frame) -> str {
+    let name = esc(f.name)
+    let h = "<div class='resources'><h1>$name</h1><p>Workers at the end of ${num(f.tick)} ms</p>"
+    if f.limit > 0 { h.push(pair("Open sessions", "${num(f.open)} / ${num(f.limit)}"))
+        h.push(pair("Refused opens during this tick", num(f.refused)))
+    }
+    h.push("<div class='worker heading'><span>Replica</span><span>Utilization</span><span>Busy / limit</span><span>Queued</span></div>")
+    for i in 0..f.replicas.len() {
+        let r = f.replicas[i]
+        if f.limit > 0 { h.push(pair("Sessions · $name-$i", "${num(r.open)} / ${num(f.limit/f.replicas.len())}")) }
+        let extent = if r.workers > 0 && r.busy < r.workers { r.busy * 1000 / r.workers } else if r.busy > 0 { 1000u64 } else { 0u64 }
+        let tone = if r.queued > 0 { "alert" } else if extent == 1000 { "gold" } else { "mint" }
+        h.push("<div class='worker $tone'><b>$name-$i</b><svg viewBox='0 0 1000 20' preserveAspectRatio='none'><rect width='$extent' height='20'/></svg><span>${num(r.busy)} / ${num(r.workers)}</span><b>${num(r.queued)}</b></div>")
+    }
+    if !f.clients.is_empty() { h.push("<h3>Client pools</h3>") }
+    for c in f.clients {
+        h.push(row(Item {id: c.name.clone(), label: c.name, note: "", value: "${num(c.busy)} leased · ${num(c.idle)} idle", bad: false}, "service"))
+    }
+    h.push("</div>")
+    h
+}
+
+pub fn picture(f: Frame) -> str {
+    if !use_grid(f) { return capacity(f) }
+    let h = diagram(f)
+    h.push("<div class='phone-readout'>")
+    for c in f.clients {
+        h.push(pair(c.name, "${num(c.busy)} leased · ${num(c.idle)} idle"))
+    }
+    h.push(pair("${f.name} · ${num(f.open)} / ${num(f.limit)}", "${num(f.refused)} refused"))
+    h.push("</div>")
+    h
+}
+
+@derive(std.Json)
+pub struct Readout {
+    title: str
+    event: str
+    origin: str
+    count: str
+    settings: str
+}
+
+pub fn readout(r: Readout) -> str {
+    let h = "<div class='eyebrow'>${esc(r.origin)}</div><h1>${esc(r.title)}</h1>"
+    if !r.event.is_empty() { h.push("<button class='subject' data-do='events'>${esc(r.event)}</button>") }
+    h.push("<span class='subtle'>${esc(r.count)}</span><span class='subtle'>${esc(r.settings)}</span>")
+    h
+}

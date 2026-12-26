@@ -205,12 +205,60 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<u64>,
 }
+
+// Only a single-request inspection needs parent links. These observations
+// live for the duration of a query and never enter a recording or checkpoint.
+#[derive(Serialize)]
+pub struct Operation {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub attempt: usize,
+}
+
+pub struct Trace {
+    pub root: u64,
+    pub requests: Vec<Operation>,
+    live: usize,
+}
+
+impl Trace {
+    pub const MAX_EVENTS: usize = 10_000;
+
+    pub fn new(root: u64) -> Self {
+        Self {
+            root,
+            requests: vec![],
+            live: 0,
+        }
+    }
+
+    pub fn start(&mut self, id: u64, parent: Option<u64>, attempt: usize) {
+        if self.requests.len() < Self::MAX_EVENTS {
+            self.requests.push(Operation {
+                id,
+                parent,
+                attempt,
+            });
+        }
+        self.live += 1;
+    }
+
+    pub fn finish(&mut self) {
+        self.live -= 1;
+    }
+
+    pub fn complete(&self) -> bool {
+        !self.requests.is_empty() && self.live == 0
+    }
+}
+
 pub struct Observer {
     pub bucket: Bucket,
     pub width: u64,
     pub events: Vec<Event>,
     pub detailed: bool,
     pub collect_events: bool,
+    pub trace: Option<Trace>,
     pub decisions: BTreeMap<u64, u64>,
     grouped: BTreeMap<(usize, &'static str), usize>,
     last_tick: Option<u64>,
@@ -240,6 +288,7 @@ impl Observer {
             events: vec![],
             detailed,
             collect_events,
+            trace: None,
             decisions: BTreeMap::new(),
             grouped: BTreeMap::new(),
             last_tick: None,
@@ -260,6 +309,13 @@ impl Observer {
         root: u64,
     ) {
         if !self.collect_events || self.events.len() > 200_000 {
+            return;
+        }
+        if self
+            .trace
+            .as_ref()
+            .is_some_and(|trace| trace.root != root || self.events.len() > Trace::MAX_EVENTS)
+        {
             return;
         }
         if !self.detailed {

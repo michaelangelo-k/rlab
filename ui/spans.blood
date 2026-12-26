@@ -1,0 +1,215 @@
+namespace studio
+
+@derive(std.Json)
+pub struct RecordedSpan {
+    id: str
+    u: str
+    d: str
+    mode: str
+    iface: str
+    t: u64
+    ms: u64
+    parent: str
+}
+
+@derive(std.Json)
+pub struct Spans {
+    id: str
+    start: u64
+    end: u64
+    focus: str
+    rows: Vec<RecordedSpan>
+}
+
+// A point has no elapsed time. The shared scale centers it when the
+// complete capture fits in a single millisecond.
+priv fn span_mark(r:RecordedSpan, start:u64, window:u64) -> str {
+    let x = trace_x(r.t-start,window)
+    if r.ms == 0 { return "<circle cx='$x' cy='50%' r='2.5'/>" }
+    let end = trace_x(r.t-start+r.ms,window)
+    "<line x1='$x' x2='$end' y1='50%' y2='50%'/><line class='sp-edge' x1='$x' x2='$x' y1='32%' y2='68%'/>"
+}
+
+priv fn span_axis(window:u64) -> str {
+    if window == 0 { return "<text x='50%' y='20' text-anchor='middle'>0 ms</text>" }
+    let divisions = std.num.min(4u64,window)
+    let h = ""
+    for i in 0..=divisions {
+        let offset = window/divisions*i + window%divisions*i/divisions
+        let anchor = if i==0 { "start" } else if i==divisions { "end" } else { "middle" }
+        h.push("<text x='${trace_x(offset,window)}' y='20' text-anchor='$anchor'>${num(offset)} ms</text>")
+    }
+    h
+}
+
+// Each bar covers an equal fraction of the window. An instantaneous
+// observation exactly at the right boundary belongs to the last bin.
+priv fn span_starts(s:Spans, window:u64) -> str {
+    let n = std.num.clamp(window,1u64,128u64)
+    let counts = Vec.filled<u64>(n,0)
+    let peak = 0u64
+    for r in s.rows {
+        let bin = if window == 0 { 0u64 } else {
+            std.num.min(n-1,((r.t-s.start).to_f64()/window.to_f64()*n.to_f64()).to_u64())
+        }
+        counts[bin] += 1
+        peak = std.num.max(peak,counts[bin])
+    }
+    let bars = ""
+    for j in 0..n {
+        if counts[j] == 0 { continue }
+        let x = j*10+5
+        let y = 100-std.num.max(3u64,counts[j]*100/peak)
+        bars.push("M$x 100V$y")
+    }
+    "<svg viewBox='0 0 ${n*10} 100' preserveAspectRatio='none' aria-hidden='true'><path stroke-width='7' d='$bars'/></svg>"
+}
+
+priv fn span_row(r:RecordedSpan, s:Spans, depth:u64, children:u64) -> str {
+    let id = esc(r.id)
+    let u = esc(r.u)
+    let d = esc(r.d)
+    let mode = esc(r.mode)
+    let elapsed = "${num(r.ms)} ms"
+    let offset = num(r.t-s.start)
+    let icon = if children == 0 { "<span class='sp-leaf'></span>" } else {
+        "<button class='sp-fold' tabindex='-1' aria-expanded='true' aria-label='Toggle $children child spans of $id'><svg width='12' height='12' viewBox='0 0 12 12'><path d='M2 4l4 4 4-4'/></svg></button>"
+    }
+    let label = "$u to $d · $mode · +$offset ms · $elapsed"
+    let indent = std.num.min(depth,8u64)*13
+    "<div class='sp-entry' data-span='$id' data-parent='${esc(r.parent)}' data-u='$u' data-d='$d' data-mode='$mode' data-iface='${esc(r.iface)}' data-at='${r.t-s.start}' data-ms='${r.ms}' data-children='$children'>
+      <svg class='sp-branch' width='$indent' height='28' aria-hidden='true'></svg>$icon
+      <button class='sp-select' tabindex='-1' aria-label='$label'>
+        <span class='sp-call'><span>$u → </span><b>$d</b></span><span class='sp-mode'>$mode</span>
+        <span class='sp-scale'><svg class='sp-mark' width='100%' height='28' aria-hidden='true'>${span_mark(r,s.start,s.end-s.start)}</svg></span>
+        <span class='sp-time'>$elapsed</span>
+      </button></div>"
+}
+
+priv fn span_detail() -> str {
+    "<div class='sp-inspect' role='region' aria-label='Selected span'>
+    <div class='sp-caption'>Selected span</div>
+    <div class='sp-endpoints'><button data-do='actor' data-field='u'></button>
+    <span>→</span><button data-do='actor' data-field='d'></button></div>
+    <button data-jump='zoom'>Zoom to span</button>
+    <dl><dt>Duration</dt><dd data-field='duration'></dd>
+    <dt>Offset</dt><dd data-field='offset'></dd>
+    <dt>Capture time</dt><dd data-field='time'></dd></dl>
+    <dl><dt>Type</dt><dd class='sp-mode' data-field='mode'></dd>
+    <dt>Interface</dt><dd data-field='iface'></dd>
+    <dt>RPC ID</dt><dd data-field='span'></dd></dl>
+    <div class='sp-path'><div class='sp-caption'>Call tree</div>
+      <button data-jump='parent'>Parent<span data-field='parent'></span></button>
+      <button data-jump='child'>Children<span data-field='children'></span></button>
+    </div>
+    <div class='sp-note'>A parent must match the RPC ID prefix and call this span’s caller. A hollow point marks a duration recorded as 0 ms.</div>
+    </div>"
+}
+
+pub fn spans(s:Spans) -> str {
+    if s.rows.is_empty() { return empty("No spans in this trace.") }
+    let count = s.rows.len()
+    let ids:Map<str,u64> = Map.new()
+    let actors:std.Set<str> = std.Set.new()
+    for i in 0..count {
+        let r = s.rows[i]
+        if r.id.is_empty() || ids.contains(r.id) { return empty("A span ID is missing or repeated.") }
+        if r.t<s.start || r.t>s.end || r.ms>s.end-r.t { return empty("A span falls outside the trace window.") }
+        ids.insert(r.id.clone(),i)
+        actors.insert(r.u.clone())
+        actors.insert(r.d.clone())
+    }
+    // Count is the sentinel for the forest above all unlinked spans. Build
+    // sibling lists backwards to preserve the input order, including ties.
+    let first = Vec.filled<u64>(count+1,count)
+    let next = Vec.filled<u64>(count,count)
+    let children = Vec.filled<u64>(count+1,0)
+    for k in 0..count {
+        let i = count-1-k
+        let r = s.rows[i]
+        let p = if r.parent.is_empty() { count } else {
+            let at = ids.lookup(r.parent) ?? return empty("A linked parent is missing.")
+            if s.rows[at].d != r.u { return empty("The linked parent calls another service.") }
+            at
+        }
+        children[p] += 1
+        next[i] = first[p]
+        first[p] = i
+    }
+    let width = s.end-s.start
+    let noun = if count == 1 { "span" } else { "spans" }
+    let h = "<div class='spans' data-start='${s.start}' data-window='$width' data-focus='${esc(s.focus)}'>
+    <div class='sp-top'><button data-do='system'>← Investigate</button><h1>Trace ${esc(s.id)}</h1>
+    <span>${num(count)} $noun · ${num(actors.len())} services · ${num(width)} ms
+    <button class='sp-link' data-jump='link' hidden></button></span>
+    <div class='sp-search'><input type='search' aria-label='Find a span' placeholder='Find service, interface, RPC ID'><output></output>
+    <button data-jump='prev' disabled aria-label='Previous match'>↑</button><button data-jump='next' disabled aria-label='Next match'>↓</button></div></div>
+    <div class='sp-split'><div class='sp-pane'>
+    <div class='sp-ruler'>
+    <div class='sp-overview'><b>Span starts</b><span>+${num(s.start)} ms into capture</span><button data-jump='reset' hidden>Full trace</button></div>
+    <button class='sp-density' aria-label='Go to nearest span start' title='Click to locate a span or drag to zoom'>${span_starts(s,width)}<span class='sp-range' hidden></span></button>
+    <button data-jump='longest' title='Go to the longest span'>Longest</button>
+    <div class='sp-heading'><span>Caller → </span>Callee</div><div>Type</div>
+    <svg class='sp-axis' width='100%' height='30' aria-label='Time since first span'>${span_axis(width)}</svg>
+    <div class='sp-measure'>Duration</div></div>
+    <div class='sp-rows' role='group' aria-label='Recorded spans'>"
+    let stack:Vec<u64> = []
+    let i = first[count]
+    let rendered = 0u64
+    while i != count {
+        h.push(span_row(s.rows[i],s,stack.len(),children[i]))
+        rendered += 1
+        if first[i] != count {
+            stack.push(next[i])
+            i = first[i]
+        } else {
+            i = next[i]
+            while i == count && !stack.is_empty() { i = stack.pop() ?? count }
+        }
+    }
+    if rendered != count { return empty("Circular parent links in this trace.") }
+    h.push("</div><div class='sp-cursor' aria-hidden='true' hidden><span></span></div></div>${span_detail()}</div></div>")
+    h
+}
+
+test "recorded spans preserve the real parent and give a zero duration a point on the same axis" {
+    let capture = std.json.decode<Spans>("""
+        {"id":"T_15","start":100,"end":120,"focus":"B","rows":[
+          {"id":"0.1","u":"A","d":"B","mode":"rpc","iface":"<api>","t":100,"ms":20,"parent":""},
+          {"id":"0.1.1","u":"B","d":"C","mode":"db","iface":"get","t":105,"ms":0,"parent":"0.1"},
+          {"id":"0.1.2","u":"B","d":"C","mode":"db","iface":"set","t":105,"ms":5,"parent":""}]}
+        """)?
+    let h = spans(capture)
+    assert h.contains("data-span='0.1.1' data-parent='0.1'")
+    assert h.contains("data-span='0.1.2' data-parent=''")
+    assert h.contains("cx='25.000%'")
+    assert h.contains("x1='25.000%' x2='50.000%'")
+    assert h.contains("&lt;api&gt;")
+}
+
+test "a zero width capture stays inspectable even when every duration is zero" {
+    let c = RecordedSpan {id:"0.1",u:"A",d:"B",mode:"mc",iface:"cache",t:7,ms:0,parent:""}
+    let h = spans(Spans {id:"T_7",start:7,end:7,focus:"B",rows:[c]})
+    assert h.contains("cx='50%'")
+    assert h.contains("0 ms")
+}
+
+test "an empty trace has no timeline" {
+    let h = spans(Spans {id:"T_0",start:5,end:5,focus:"B",rows:[]})
+    assert h.contains("No spans")
+    assert !h.contains("<svg")
+}
+
+test "a child recorded first can link to its caller without shifting either endpoint" {
+    let child = RecordedSpan {id:"0.1",u:"B",d:"C",mode:"db",iface:"read",t:10,ms:2,parent:"0"}
+    let caller = RecordedSpan {id:"0",u:"A",d:"B",mode:"rpc",iface:"fetch",t:11,ms:3,parent:""}
+    let capture = Spans {id:"T_7",start:10,end:14,focus:"B",rows:[child,caller]}
+    let h = spans(capture)
+    let first = h.find("data-span='0'")?
+    let second = h.find("data-span='0.1'")?
+    assert first < second
+    assert h[first..second].contains("x1='25.000%' x2='100.000%'")
+    assert h[second..].contains("x1='0.000%' x2='50.000%'")
+    capture.rows[0].u = "D"
+    assert spans(capture).contains("another service")
+}

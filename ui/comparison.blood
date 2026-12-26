@@ -1,0 +1,289 @@
+namespace studio
+
+test "a different workload or rule set limits what a comparison tells us" {
+    assert qualification(true,true,true,true,true,false) == "Same workload inputs, seed and rules."
+    assert qualification(false,true,true,true,true,false).contains("Workload changed.")
+    assert qualification(true,false,true,true,true,false).contains("Rules changed.")
+    assert qualification(true,true,false,true,true,false).contains("Seed changed.")
+    assert qualification(true,true,true,true,false,false).contains("Timing fit")
+    assert qualification(false,true,true,true,true,true).contains("Only scheduled events changed.")
+}
+
+@derive(std.Json, Copy)
+pub struct Totals {
+    before: u64
+    after: u64
+}
+
+@derive(std.Json)
+pub struct Setting {
+    label: str
+    left: str
+    right: str
+}
+
+@derive(std.Json)
+pub struct Schedule {
+    label: str
+    targets: str
+    left: str
+    left_note: str
+    left_delay: bool
+    right: str
+    right_note: str
+    right_delay: bool
+}
+
+@derive(std.Json, Copy)
+pub struct Calls {
+    failures: u64
+    attempts: u64
+    p99_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct RoutePair {
+    name: str
+    operation: str
+    service: str
+    left: Option<Calls>
+    right: Option<Calls>
+    delta: Option<i64>
+}
+
+@derive(std.Json, Copy)
+pub struct Sessions {
+    open: u64
+    limit: Option<u64>
+}
+
+@derive(std.Json)
+pub struct PeakPair {
+    name: str
+    left: Option<Sessions>
+    right: Option<Sessions>
+}
+
+@derive(std.Json)
+pub struct ComparePage {
+    key: str
+    title: str
+    total: u64
+    count: u64
+    offset: u64
+    end: u64
+}
+
+@derive(std.Json)
+pub struct Comparison {
+    baselines: Vec<Item>
+    before: str
+    selected: str
+    same_workload: bool
+    same_rules: bool
+    same_seed: bool
+    same_engine: bool
+    same_fit: bool
+    events_only: bool
+    schedule: Option<Schedule>
+    events: Vec<Setting>
+    requests: Totals
+    failures: Totals
+    violations: Totals
+    setting_count: u64
+    features: Vec<Setting>
+    saturation: Option<PeakPair>
+    warnings: Vec<Item>
+    settings: Vec<Setting>
+    highlight: Option<RoutePair>
+    routes: Vec<RoutePair>
+    peaks: Vec<PeakPair>
+    checks: Vec<Item>
+    gaps: Vec<Item>
+    skipped: Vec<Item>
+    pages: Vec<ComparePage>
+    insufficient: u64
+}
+
+priv fn qualification(workload: bool, rules: bool, seed: bool, engine: bool, fit: bool, events_only: bool) -> str {
+    if rules && seed && engine && fit {
+        if workload { return "Same workload inputs, seed and rules." }
+        if events_only { return "Only scheduled events changed. Traffic, journeys, seed and rules match." }
+    }
+    let h = ""
+    if !workload { h.push("Workload changed. ") }
+    if !rules { h.push("Rules changed. ") }
+    if !seed { h.push("Seed changed. ") }
+    if !engine { h.push("Engine versions differ or are unavailable. ") }
+    if !fit { h.push("Timing fits differ or are unavailable. ") }
+    h.push("These runs cannot isolate the effect of a setting.")
+    h
+}
+
+priv fn compared(label: str, a: str, b: str) -> str {
+    "<div class='contrast'><div>$label</div><div>$a</div><div>$b</div></div>"
+}
+
+priv fn failed(n: u64) -> str {
+    if n > 0 { "<strong class='alert'>${num(n)}</strong>" } else { "<strong>0</strong>" }
+}
+
+priv fn call_count(v: Option<Calls>, full: bool) -> str {
+    let .Some(c) = v else { return "—" }
+    let h = "${failed(c.failures)} <span>of ${num(c.attempts)}</span>"
+    if full {
+        let p = if c.p99_ms is .Some(ms) { "${num(ms)} ms" } else { "—" }
+        h.push("<span class='p99'>p99 $p</span>")
+    }
+    h
+}
+
+priv fn peak_readout(v: Option<Sessions>) -> str {
+    let .Some(s) = v else { return "—" }
+    let h = "<strong>${num(s.open)}</strong>"
+    if s.limit is .Some(limit) {
+        h.push("<span> / ${num(limit)}</span>")
+        if limit>0 {
+            let width = s.open*1000/limit
+            h.push("<svg aria-hidden='true' class='capacity' viewBox='0 0 1000 8' preserveAspectRatio='none'><rect width='$width' height='8'/></svg>")
+        }
+    }
+    h
+}
+
+priv fn peak_row(p: PeakPair) -> str {
+    compared("<b>${esc(p.name)}</b><span>Peak open sessions</span>",peak_readout(p.left),peak_readout(p.right))
+}
+
+priv fn setting_row(s: Setting) -> str {
+    compared("<b>${esc(s.label)}</b>",esc(s.left),esc(s.right))
+}
+
+priv fn schedule_value(value: str, note: str, delay: bool) -> str {
+    if note.is_empty() { return "<span>${esc(value)}</span>" }
+    let metric = if delay { " <span>local work</span>" } else { "" }
+    "<strong>${esc(value)}</strong>$metric<br><span>${esc(note)}</span>"
+}
+
+priv fn schedule_row(s: Schedule) -> str {
+    let subject = "<b>${esc(s.label)}</b>"
+    if !s.targets.is_empty() { subject.push("<span>${esc(s.targets)}</span>") }
+    compared(subject,schedule_value(s.left,s.left_note,s.left_delay),schedule_value(s.right,s.right_note,s.right_delay))
+}
+
+priv fn route_row(r: RoutePair, full: bool) -> str {
+    let name = if r.right is .Some(_) {
+        let route = link(Link {action:"route",value:r.name.clone(),label:"${r.operation} ↗",cls:"ghost"})
+        if full { route } else { "<div class='results'>$route</div>" }
+    } else { "<b>${esc(r.operation)}</b>" }
+    if !r.service.is_empty() { name.push("<span>${esc(r.service)}</span>") }
+    let change = if r.delta is .Some(n) {
+        if n>0 { "+${num(n.to_u64())} failed" }
+        else if n<0 { "−${num((-n).to_u64())} failed" }
+        else { "No change in failures" }
+    } else if r.left is .None { "Added route" } else { "Removed route" }
+    let description = if full { change } else { "Failed attempts" }
+    compared("$name<span>$description</span>",call_count(r.left,full),call_count(r.right,full))
+}
+
+priv fn compared_check(v: Item) -> str {
+    let tint = if v.bad { "gold" } else { "" }
+    "<details class='why'><summary><b>${esc(v.label)}</b><span class='$tint'>${esc(v.value)}</span></summary><p>${esc(v.note)}</p></details>"
+}
+
+priv fn comparison_list(c: Comparison, p: ComparePage) -> str {
+    let title = esc(p.title)
+    let h = "<details class='more' data-list='${esc(p.key)}'><summary>$title <span>· ${num(p.total)}</span></summary>"
+    if p.key=="routes" {
+        h.push("<p>Each row shows failed attempts out of total attempts and p99 latency for successful calls. A single request can fail at several steps. A dash means no observation.</p>")
+    }
+    if p.key=="events" {
+        h.push("<p>Intervals include their start and exclude their end. A dash means no event starts on that service at that time.</p>")
+    }
+    h.push("<div class='tools'><input type='search' aria-label='Search $title' placeholder='Search ${esc(p.key)}'>")
+    if p.key=="routes" { h.push("<label><input type='checkbox'> Changes only</label>") }
+    h.push("</div><div class='results'>")
+    if p.count==0 { h.push("<p role='status'>No matches.</p>") }
+    else {
+        let back = if p.offset==0 { " disabled" } else { "" }
+        let next = if p.end>=p.count { " disabled" } else { "" }
+        h.push("<div class='pager'><span role='status'>${num(p.offset+1)}–${num(p.end)} of ${num(p.count)}</span>")
+        if p.offset>0 || p.end<p.count {
+            h.push("<button data-move='-1' aria-label='Previous ${esc(p.key)}'$back>←</button><button data-move='1' aria-label='Next ${esc(p.key)}'$next>→</button>")
+        }
+        h.push("</div>")
+        if p.key=="settings" || p.key=="events" || p.key=="routes" || p.key=="peaks" {
+            h.push(compared("","Baseline","Selected"))
+        }
+        match p.key {
+            "events" => { for event in c.events { h.push(setting_row(event)) } }
+            "settings" => { for s in c.settings { h.push(setting_row(s)) } }
+            "peaks" => { for peak in c.peaks { h.push(peak_row(peak)) } }
+            "checks" => { for check in c.checks { h.push(compared_check(check)) } }
+            "gaps" => { for gap in c.gaps { h.push(row(gap,"")) } }
+            "skipped" => { for skip in c.skipped { h.push(row(skip,"")) } }
+            "routes" => { for r in c.routes { h.push(route_row(r,true)) } }
+            _ => {}
+        }
+    }
+    h.push("</div></details>")
+    h
+}
+
+pub fn comparison_view(c: Comparison) -> str {
+    let h = "<article class='comparison'><h1>${failed(c.failures.before)} → ${failed(c.failures.after)} failed requests</h1>"
+    let note = qualification(c.same_workload,c.same_rules,c.same_seed,c.same_engine,c.same_fit,c.events_only)
+    let matched = (c.same_workload || c.events_only) && c.same_rules && c.same_seed && c.same_engine && c.same_fit
+    let tint = if matched && c.requests.before==c.requests.after && c.setting_count<=1 { "" } else { "gold" }
+    if matched && c.setting_count>1 {
+        note.push(" ${num(c.setting_count)} scene settings changed together.")
+    }
+    if matched && c.requests.before!=c.requests.after {
+        note.push(" Request totals differ.")
+    }
+    let totals = if c.requests.before==c.requests.after { "${num(c.requests.after)} requests per run." }
+    else { "${num(c.requests.before)} → ${num(c.requests.after)} requests." }
+    let scope = if c.events_only { " title='RLab includes scheduled events in the workload.'" } else { "" }
+    h.push("<p class='$tint'$scope>$note $totals</p><div class='compared'>")
+    h.push("<div class='contrast choices'><div></div><div><div><small>Baseline</small><button class='ghost' data-replay='baseline' aria-label='Replay baseline'>Replay ↗</button></div><select aria-label='Baseline'>${options(c.baselines,c.before)}</select></div>
+        <div><div><small>Selected</small><button class='ghost' data-replay='selected' aria-label='Replay selected'>Replay ↗</button></div><b>${esc(c.selected)}</b></div></div>")
+    if c.schedule is .Some(s) { h.push(schedule_row(s)) }
+    else if c.features.is_empty() { h.push("<p>No changes to service or database settings.</p>") }
+    for s in c.features { h.push(setting_row(s)) }
+    if c.highlight is .Some(r) { h.push(route_row(r,false)) }
+    if c.saturation is .Some(peak) { h.push(peak_row(peak)) }
+    h.push("</div>")
+    h.push("<h2>Failed checks · ${num(c.violations.before)} → ${num(c.violations.after)}</h2>")
+    if c.insufficient>0 { h.push("<p class='gold'>Some checks lack observations. See Insufficient evidence below.</p>") }
+    for check in c.warnings { h.push(compared_check(check)) }
+    for page in c.pages { h.push(comparison_list(c,page)) }
+    h.push("</article>")
+    h
+}
+
+test "event effects and times belong to their respective recordings" {
+    let row = schedule_row(Schedule {label:"Four databases", targets:"A & B", left:"No events", left_note:"", left_delay:false, right:"+18 ms", right_note:"600–1,400 ms", right_delay:true})
+    assert row.contains("<span>A &amp; B</span>")
+    assert row.contains("<span>No events</span></div><div><strong>+18 ms</strong>")
+    assert row.contains("600–1,400 ms")
+}
+
+test "equal peaks stay visible and missing peaks stay distinct from zero" {
+    let hit = Sessions {open:400,limit:.Some(400)}
+    let compared_peaks = peak_row(PeakPair{name:"catalog-0",left:.Some(hit),right:.Some(hit)})
+    assert compared_peaks.contains("catalog-0")
+    assert compared_peaks.split("400</strong>").len()==3
+    assert peak_readout(.None)=="—"
+    assert peak_readout(.Some(Sessions {open:0,limit:.Some(400)})).contains("<strong>0</strong>")
+}
+
+test "route links use the full selected route and omit removed routes" {
+    let calls = Calls {failures:1,attempts:60,p99_ms:.Some(7)}
+    let r = RoutePair {name:"nyc_mobile.reserve",operation:"nyc_mobile.reserve",service:"",left:.None,right:.Some(calls),delta:.None}
+    assert route_row(r,false).contains("data-do='route' data-value='nyc_mobile.reserve'")
+    assert route_row(r,true).contains("data-do='route' data-value='nyc_mobile.reserve'")
+    r.left = .Some(calls)
+    r.right = .None
+    assert !route_row(r,true).contains("data-do")
+    assert route_row(r,true).contains("Removed route")
+}

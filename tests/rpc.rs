@@ -98,6 +98,157 @@ fn study() -> Value {
 }
 
 #[test]
+fn inspecting_one_group_member_preserves_its_real_tree_and_matches_detailed_events() {
+    let mut client = Client::new(false);
+    let mut member = None;
+    for mode in ["replay", "detailed", "metrics"] {
+        let path =
+            std::env::temp_dir().join(format!("rlab-member-{}-{mode}.rlab", std::process::id()));
+        let mut input = study();
+        input["mode"] = json!(mode);
+        input["record"] = json!(path);
+        if mode != "metrics" {
+            input["checkpoint_ms"] = json!(50);
+        }
+        let run = client.call("experiment.run", input);
+        assert_eq!(run["result"]["code"], 1, "{run}");
+        let first = client.call(
+            "events.query",
+            json!({
+                "path":path, "target":"checkout.submit","failures_only":true,"limit":1
+            }),
+        );
+        let mut anchor = first["result"]["data"]["events"][0].clone();
+        let count = anchor.as_object_mut().unwrap().remove("count").unwrap();
+        anchor["path"] = json!(path);
+        let reply = client.call("request.inspect", anchor.clone());
+        if mode == "metrics" {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("checkpoint")
+            );
+            std::fs::remove_file(path).unwrap();
+            continue;
+        }
+        assert_eq!(reply["result"]["code"], 0, "{reply}");
+        let trace = &reply["result"]["data"];
+        assert_eq!(trace["group_count"], count);
+        assert!(trace["from_ms"].as_u64().unwrap() > 0);
+        assert!(trace["from_ms"].as_u64().unwrap() + 100 <= anchor["tick_ms"].as_u64().unwrap());
+        assert!(trace["to_ms"].as_u64().unwrap() > anchor["tick_ms"].as_u64().unwrap());
+        let calls = trace["requests"].as_array().unwrap();
+        // Pricing gates payment. Both are children of checkout despite
+        // their serial execution, and ten incoming requests share a tick.
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0],
+            json!({"id":anchor["root"],"parent":null,"attempt":1})
+        );
+        for child in &calls[1..] {
+            assert_eq!(child["parent"], anchor["root"]);
+            assert_eq!(child["attempt"], 1);
+        }
+        if mode == "replay" {
+            assert_eq!(count, 10);
+            member = Some(trace["events"].clone());
+            // A different member at the same tick is not the stored anchor.
+            let other = anchor["root"].as_u64().unwrap() + 1;
+            anchor["root"] = json!(other);
+            anchor["operation"] = json!(other);
+            let invalid = client.call("request.inspect", anchor);
+            assert!(
+                invalid["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("anchor")
+            );
+        } else {
+            assert_eq!(count, 1);
+            let recorded = client.call("events.query", json!({"path":path,"root":anchor["root"]}));
+            assert_eq!(trace["events"], recorded["result"]["data"]["events"]);
+            assert_eq!(&trace["events"], member.as_ref().unwrap());
+            let mut start = trace["events"][0].clone();
+            assert_eq!(start["kind"], "start");
+            start.as_object_mut().unwrap().remove("count");
+            start["path"] = json!(path);
+            let invalid = client.call("request.inspect", start);
+            assert!(
+                invalid["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("failure")),
+                "{invalid}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    client.finish();
+}
+
+#[test]
+fn inspecting_a_refused_retry_keeps_the_first_attempt_until_release() {
+    let mut client = Client::new(false);
+    // Four callers contend for one database session. The winner times
+    // out at 5 ms, retries while the session is still held and fails.
+    // Its first attempt continues running until 20 ms.
+    for timeout in [5, 64] {
+        let path = std::env::temp_dir().join(format!(
+            "rlab-refusal-{}-{timeout}.rlab",
+            std::process::id()
+        ));
+        let input = json!({
+            "record":path, "checkpoint_ms":1, "invariants":"invariants.yaml",
+            "scene":{"actors":[
+                {"type":"service","name":"checkout","workers":4,
+                 "routes":[{"endpoint_name":"submit","local_work_ms":1,"protocol":"http1"}],
+                 "connections":[{"target":"orders","protocol":"postgres_simple","timeout_ms":timeout,
+                                 "pool":{"size":4},"retry":{"max_attempts":2}}]},
+                {"type":"postgres","name":"orders","workers":1,"max_connections":1,
+                 "operations":[{"operation_name":"insert","protocol":"postgres_simple",
+                                "local_work_ms":timeout+15,"on_disconnect":"continue"}]}]},
+            "scenarios":{"scenarios":[{"name":"morning","duration":"1ms",
+                "workload":[{"journey":"checkout.submit","rps":4000}],
+                "journeys":[{"entry":"checkout.submit","calls":[{"target":"orders.insert"}]}]}]}
+        });
+        let run = client.call("experiment.run", input);
+        assert_eq!(run["result"]["code"], 1, "{run}");
+        let opened = client.call("recording.open", json!({"path":path}));
+        assert_eq!(opened["result"]["code"], 0, "{opened}");
+        let rows = client.call("events.query", json!({"kind":"connection_limit"}));
+        let refusals = &rows["result"]["data"]["events"];
+        assert_eq!(refusals[0]["count"], 6);
+        let mut retry = refusals[1].clone();
+        assert_eq!(retry["tick_ms"], timeout);
+        retry.as_object_mut().unwrap().remove("count");
+        let result = client.call("request.inspect", retry.clone());
+        if timeout == 64 {
+            // Seeking from tick 64 to the pre-launch tick 0 needs 65 checkpoints.
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("64 checkpoints")),
+                "{result}"
+            );
+        } else {
+            let data = &result["result"]["data"];
+            assert_eq!(
+                data["requests"][2],
+                json!({"id":retry["operation"],"parent":retry["root"],"attempt":2})
+            );
+            let last = data["events"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["kind"], "released");
+            assert_eq!(last["operation"], data["requests"][1]["id"]);
+            assert_eq!(last["tick_ms"], 20);
+            assert_eq!(data["to_ms"], 21);
+        }
+        client.call("recording.close", json!({}));
+        std::fs::remove_file(path).unwrap();
+    }
+    client.finish();
+}
+
+#[test]
 fn asynchronous_results_are_identical_to_synchronous_execution_and_consumed_once() {
     let mut client = Client::new(false);
     for method in ["experiment.run", "experiment.explore"] {
@@ -174,6 +325,13 @@ fn one_session_opens_a_recording_and_inspects_it_without_repeating_the_path() {
     assert_eq!(run["result"]["code"], 1, "{run}");
     let opened = client.call("recording.open", json!({"path":path}));
     assert_eq!(opened["result"]["code"], 0);
+    let grouped = client.call("events.query", json!({"root":1}));
+    assert!(
+        grouped["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("detailed")
+    );
     let stored = client.call("recording.report", json!({}));
     assert_eq!(stored["result"]["data"], run["result"]["data"]);
     let mut replay = study();
@@ -315,4 +473,38 @@ fn execution_choices_and_refusal_match_the_cli_over_stdio() {
         );
         client.finish();
     }
+}
+
+#[test]
+fn filter_a_detailed_recording_by_request_before_paging() {
+    let mut client = Client::new(false);
+    let path = std::env::temp_dir().join(format!("rlab-request-{}.rlab", std::process::id()));
+    let mut input = study();
+    input["mode"] = json!("detailed");
+    input["record"] = json!(path);
+    let run = client.call("experiment.run", input);
+    assert_eq!(run["result"]["code"], 1);
+    let opened = client.call("recording.open", json!({"path":path}));
+    assert_eq!(opened["result"]["code"], 0);
+    let first = client.call("events.query", json!({"failures_only":true,"limit":1}));
+    let control = client.call("events.query", json!({"limit":1}));
+    assert_eq!(control["result"]["data"]["events"][0]["kind"], "start");
+    let root = first["result"]["data"]["events"][0]["root"]
+        .as_u64()
+        .expect("first failed request");
+    let query = |offset| json!({"root":root,"offset":offset,"limit":2});
+    let head = client.call("events.query", query(0));
+    let tail = client.call("events.query", query(2));
+    let full = client.call("events.query", json!({"root":root}));
+    let rows = full["result"]["data"]["events"].as_array().unwrap();
+    assert!(rows.len() >= 4);
+    assert!(rows.iter().all(|e| e["root"] == root));
+    assert_eq!(head["result"]["data"]["events"], json!(rows[..2]));
+    assert_eq!(tail["result"]["data"]["events"], json!(rows[2..4]));
+    assert_eq!(
+        client.call("events.query", json!({"root":u64::MAX}))["result"]["data"]["events"],
+        json!([])
+    );
+    client.finish();
+    std::fs::remove_file(path).unwrap();
 }
