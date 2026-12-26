@@ -361,6 +361,8 @@ pub fn series(r: &Reader, f: &Filter) -> Result<Value, String> {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Events {
+    root: Option<u64>,
+    failures_only: bool,
     from_ms: u64,
     to_ms: Option<u64>,
     kind: Option<String>,
@@ -368,7 +370,15 @@ pub struct Events {
     limit: Option<usize>,
     offset: usize,
 }
+
+fn is_failure(kind: &str) -> bool {
+    ERRORS.contains(&kind) || matches!(kind, "connection_limit" | "4xx" | "5xx")
+}
+
 pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
+    if f.root.is_some() && r.meta.mode != Mode::Detailed {
+        return Err("filtering by root requires --mode detailed".into());
+    }
     if let Some(kind) = f.kind.as_deref() {
         if !ERRORS.contains(&kind)
             && !matches!(
@@ -405,7 +415,11 @@ pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
     let mut n = 0;
     let mut more = false;
     r.events(f.from_ms, bounds(r, f.from_ms, f.to_ms)?, |e| {
-        if matches(&f.kind, Some(&e.kind)) && matches(&f.target, Some(&e.target)) {
+        if (!f.failures_only || is_failure(&e.kind))
+            && f.root.is_none_or(|id| e.root == Some(id))
+            && matches(&f.kind, Some(&e.kind))
+            && matches(&f.target, Some(&e.target))
+        {
             if rows.len() == limit {
                 more = true;
                 return false;
@@ -419,6 +433,100 @@ pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
     })?;
     Ok(json!({"events":rows,"next_offset":more.then_some(n)}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    tick_ms: u64,
+    root: u64,
+    operation: u64,
+    target: String,
+    kind: String,
+}
+
+impl Anchor {
+    fn matches(&self, e: &observation::Event) -> bool {
+        e.tick_ms == self.tick_ms
+            && e.root == Some(self.root)
+            && e.operation == Some(self.operation)
+            && e.target == self.target
+            && e.kind == self.kind
+    }
+}
+
+pub fn inspect_request(
+    r: &Reader,
+    anchor: Anchor,
+    tick: impl Fn(u64) -> Result<(), String>,
+) -> Result<Value, String> {
+    const MAX_TICKS: u64 = 10_000;
+    const MAX_CHECKPOINTS: usize = 64;
+    let period = r
+        .meta
+        .checkpoint_ms
+        .ok_or("request inspection requires checkpoints")?;
+    if anchor.tick_ms >= r.meta.end_ms {
+        return Err("anchor outside the recording".into());
+    }
+    if !is_failure(&anchor.kind) {
+        return Err("request anchor must be a failure".into());
+    }
+    // A grouped row identifies exactly its first member. Validate all five
+    // fields together before replay so a sibling cannot stand in for it.
+    let mut group = None;
+    r.events(anchor.tick_ms, anchor.tick_ms + 1, |e| {
+        if anchor.matches(&e) {
+            group = Some(e.count);
+            return false;
+        }
+        true
+    })?;
+    let count = group.ok_or("anchor does not match a recorded event")?;
+
+    // Checkpoints hold state immediately before their tick. The checkpoint
+    // containing the failure may already be partway through this request.
+    let mut state = r.checkpoint(anchor.tick_ms)?;
+    let mut reads = 1;
+    while !state.precedes_request(anchor.root) {
+        if reads >= MAX_CHECKPOINTS || state.now == 0 {
+            return Err("request start unavailable within 64 checkpoints".into());
+        }
+        let earlier = state.now - period;
+        if anchor.tick_ms - earlier >= MAX_TICKS {
+            return Err("request inspection exceeds 10000 ticks".into());
+        }
+        state = r.checkpoint(earlier)?;
+        reads += 1;
+    }
+    let from = state.now;
+    if anchor.tick_ms - from >= MAX_TICKS {
+        return Err("request inspection exceeds 10000 ticks".into());
+    }
+    let until = r.meta.end_ms.min(from.saturating_add(MAX_TICKS));
+    let mut obs = Observer::new(&r.model, from, until - from, true, true)?;
+    obs.trace = Some(observation::Trace::new(anchor.root));
+    world::execute(
+        &r.model,
+        r.scenario(),
+        &r.rules,
+        Some(until - 1),
+        Some(state),
+        Some(&mut obs),
+        |kernel, _| tick(kernel.now),
+    )?;
+    let trace = obs.trace.unwrap();
+    if !trace.complete() {
+        return Err("request incomplete within 10000 replay ticks".into());
+    }
+    if !obs.events.iter().any(|e| anchor.matches(e)) {
+        return Err("replayed request does not match the recorded anchor".into());
+    }
+    Ok(json!({
+        "group_count": count, "from_ms": from, "to_ms": obs.bucket.end,
+        "events": obs.events, "requests": trace.requests
+    }))
+}
+
 // Compare compiled scenario documents. Sort named declarations only.
 // Stream and call order affect the sequence of random draws.
 fn canonical_workload(text: &str) -> Result<serde_yaml_ng::Value, String> {

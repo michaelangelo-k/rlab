@@ -24,18 +24,65 @@ downstream attempt, including retries. Then consider how many operations
 can overlap. A slower dependency can consume more memory at the same
 request rate because workers, queued calls and timers stay live longer.
 
+## A billion incoming requests with replay
+
+Run the commands on this page from the RLab project root, the directory
+containing `Cargo.toml` and `ui/`.
+
+Run `make -C ui billion` with the
+[Studio prerequisites](../manual/studio.md#start-locally). The
+[broadcast experiment](../manual/studio.md#investigate-a-billion-requests)
+uses the reference scheduler with 1 s buckets, 200 ms checkpoints and
+grouped events. Each execution has 1,024,000,000 incoming requests,
+1,075,200,000 operation starts and 501 checkpoints. The 100 s workload
+drains at 100,002 ms exclusive.
+
+Studio can replay the first request in a group from a checkpoint.
+It cannot address the other requests in that group.
+
+## Store the Grandstand recordings
+
+Run `make -C ui grandstand GRANDSTAND="$HOME/Grandstand"` with a new
+directory. The [ticket and streaming models](../manual/studio.md#follow-a-seat-hold-in-grandstand)
+use different recording modes. Ticketing saves individual operations.
+Streaming groups failures by route, kind and millisecond.
+
+On an Apple M4 Mac mini with 16 GiB RAM and Rust 1.95.0, the release
+build produced these files. Sizes measure file length and exclude the
+build directory, filesystem allocation and temporary files.
+
+| Recording | Baseline | Slowdown |
+| --- | ---: | ---: |
+| Tickets | 34.43 MiB | 35.79 MiB |
+| Streaming | 71.15 MiB | 88.03 MiB |
+
+## Index a large service study
+
+The [trace study](../manual/trace-study.md#reproduce-both-runs) projects
+67,911 observed calls into 1,112,656,504 synthetic requests per run,
+3,755 routes and 782 services. The generated inputs specify
+`local_work_ms`, so the engine runs each capacity policy once without
+fitting a latency model.
+
+To measure the current **Investigate** view, start the study and wait
+for the local address. Time navigation until the graph lists 782 services
+and the simulation clock accepts input. Record the viewport and number
+of recordings. This measures navigation and rendering after startup and indexing.
+
 ## Cost of fitting measured responses
 
 The [calibration example](../../examples/calibration) supplies a response
 time for an API and its only dependency. The two scenarios each receive
-1,000 requests. rlab tests four possible dispatch times. For each
+1,000 requests. RLab tests four possible dispatch times. For each
 compatible model it compares the baseline against each selected scenario
 with two seeds. The timing includes fitting, verification, all paired
 runs and both selected reports.
 
 ```sh
-cd examples/calibration
-rlab run scene.yaml scenarios.yaml invariants.yaml --json
+cargo build --release --locked
+case_dir=examples/calibration
+./target/release/rlab run "$case_dir/scene.yaml" "$case_dir/scenarios.yaml" \
+  "$case_dir/invariants.yaml" --json
 ```
 
 The expected exit code is 1. Two of the four dispatch times cause
@@ -99,7 +146,7 @@ query latency, storage, deployment sweeps and CPU profiles.
 
 ## Reproduce the measurements
 
-Run these commands from `rlab/` on macOS with `/usr/bin/time`, or Linux
+Run these commands from the RLab project root on macOS with `/usr/bin/time`, or Linux
 with GNU time installed there. The benchmark launches a separate release
 process for every case, waits for it to finish, checks its result and
 emits one JSON object per line. Only the benchmark writes temporary
@@ -131,7 +178,8 @@ jq -s 'group_by(.case)[] |
 
 ### Measurement boundary
 
-The measurements on this page were taken on 26 December 2026 on a
+The CLI benchmarks for dinner rush, calibration, the three shorter
+examples and fanout ran on 26 December 2026 on a
 Mac mini with an Apple M4, ten logical cores, 16 GiB RAM and macOS
 26.6.2. The release build used Rust 1.95.0 for `aarch64-apple-darwin`.
 The host was shared and the runs used no CPU pinning or cache eviction.
@@ -143,8 +191,8 @@ used binary `58320da48a09` with the same compiler and platform.
 The [full matrix](matrix.md) records the preceding measurements from
 25 December on build `e3c57de30049`, before calibration.
 
-Except for dinner rush, each wall time is the median of three fresh
-process invocations. The range spans the fastest and slowest.
+Except for dinner rush, each of these CLI wall times is the median of
+three fresh process invocations. The range spans the fastest and slowest.
 Timings include process startup, reading and compiling the inputs,
 the requested work, closing the recording if any and writing JSON
 stdout. Dinner rush and calibration use `wait4` for resource counters.
@@ -158,6 +206,6 @@ of zero means recording was disabled.
 The [harness](../../benches/performance/main.rs) checks expected counts
 for generated runs, compares recorded results with their controls,
 compares full frames after seeks, checks chart lengths and verifies the
-number of executed deployments. All inputs are synthetic. These timings
-measure the cost of running rlab locally. Actual deployed systems have
-different capacity limits and latency distributions.
+number of executed deployments. The harness uses synthetic fixtures.
+These timings measure the cost of running RLab locally. Actual deployed
+systems have different capacity limits and latency distributions.

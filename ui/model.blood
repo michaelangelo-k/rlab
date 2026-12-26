@@ -1,0 +1,150 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Node {
+    id: str
+    kind: str
+    replicas: u64
+    workers: u64
+    max_connections: Option<u64>
+}
+
+@derive(std.Json, Copy)
+pub struct Pool {
+    min_size: u64
+    size: u64
+    acquire_timeout_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Edge {
+    source: str
+    target: str
+    protocol: str
+    balance: str
+    timeout_ms: u64
+    max_attempts: u64
+    steps: u64
+    pool: Pool
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    name: str
+    attempts: u64
+    failures: u64
+    p99_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Model {
+    node: Node
+    nodes: Vec<Node>
+    edges: Vec<Edge>
+    outcomes: Vec<Outcome>
+    config: Vec<Item>
+    active_group: str
+    supported: Vec<str>
+    workload: Vec<Stream>
+}
+
+priv fn plural(n: u64, label: str) -> str {
+    if n == 1 { "1 $label" } else { "${num(n)} ${label}s" }
+}
+
+priv fn service(m: Model) -> Sheet {
+    let n = m.node
+    let kind = if n.kind == "database" { "PostgreSQL" } else { "Service" }
+    let intro = "$kind · ${plural(n.replicas,"replica")} · ${num(n.workers)} workers each"
+    if n.max_connections is .Some(limit) { intro.push(" · ${num(limit)} sessions per replica") }
+    let routes: Vec<Item> = []
+    for r in m.outcomes {
+        let p99 = if r.p99_ms is .Some(ms) { "${num(ms)} ms" } else { "—" }
+        let note = "${plural(r.attempts,"attempt")} · successful p99 $p99"
+        routes.push(Item { id: r.name.clone(), label: r.name.clone(), note, value: "${num(r.failures)} failed", bad: r.failures>0 })
+    }
+    let sections: Vec<Section> = []
+    sections.push(Section {title: "Routes · select to explore calls", action: "journey", rows: move routes})
+    for side in 0..2u64 {
+        let rows: Vec<Item> = []
+        for e in m.edges {
+            if (side==0 && e.target!=n.id) || (side==1 && e.source!=n.id) { continue }
+            let peer = if side==0 { e.source.clone() } else { e.target.clone() }
+            let note = "${e.protocol} · ${e.balance} · ${plural(e.max_attempts,"max attempt")} · ${e.timeout_ms} ms timeout\nPool per client replica · minimum ${e.pool.min_size} · capacity ${e.pool.size}"
+            rows.push(Item {id: peer.clone(), label: move peer, note, value: plural(e.steps,"call step"), bad: false})
+        }
+        if !rows.is_empty() {
+            let title = if side==0 { "Callers" } else { "Dependencies" }
+            sections.push(Section {title, action: "service", rows: move rows})
+        }
+    }
+    if !m.config.is_empty() { sections.push(Section {title:"Resolved configuration",action:"",rows:m.config.clone()}) }
+    Sheet {title:n.id.clone(), intro, sections}
+}
+
+priv fn explanation(group: str) -> str {
+    match group {
+        "connection-pool" => "Each client replica owns a separate pool for each destination. Idle PostgreSQL sessions still count against the database limit."
+        "protocols" => "A connection must speak the protocol declared by the receiving endpoint or database operation."
+        "routing" => "The caller selects a destination replica when it needs a connection."
+        "retry" => "The attempt limit includes the original call. A retry can recover a caller while adding work downstream."
+        "deadlines" => "A timeout ends the caller’s wait. Work can continue on the receiver."
+        "database" => "An idle session uses a connection slot. A query also needs a worker."
+        "service" => "Replica state is independent. A busy replica can queue work while another has spare workers."
+        "workload" => "Overlapping streams add load. The configured peak is an offered rate, before any retries."
+        "journeys" => "Each entry declares the downstream calls a route can make. Steps can wait on earlier results."
+        "invariants" => "Built-in checks run alongside the objectives in the invariants document."
+        "events" => "Scenario events can temporarily change availability, worker limits or response time."
+        "replica-range" => "A range defines possible fixed deployments. A simulation runs one selected size."
+        _ => "These IDs describe engine support. Check the inputs to see which settings this run uses."
+    }
+}
+
+priv fn catalog(m: Model) -> Sheet {
+    let key = m.active_group
+    let sections: Vec<Section> = []
+    sections.push(Section {title:"Supported by this engine",action:"",rows:[
+        Item {id:"", label:std.text.join(m.supported," · "), note:"",value:"",bad:false}
+    ]})
+    let rows: Vec<Item> = []
+    for e in m.edges {
+        let note = ""
+        let value = match key {
+            "connection-pool" => {
+                note = "Pool per replica · min ${e.pool.min_size}, max ${e.pool.size}"
+                if e.pool.acquire_timeout_ms is .Some(ms) { note.push(" · acquisition timeout $ms ms") }
+                e.protocol.clone()
+            }
+            "protocols" => e.protocol.clone()
+            "routing" => e.balance.clone()
+            "retry" if e.max_attempts>1 => plural(e.max_attempts,"attempt")
+            "deadlines" => { note = "Caller timeout"; "${e.timeout_ms} ms" }
+            _ => continue
+        }
+        rows.push(Item {id:e.source.clone(), label:"${e.source} → ${e.target}",note,value,bad:false})
+    }
+    for n in m.nodes {
+        if key!=n.kind { continue }
+        let note = if key=="database" { "Session limit per replica" } else { "Workers per replica" }
+        let value = if n.max_connections is .Some(v) { num(v) } else { num(n.workers) }
+        rows.push(Item {id:n.id.clone(),label:n.id.clone(),note,value,bad:false})
+    }
+    if key=="workload" {
+        for w in m.workload {
+            rows.push(Item {id:w.route.split(".")[0].clone(),label:w.route.clone(),note:"Peak offered rate",value:"${num(w.max_rps)} req/s",bad:false})
+        }
+    }
+    if !rows.is_empty() || key=="retry" || key=="database" {
+        sections.push(Section {title:"In this model · select a service",action:"service",rows:move rows})
+    }
+    Sheet {title:key.clone(),intro:explanation(key),sections}
+}
+
+pub fn detail(m: Model) -> Sheet {
+    if m.active_group.is_empty() { service(m) } else { catalog(m) }
+}
+
+test "route and replica counts use singular and plural forms" {
+    assert plural(1, "attempt") == "1 attempt"
+    assert plural(2, "replica") == "2 replicas"
+}

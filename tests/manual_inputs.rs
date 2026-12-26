@@ -213,7 +213,7 @@ fn check_rpc(docs: &mut Examples) {
     let job = store.rpc(&(start + &collect), "--json", &[0, 0, 1]);
     assert_eq!(job[2]["result"]["data"]["executed"], 11);
 
-    let [queries] = take(docs, "docs/reference/api.md");
+    let [queries, inspect] = take(docs, "docs/reference/api.md");
     let recording = Command::new(env!("CARGO_BIN_EXE_rlab"))
         .current_dir(&store.0)
         .args([
@@ -229,11 +229,19 @@ fn check_rpc(docs: &mut Examples) {
         .output()
         .unwrap();
     assert_eq!(recording.status.code(), Some(1));
-    let read = store.rpc(&queries, "--json", &[0; 6]);
+    let read = store.rpc(&(queries + &inspect), "--json", &[0; 7]);
     let event = &read[4]["result"]["data"]["events"][0];
     assert_eq!(event["count"], 4);
     assert_eq!(event["tick_ms"], 1015);
     assert_eq!(read[5]["result"]["data"][0]["tick_ms"], event["tick_ms"]);
+
+    let trace = &read[6]["result"]["data"];
+    assert_eq!(trace["group_count"], event["count"]);
+    assert!(trace["events"].as_array().unwrap().iter().any(|replayed| {
+        ["tick_ms", "target", "kind", "operation", "root"]
+            .iter()
+            .all(|&key| replayed[key] == event[key])
+    }));
 }
 
 #[test]

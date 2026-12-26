@@ -2,7 +2,7 @@
 //! task on the host's executor. Reusing an arena slot invalidates old timers.
 use crate::input::*;
 use crate::invariant::{self, Findings, Rules, Samples, Windows};
-use crate::observation::{Observer, count};
+use crate::observation::{Observer, Trace, count};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -290,6 +290,14 @@ pub(crate) struct Kernel {
     findings: Findings,
 }
 
+impl Kernel {
+    // The operation serial increases even when the arena reuses a slot.
+    // An ingress request takes its own operation serial as its root.
+    pub(crate) fn precedes_request(&self, root: u64) -> bool {
+        self.jobs.serial < root
+    }
+}
+
 struct World<'a> {
     m: &'a Model,
     s: &'a Scenario,
@@ -425,6 +433,7 @@ fn run(
         before(&world.k, world.obs.as_deref_mut())?;
         let initial = world.k.findings.occurrences;
         world.tick()?;
+        let mut request_complete = false;
         if let Some(obs) = &mut world.obs {
             obs.bucket.violations += world.k.findings.occurrences - initial;
             obs.bucket.end = world.k.now + 1;
@@ -434,12 +443,21 @@ fn run(
             if obs.events.len() > 200_000 {
                 return Err("event buffer exceeded 200000 records in a tick".into());
             }
+            if let Some(trace) = &obs.trace {
+                if obs.events.len() > Trace::MAX_EVENTS {
+                    return Err(format!(
+                        "request inspection exceeds {} events",
+                        Trace::MAX_EVENTS
+                    ));
+                }
+                request_complete = trace.complete();
+            }
         }
         world.k.findings.check_limit(0)?;
         if world.k.windows.over_budget() {
             return Err("over 500000 populated objective windows. Use longer windows".into());
         }
-        if replay == Some(world.k.now) {
+        if replay.is_some_and(|until| until == world.k.now || request_complete) {
             break;
         }
         if world.k.now + 1 >= s.duration_ms && world.k.jobs.active == 0 {
@@ -740,13 +758,21 @@ impl World<'_> {
             o.bucket.initial += u64::from(!retry);
             o.bucket.requests += u64::from(b.is_none());
             if retry || o.detailed {
+                let root = self.k.jobs.get(id).unwrap().root;
+                if let Some(t) = o.trace.as_mut().filter(|t| t.root == root) {
+                    t.start(
+                        id.serial,
+                        b.map(|b| b.parent.serial),
+                        b.map_or(1, |b| b.attempt),
+                    );
+                }
                 o.event(
                     self.m,
                     self.k.now,
                     route,
                     if retry { "retry" } else { "start" },
                     id.serial,
-                    self.k.jobs.get(id).unwrap().root,
+                    root,
                 );
             }
         }

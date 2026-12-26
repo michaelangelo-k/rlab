@@ -286,7 +286,12 @@ impl World<'_> {
         }
     }
     pub(super) fn report(mut self) -> Report {
-        let snapshot = self.replay.map(|_| self.snapshot());
+        // Request inspection reads its own event stream. Materializing all
+        // live jobs here would scale with system load instead of trace size.
+        let snapshot = self
+            .replay
+            .filter(|_| self.obs.as_ref().is_none_or(|o| o.trace.is_none()))
+            .map(|_| self.snapshot());
         let peak_connections = self
             .k
             .pods

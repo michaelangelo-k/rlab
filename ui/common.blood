@@ -1,0 +1,120 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Item {
+    id: str
+    label: str
+    note: str
+    value: str
+    bad: bool
+}
+
+@derive(std.Json)
+pub struct Section {
+    title: str
+    action: str
+    rows: Vec<Item>
+}
+
+@derive(std.Json)
+pub struct Sheet {
+    title: str
+    intro: str
+    sections: Vec<Section>
+}
+
+pub fn row(r: Item, action: str) -> str {
+    let bad = if r.bad { " bad" } else { "" }
+    let body = "<span class='copy'><b>${esc(r.label)}</b><span>${esc(r.note)}</span></span><span class='datum'>${esc(r.value)}</span>"
+    if action.is_empty() || r.id.is_empty() {
+        return "<div class='item$bad'>$body</div>"
+    }
+    "<button class='item$bad' data-do='${esc(action)}' data-value='${esc(r.id)}'>$body<span class='chev'>›</span></button>"
+}
+
+pub fn section(s: Section) -> str {
+    let h = "<section><h3>${esc(s.title)}</h3>"
+    for r in s.rows { h.push(row(r, s.action)) }
+    if s.rows.is_empty() { h.push(empty("No matching results.")) }
+    h.push("</section>")
+    h
+}
+
+pub fn sheet(s: Sheet) -> str {
+    let h = "<article><h1>${esc(s.title)}</h1><p>${esc(s.intro)}</p>"
+    for part in s.sections { h.push(section(part)) }
+    h.push("</article>")
+    h
+}
+
+@derive(std.Json)
+pub struct Shell {
+    grouped: bool
+    title: str
+    scenario: str
+    current: str
+    pages: Vec<str>
+    checks: u64
+    runs: Vec<Item>
+    service: str
+    services: Vec<Item>
+    tick: u64
+    end: u64
+}
+
+pub fn options(items: Vec<Item>, selected: str) -> str {
+    let h = ""
+    for item in items {
+        let pick = if item.id == selected { " selected" } else { "" }
+        h.push("<option value='${esc(item.id)}'$pick>${esc(item.label)}</option>")
+    }
+    h
+}
+
+pub fn mark() -> str {
+    "<svg width='33' height='32' viewBox='0 0 34 32' aria-hidden='true'><path d='M1 21l16 8 16-8M1 15l16 8 16-8' fill='none' stroke='currentColor' stroke-width='3'/><path d='M17 0l17 9-17 9L0 9Z' fill='currentColor'/></svg>"
+}
+
+pub fn shell(s: Shell) -> str {
+    let h = "<header><button class='brand' data-do='page' data-value='Investigate' aria-label='RLab home'>${mark()}RLab</button>
+    <select aria-label='Recording' id='runs'>${options(s.runs,s.title)}</select>
+    <nav aria-label='Workspace'>"
+    for page in ["Investigate", "Explore", "Compare"] {
+        let active = if page==s.current || (page=="Explore" && s.current!="Compare" && s.current!="Investigate") { " aria-current='page'" } else { "" }
+        let action = if page=="Explore" { "explore" } else { "page" }
+        h.push("<button data-do='$action' data-value='$page'$active>$page</button>")
+    }
+    h.push("</nav><button class='push ghost find' data-do='find' aria-label='Find a service or view' title='Find · ⌘ K'><svg width='20' height='20' viewBox='0 0 20 20' fill='none' stroke='currentColor' stroke-width='1.6'><circle cx='8' cy='8' r='6'/><path d='M13 13L18 18'/></svg></button>
+    <button class='primary' data-do='edit'><svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2 14l1-4L12 1l3 3-9 9Z M10 3l3 3'/></svg>Build</button></header>
+    <main id='main' tabindex='-1'>")
+    if s.current=="Investigate" {
+        h.push("<div id='page' class='network'></div>")
+        let lens = if s.grouped { "Impact" } else { "Trace" }
+        h.push("<div class='lab' aria-label='State inspector' hidden><div class='inspect-title'><button class='ghost compact' data-do='catalog'>Index</button><span>State inspector</span><button id='map-request' hidden>Follow on map</button><button data-do='dismiss' aria-label='Close state inspector' title='Close · Esc'>×</button></div>
+        <aside id='library'><div id='outcome'></div><div id='catalog'></div></aside>
+        <div class='replay'>
+        <div id='headline'></div>
+        <div class='row evidence'><button data-do='lens' data-value='$lens'>$lens</button>
+        <button data-do='lens' data-value='Capacity'>Capacity</button>
+        <button data-do='lens' data-value='Dependencies'>Dependencies</button>
+        <button data-do='lens' data-value='Evidence'>Details</button>
+        <button class='push' data-do='serviceMetric'>Metrics ↗</button>
+        <button data-do='edit' id='edit-here'>Edit</button></div>
+        <div id='lens'><div id='picture'></div><div id='detail'></div></div>
+        <div id='probe'></div>
+        <div class='timeline'><div class='row control'><button data-do='play' id='play' aria-label='Play replay' disabled>▶</button>
+        <button data-do='step' data-value='-1' aria-label='Previous millisecond'>←</button><input id='clock' type='number' aria-label='Time in milliseconds' min='0' max='${s.end-1}' value='${s.tick}'><b>ms</b><button data-do='step' data-value='1' aria-label='Next millisecond'>→</button>
+        <button data-do='first' id='first'>First failure</button><button data-do='pin' id='pin'>Pin time</button><span class='push' id='bucket'></span><button data-do='zoom' id='zoom'>Show full run</button></div>
+        <div id='trace'></div></div></div></div>")
+    } else {
+        h.push("<div id='page'><div class='subnav'>")
+        for p in s.pages {
+            if p=="Compare" || p=="Investigate" { continue }
+            let active = if p==s.current { " aria-current='page'" } else { "" }
+            if s.current!="Compare" { h.push("<button data-do='page' data-value='$p'$active>$p</button>") }
+        }
+        h.push("</div></div>")
+    }
+    h.push("</main><div role='status' id='status'></div>")
+    h
+}

@@ -150,6 +150,26 @@ count from `--trace`. A damaged selected checkpoint must fail inspection.
 A silent restart from zero would violate that test even if its answer
 looked identical.
 
+## Following a request across checkpoints
+
+A failure at 500 ms can belong to a checkout that started at 400 ms.
+Resuming at 500 ms would omit the earlier pricing call. For
+[`request.inspect`](../reference/api.md#follow-a-failure), the
+[query](../../src/query.rs) checks the selected failure against the
+stored row, then steps back from the checkpoint at or before the failure.
+It stops at the first checkpoint whose last allocated operation serial
+is smaller than the root ID. This is the latest checkpoint before launch.
+
+The engine replays all competing work. The [observer](../../src/observation.rs)
+collects events only for the selected root. At each launch it copies the
+parent's operation serial and the attempt number. It counts an operation
+as live until the arena releases it, including any work that continues
+after a caller timeout. Inspection can end at the first complete tick
+with no live operations for that root after launch. The query checks
+the selected failure against the replayed events before returning them.
+These observations live only for the query. The checkpoint and recording
+formats stay the same.
+
 ## File and compatibility boundaries
 
 The SQLite schema is private to the binary. The writer uses an indexed

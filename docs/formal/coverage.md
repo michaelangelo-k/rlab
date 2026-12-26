@@ -53,6 +53,16 @@ document by restarting at zero would fail this check. It separately
 moves a recording away from its source files and rejects damaged,
 missing or misattributed data.
 
+The [RPC checks](../../tests/rpc.rs) compare one member of a group of
+ten failed checkouts with every event for that root in a detailed run.
+Pricing and payment run in sequence and share the same parent. The
+checks reject a sibling ID, a start event and a metrics-only recording.
+In a second case, four callers compete for one database session. Its
+owner times out and retries at 5 ms. The retry is refused while the
+first attempt holds the session until 20 ms. Inspection must include
+that final release. Moving the timeout to 64 ms with checkpoints every
+millisecond requires 65 reads to reach ingress and must return an error.
+
 These tests can catch missing state in serialization and a wrong replay
 boundary. Both paths use the same transition code, so agreement alone
 cannot establish that a simulated deadline represents the intended

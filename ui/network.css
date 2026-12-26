@@ -1,0 +1,247 @@
+/* Graph viewport and the linked service inspector. */
+#page.network {
+  --ink:#192334;--muted:#607084;--line:#dfe5ec;--indigo:#414ac5;--alarm:#d64d31;
+  --pad:clamp(15px,1.35vw,22px);--tool-height:55px;--control:#cfd7e2;
+  display:grid;grid-template-columns:minmax(0,1fr) clamp(334px,26vw,450px);grid-template-rows:minmax(0,1fr);
+  width:100%;height:calc(100dvh - var(--bar));min-height:495px;margin:0;padding:0;
+  background:white;color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums;
+}
+#page.network.expanded {grid-template-columns:minmax(0,1fr)}
+#page.network.expanded .net-side {display:none}
+.network :is(.net-stage,.net-side,#net-panel,#net-grid) {display:flex;flex-direction:column;min-width:0;min-height:0}
+.network :where(span,p,kbd) {color:var(--muted)}
+.network .alert {color:var(--red)}
+.network button {background:none;border:0;border-radius:0;padding:0;transform:none;font-weight:510}
+.network button:hover {color:var(--indigo)}
+.network :focus-visible {outline-color:var(--indigo);outline-offset:-2px}
+.net-stage {container-type:inline-size}
+.net-tools,.net-switch,.net-criteria,.net-criteria label,.net-legend,.net-zoom,.net-search,.net-time>div:first-child,
+.net-stats,.net-tabs,.net-actions,.net-jump,.net-endpoints {display:flex;align-items:center}
+.net-tools,.net-search {flex:none;min-height:var(--tool-height);border-bottom:1px solid var(--line);padding:0 var(--pad)}
+.net-tools {gap:16px}
+.net-tools>b {font-size:15px;letter-spacing:-.02em;font-weight:610;white-space:nowrap}
+.net-switch {flex:none;gap:1px;padding:2px;border-radius:6px;border:1px solid #d5dae2;background:#f3f5f8}
+.net-switch button {padding:0 12px;font-size:12px;line-height:24px;color:#526174;border-radius:4px;font-weight:550}
+.net-switch [aria-pressed=true] {background:white;color:#252d7d;box-shadow:0 1px 3px #15274624,0 0 0 1px #1720440a}
+#net-count {font-size:12px;line-height:1.45;white-space:pre-wrap}
+.net-criteria {margin-left:auto;gap:9px;font-size:12px;flex:none}
+.net-criteria label {gap:7px;min-width:0;font-size:12px;color:var(--muted);white-space:nowrap}
+.net-criteria input,.net-criteria button,.net-actions :is(select,button) {
+  font-size:12px;border:1px solid var(--control);border-radius:5px;height:30px;color:#35465c;padding:0 9px;
+}
+.net-criteria input {width:68px;padding-right:2px;margin:0;font:12px var(--mono);color:var(--ink)}
+.net-criteria button:before {content:"";display:inline-block;width:6px;height:6px;margin:0 6px 2px 0;background:var(--alarm);border-radius:50%}
+.net-criteria button[aria-pressed=true] {border-color:#eaa090;background:#fff2ee;color:#aa361e}
+.net-criteria button:hover,.net-actions :is(select,button):hover {background:#f3f6fa}
+
+/* Keep navigation and the legend inside the canvas coordinates. */
+.net-map {
+  position:relative;flex:1;min-height:0;isolation:isolate;overflow:hidden;
+  background:radial-gradient(#dce3ed .7px,transparent .9px) center / 18px 18px,#f7f9fc;
+}
+.net-map canvas {position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+.net-map canvas:active {cursor:grabbing}
+.net-legend,.net-zoom,#net-reset,#net-tip {
+  position:absolute;border:1px solid #d9e0ea;border-radius:6px;background:#fffffffa;
+  box-shadow:0 1px 3px #1f32450d,0 2px 8px #1f324505;
+}
+.net-legend,.net-zoom {bottom:15px;min-height:32px}
+.net-legend {left:var(--pad);max-width:calc(100% - 2*var(--pad) - 158px);gap:7px;font-size:12px;padding-left:10px}
+#net-key {color:#465973;line-height:1.35;padding:5px 0}
+#net-help {width:29px;height:30px;flex:none;font-size:14px;color:var(--indigo);border-left:1px solid var(--line)}
+.net-zoom {right:var(--pad)}
+.net-zoom button {display:grid;place-items:center;min-width:32px;height:30px;color:#36465c;font-size:17px}
+#net-fit {min-width:50px;font:12px var(--mono)}
+#net-full {border-left:1px solid var(--line)}
+.net-zoom button:hover,#net-help:hover,#net-full[aria-pressed=true] {background:#eef1fa;color:var(--indigo)}
+.net-zoom button:first-child {border-radius:5px 0 0 5px}
+.net-zoom button:last-child,#net-help {border-radius:0 5px 5px 0}
+#net-reset {top:13px;left:50%;transform:translateX(-50%);padding:7px 12px;color:var(--indigo);font-size:12px}
+#net-reset:hover {background:#eef0ff}
+#net-tip {
+  z-index:2;pointer-events:none;white-space:pre-line;overflow-wrap:anywhere;max-width:min(310px,95%);
+  background:white;padding:9px 12px;box-shadow:0 4px 16px #13284518;font:12px/1.6 var(--mono);color:#445468;
+}
+#net-tip::first-line {font-weight:620;color:var(--ink)}
+
+/* Time range. The selection and readout share the plot's coordinate space. */
+.net-time {flex:none;border-top:1px solid var(--line);padding:11px var(--pad) 32px}
+.net-time>div:first-child {justify-content:space-between;font-size:12px;margin-bottom:8px;gap:7px}
+#net-window {color:var(--indigo);font:12px/1.6 var(--mono);white-space:normal;text-align:right}
+#net-window:hover {text-decoration:underline;text-underline-offset:3px}
+#net-brush {
+  position:relative;height:clamp(37px,5.5vh,65px);border-bottom:1px solid #c8d0de;cursor:crosshair;
+  background:linear-gradient(to right,#cdd5e34d 1px,transparent 1px) left/16.66667% 100%;
+  touch-action:none;user-select:none;
+}
+#net-brush .strip-ink {fill:var(--indigo)}
+#net-brush .hot {fill:var(--alarm);stroke:var(--alarm);vector-effect:non-scaling-stroke;stroke-width:.7px}
+#net-brush>i {position:absolute;top:-3px;bottom:0;background:#414ac523;border-inline:2px solid #3139b4;pointer-events:none}
+#net-brush>output {
+  position:absolute;bottom:calc(100% + 6px);transform:translateX(-50%);z-index:1;pointer-events:none;
+  background:#1b263b;color:white;padding:5px 8px;border-radius:4px;font:11px/1.4 var(--mono);white-space:nowrap;
+}
+.net-scale {position:absolute;top:calc(100% + 6px);width:100%;display:flex;justify-content:space-between;pointer-events:none}
+.net-scale span {display:flex;width:0;justify-content:center;font:11px var(--mono)}
+.net-scale span:first-child {justify-content:flex-start}
+.net-scale span:last-child {justify-content:flex-end}
+
+/* The index scrolls independently so selection and context stay visible. */
+.net-side {border-left:1px solid #d8dee8}
+.net-search {gap:9px;color:var(--muted)}
+.net-search:focus-within {box-shadow:inset 0 -2px var(--indigo)}
+.net-search input {flex:1;margin:0;border:0;padding:0;outline:0;font-size:14px;color:var(--ink);height:34px;background:none}
+.net-search input::placeholder {color:#67788e}
+.net-search kbd {padding:2px 5px;background:#f7f8fb;border:1px solid var(--line);font:12px var(--mono);border-radius:4px;box-shadow:none}
+#net-panel,#net-grid,.net-scroll {flex:1;min-height:0}
+.net-summary {padding:16px var(--pad) 15px;overflow:auto;max-height:65%;flex:none}
+.net-summary h2 {font-size:20px;letter-spacing:-.03em;font-weight:600;overflow-wrap:anywhere}
+.net-summary p {font-size:12px;line-height:1.5;margin:5px 0 0;overflow-wrap:anywhere}
+#net-back,.net-jump button {font-size:12px;color:var(--indigo);line-height:1.65}
+#net-back {margin-bottom:8px;white-space:normal;text-align:left;overflow-wrap:anywhere}
+#net-back:hover,.net-jump button:hover,.net-endpoints button:hover {text-decoration:underline;text-underline-offset:3px}
+.net-endpoints {gap:7px;font-size:16px}
+.net-endpoints button {overflow-wrap:anywhere;white-space:normal;letter-spacing:-.025em;font-weight:590;text-align:left}
+#net-reverse {margin-left:auto;flex:none;padding:0 5px;height:26px;border:1px solid var(--control);border-radius:5px;color:var(--indigo)}
+.net-stats {margin-top:15px;justify-content:space-between;gap:10px 12px;flex-wrap:wrap}
+.net-stats span {display:block;font-size:12px}
+.net-stats b {display:block;margin-top:4px;font-size:16px;font-weight:580;letter-spacing:-.025em}
+.net-actions {margin-top:15px;gap:6px;flex-wrap:wrap}
+.net-actions select {padding:0 4px;flex:1}
+#net-path {background:var(--indigo);border-color:var(--indigo);color:white}
+#net-path:hover {background:#343daa}
+.net-jump {margin-top:11px;gap:14px;flex-wrap:wrap}
+.net-tabs {flex:none;gap:16px;overflow-x:auto;padding:0 var(--pad);scrollbar-width:thin}
+.net-tabs button {font-size:12px;padding:7px 0 9px;border-bottom:2px solid transparent;color:#526174;font-weight:540}
+.net-tabs [aria-pressed=true] {border-color:var(--indigo);color:var(--indigo)}
+.net-cols,.network .net-row {
+  display:grid;grid-template-columns:minmax(0,1fr) 24% 26%;align-items:center;
+  text-align:right;column-gap:5px;width:100%;padding:0 var(--pad);
+}
+.net-cols {min-height:32px;border-block:1px solid var(--line);background:#f6f8fa;font-size:12px;font-weight:510}
+.net-cols span {color:#445468}
+.net-cols span:first-child,.net-row b {text-align:left}
+.net-scroll {overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.net-scroll .empty {padding:18px var(--pad);font-size:13px;text-align:left;margin:0}
+.network .net-row {
+  position:relative;isolation:isolate;min-height:35px;font:12px/1.4 var(--mono);
+  padding-block:7px;border-bottom:1px solid #e8ecf1;
+}
+.net-row>svg {position:absolute;inset:0;z-index:-1;pointer-events:none;width:100%;height:100%;fill:#eaf0fb}
+.net-row b,.net-row span {font-weight:480;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.net-row b span {display:block;color:var(--muted);font:12px/1.45 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+.net-row>span:not(.alert) {color:#34445a}
+button.net-row:hover,button.net-row:focus-visible {background:#f2f5fc;color:#3139b4}
+button.net-row:hover>svg,button.net-row:focus-visible>svg {fill:#e1e8fa}
+.net-row i {display:inline-block;width:7px;height:7px;border-radius:50%;margin:0 8px 1px 0}
+.network .group-1 {background:#315cb8}
+.network .group-2 {background:#147e7d}
+.network .group-3 {background:#7259b3}
+.network .group-4 {background:#aa6b43}
+.network .group-5 {background:#256580}
+.network .group-6 {background:#9c5364}
+.network .group-7 {background:#39664b}
+.network .group-8 {background:#576594}
+#net-next {width:100%;padding:12px var(--pad);font-size:12px;text-align:left;color:var(--indigo)}
+#net-next:hover {background:#f4f6fb}
+
+@container (max-width:685px) {
+  .net-tools {flex-wrap:wrap;gap:6px 11px;padding-block:9px}
+  #net-count {order:3;flex-basis:100%}
+  .net-switch button {padding:0 8px}
+}
+@container (max-width:420px) {
+  .net-criteria {gap:5px}
+  .net-criteria label {gap:4px}
+  .net-criteria input {width:47px}
+  .net-criteria button {padding-inline:6px}
+  .net-switch button {padding:0 6px}
+  .net-legend {bottom:10px;font-size:11px}
+  .net-zoom {bottom:10px}
+  .net-scale span:nth-child(even) {visibility:hidden}
+}
+@media (max-width:1220px) {
+  header nav:has([data-value="Investigate"]) {position:static;transform:none;margin-inline:auto}
+  header:has([data-value="Investigate"]) .find {margin-left:0}
+}
+@media (max-width:800px) {
+  #page.network {--pad:13px;--tool-height:48px;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(420px,65dvh) minmax(520px,80dvh);height:auto}
+  #page.network.expanded {grid-template-rows:max(440px,calc(100dvh - var(--bar)))}
+  .net-side {border-left:0;border-top:1px solid var(--line)}
+  .net-time {padding-block:7px 27px}
+  .net-search input {font-size:16px}
+  header nav:has([data-value="Investigate"]) button {padding-inline:7px}
+}
+@media (max-width:420px) {
+  header nav:has([data-value="Investigate"]) {gap:1px;padding-inline:0}
+  header nav:has([data-value="Investigate"]) button {font-size:12px;padding-inline:5px}
+}
+
+.net-row[data-operation] b,.net-row[data-operation] b span,.net-row:not(button) b {
+  white-space:normal;overflow-wrap:anywhere;text-overflow:clip;
+}
+.net-row[data-operation] b {font-weight:550}
+#net-rail {display:none;position:absolute;inset:0;overflow:auto}
+.one-hop #net-rail {display:block}
+.one-hop :is(.net-map canvas,.net-zoom) {display:none}
+.net-fan {min-width:800px;min-height:380px;width:100%;height:100%;display:block}
+.net-fan text {font:12px var(--mono);dominant-baseline:middle;fill:var(--ink)}
+.net-fan .fan-count {font:550 13px -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+.net-fan .fan-total {fill:var(--muted)}
+.net-fan .fan-title {font:620 17px var(--mono)}
+.net-fan .net-in {color:#0a847e}
+.net-fan .net-out {color:#5149cf}
+.net-fan .port {stroke:currentColor;stroke-width:4;stroke-linecap:round}
+.net-fan .volume {fill:currentColor}
+.branch {color:inherit;cursor:pointer}
+.branch circle {fill:currentColor}
+.branch .band {stroke:currentColor;fill:none;stroke-opacity:.55}
+.branch.minor .band {stroke-opacity:.31}
+#net-rail.lit .branch:not(.lit),#net-rail:has(.picked):not(.lit) .branch:not(.picked) {opacity:.27}
+.branch:is(.picked,.lit) .band {stroke-opacity:1;stroke-width:3}
+.branch:is(.picked,.lit) text {font-weight:700}
+@media (max-width:380px) {
+  .net-tools {gap:6px}
+  .net-criteria label {font-size:11px}
+  .net-criteria button {font-size:11px}
+}
+
+#net-home {float:right;margin:-5px -5px 0 0;width:28px;height:28px;color:var(--muted);font-size:20px;border-radius:4px}
+#net-home:hover {color:var(--ink);background:#f2f4fa}
+.net-row[data-chain] b span {white-space:normal;overflow-wrap:anywhere}
+.net-map .net-fan .tag {pointer-events:bounding-box}
+.net-time b span {padding-left:12px;font-weight:400}
+@container(max-width:440px){.net-time b span{display:none}}
+
+/* A role identifies the service within a city. Keep both lines visible and
+   reserve the same row height in the virtualized activity list. */
+.net-city {font-size:12px;line-height:1.5;color:var(--muted);margin-bottom:2px}
+#net-panel.city-services .net-row b,
+#net-panel.city-services .net-row b span {
+  white-space:normal;overflow-wrap:anywhere;line-height:1.32;text-overflow:clip;
+}
+#net-panel.city-services .net-row b {
+  font:550 13px/1.35 -apple-system,BlinkMacSystemFont,Arial,sans-serif;
+}
+#net-panel.city-services .net-row b span {margin-top:2px}
+#net-panel.city-services .net-row b:has(i) {position:relative;padding-left:14px}
+#net-panel.city-services .net-row i {position:absolute;left:0;top:5px}
+#net-panel.city-services .net-row>span {font-size:11.5px}
+#net-panel.city-services .net-endpoints button {line-height:1.25}
+#net-panel.city-services .service-evidence select {font-family:inherit;font-size:13px}
+#rack.city-services {--service:clamp(155px,16cqw,208px)}
+.network #rack.city-services .signal {height:34px}
+#rack.city-services .signal b {
+  font:550 12px/1.26 -apple-system,BlinkMacSystemFont,Arial,sans-serif;
+}
+#rack.city-services .signal small {display:block;color:var(--muted);font-size:11px;font-weight:450}
+@container(max-width:640px) {
+  #rack.city-services {--service:132px}
+  #rack.city-services .signal b {font-size:11.5px;padding-left:9px}
+}
+@container(max-width:535px) {
+  #rack.city-services .time-plot {grid-template-columns:var(--service) var(--peer) minmax(0,1fr) var(--rest) var(--metric)}
+}
+#net-rail.city-services .net-fan .fan-title {font:600 14px -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+#net-rail.city-services .net-fan .fan-city {font:12px -apple-system,BlinkMacSystemFont,Arial,sans-serif;fill:var(--muted)}
+#net-rail.city-services .net-fan .tag text:not(.volume) {font:12px -apple-system,BlinkMacSystemFont,Arial,sans-serif}

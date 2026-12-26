@@ -1,0 +1,87 @@
+namespace studio
+
+pub fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub fn num(n: u64) -> str {
+    let v = "$n"
+    let r = ""
+    for i in 0..v.len() {
+        if i > 0 && (v.len() - i) % 3 == 0 { r.push(",") }
+        r.push(v[i..i+1])
+    }
+    r
+}
+
+pub fn pair(k: str, v: str) -> str {
+    "<div class='pair'><span>${esc(k)}</span><b>${esc(v)}</b></div>"
+}
+
+pub struct Link {
+    action: str
+    value: str
+    label: str
+    cls: str
+}
+
+pub fn link(item: Link) -> str {
+    "<button class='${esc(item.cls)}' data-do='${esc(item.action)}' data-value='${esc(item.value)}'>${esc(item.label)}</button>"
+}
+
+pub fn empty(message: str) -> str {
+    "<p class='empty'>${esc(message)}</p>"
+}
+
+test "text stays literal in labels, input values and SVG" {
+    assert esc("A&B <x> '\"") == "A&amp;B &lt;x&gt; &#39;&quot;"
+    assert num(3020001) == "3,020,001"
+}
+
+priv fn view(which: u32, data: str) -> str fails { std.json.Bad } {
+    match which {
+        1 => picture(std.json.decode<Frame>(data)?)
+        2 => readout(std.json.decode<Readout>(data)?)
+        4 => shell(std.json.decode<Shell>(data)?)
+        5 => sheet(std.json.decode<Sheet>(data)?)
+        7 => chart(std.json.decode<Chart>(data)?)
+        8 => browser(std.json.decode<Browser>(data)?)
+        9 => findings(std.json.decode<Findings>(data)?)
+        10 => scenario(std.json.decode<Scenario>(data)?)
+        11 => neighbors(std.json.decode<Neighbors>(data)?)
+        12 => panel(std.json.decode<Panel>(data)?)
+        13 => workbench(std.json.decode<Workbench>(data)?)
+        14 => board(std.json.decode<Board>(data)?)
+        15 => atlas(std.json.decode<Atlas>(data)?)
+        16 => comparison_view(std.json.decode<Comparison>(data)?)
+        17 => waterfall(std.json.decode<Waterfall>(data)?)
+        18 => catalog_view(std.json.decode<Catalog>(data)?)
+        19 => impact_view(std.json.decode<Impact>(data)?)
+        20 => totals(std.json.decode<RunSummary>(data)?)
+        21 => losses(std.json.decode<Losses>(data)?)
+        22 => spans(std.json.decode<Spans>(data)?)
+        23 => system_view(std.json.decode<SystemView>(data)?)
+        24 => strips(std.json.decode<Strips>(data)?)
+        25 => snapshot(std.json.decode<Vec<Item>>(data)?)
+        26 => pressure(std.json.decode<Pressure>(data)?)
+        27 => pressure_events(std.json.decode<PressureEvents>(data)?)
+        28 => network(std.json.decode<Network>(data)?)
+        29 => inspector(std.json.decode<Inspector>(data)?)
+        30 => network_rows(std.json.decode<NetworkRows>(data)?)
+        31 => fan(std.json.decode<Fan>(data)?)
+        32 => failure_window(std.json.decode<FailureWindow>(data)?)
+        33 => request_summary(std.json.decode<RequestSummary>(data)?)
+        34 => request_controls(std.json.decode<RequestControls>(data)?)
+        _ => ""
+    }
+}
+
+@export("render")
+pub fn render(which: u32, input: [u8], mut output: [u8]) -> u32 {
+    let data = std.text.from_utf8_slice(input) ?? return 0
+    let html = view(which, data) ?? return 0
+    if html.len() <= output.len() {
+        for j in 0..html.len() { output[j] = html.byte(j) }
+    }
+    html.len().to_u32()
+}

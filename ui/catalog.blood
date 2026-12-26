@@ -1,0 +1,114 @@
+namespace studio
+
+test "untimed findings and a finding at zero remain distinguishable in the index" {
+    let v = CatalogRow {name:"quota <limit>",note:"Pool size",value:"Config",hint:"",tone:"check",icon:"",active:false}
+    let h = catalog_row(v,0)
+    assert h.contains("quota &lt;limit&gt;")
+    assert h.contains("Config")
+    assert !h.contains("0 ms")
+    let timed = CatalogRow {name:"start",note:"",value:"0 ms",hint:"",tone:"check",icon:"",active:true}
+    let t = catalog_row(timed,1)
+    assert t.contains("0 ms")
+    assert t.contains("aria-current='true'")
+}
+
+@derive(std.Json)
+pub struct CatalogRow {
+    name: str
+    note: str
+    value: str
+    hint: str
+    tone: str
+    icon: str
+    active: bool
+}
+
+@derive(std.Json)
+pub struct CatalogGroup {
+    label: str
+    mode: str
+    count: u64
+    rows: Vec<CatalogRow>
+}
+
+@derive(std.Json)
+pub struct Catalog {
+    tab: str
+    query: str
+    filters: Vec<Item>
+    orders: Vec<Item>
+    filter: str
+    order: str
+    groups: Vec<CatalogGroup>
+    status: str
+    empty_text: str
+    notice: str
+    total: u64
+    offset: u64
+    end: u64
+}
+
+priv fn catalog_icon(icon: str) -> str {
+    let path = match icon {
+        "search" => "<circle cx='6.5' cy='6.5' r='5'/><path d='M10 10l4 4'/>"
+        "database" => "<ellipse cx='8' cy='4' rx='5.5' ry='2.5'/><path d='M2.5 4v8a5.5 2.5 0 0 0 11 0V4M2.5 8a5.5 2.5 0 0 0 11 0'/>"
+        "service" => "<path d='M8 1l6 3.5v7L8 15l-6-3.5v-7L8 1Zm0 14V8L2 4.5M8 8l6-3.5'/>"
+        "first" => "<circle cx='8' cy='8' r='6.3'/><path d='M8 4.6v4M8 11.4v.1'/>"
+        _ => return ""
+    }
+    "<svg width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' stroke='currentColor' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round' fill='none'>$path</svg>"
+}
+
+priv fn catalog_row(v: CatalogRow, i: u64) -> str {
+    let active = if v.active { " aria-current='true'" } else { "" }
+    let h = "<button type='button' class='index-row' title='${esc(v.hint)}' data-tone='${esc(v.tone)}' data-index='$i'$active>"
+    h.push(catalog_icon(v.icon))
+    h.push("<span><b>${esc(v.name)}</b>")
+    if !v.note.is_empty() { h.push("<span>${esc(v.note)}</span>") }
+    h.push("</span><span class='index-value'>${esc(v.value)}</span></button>")
+    h
+}
+
+pub fn catalog_view(c: Catalog) -> str {
+    let h = "<div class='catalog'><div class='index-modes' role='group' aria-label='Browse recording'>"
+    for tab in ["Issues","Services","Routes","Checks"] {
+        let pressed = if tab==c.tab { "true" } else { "false" }
+        h.push("<button type='button' data-mode='$tab' aria-pressed='$pressed'>$tab</button>")
+    }
+    h.push("</div><div class='index-query'>${catalog_icon("search")}<input type='search' aria-label='Search ${esc(c.tab)}' placeholder='Search ${esc(c.tab)}' spellcheck='false' autocomplete='off' value='${esc(c.query)}'></div>")
+    if !c.filters.is_empty() {
+        h.push("<div class='index-options'><select aria-label='Filter ${esc(c.tab)}' data-field='filter'>${options(c.filters,c.filter)}</select>")
+        if !c.orders.is_empty() { h.push("<select aria-label='Sort ${esc(c.tab)}' data-field='order'>${options(c.orders,c.order)}</select>") }
+        h.push("</div>")
+    }
+    if !c.notice.is_empty() { h.push("<p class='index-notice'>${esc(c.notice)}</p>") }
+    h.push("<div class='index-list'>")
+    let i = 0u64
+    for g in c.groups {
+        if !g.label.is_empty() {
+            h.push("<div class='index-group'><b>${esc(g.label)}</b><span>${num(g.count)}</span>")
+            if !g.mode.is_empty() {
+                h.push("<button type='button' data-more='${esc(g.mode)}' aria-label='Show all ${esc(g.label)}'>View all →</button>")
+            }
+            h.push("</div>")
+        }
+        for r in g.rows {
+            h.push(catalog_row(r,i))
+            i+=1
+        }
+    }
+    if i==0 {
+        h.push("<div class='index-empty'>${esc(c.empty_text)}")
+        if !c.query.is_empty() || c.filter!="all" { h.push("<button type='button' data-reset>Clear filters</button>") }
+        else if c.tab=="Issues" { h.push("<button type='button' data-mode='Services'>Browse services →</button>") }
+        h.push("</div>")
+    }
+    h.push("</div><div class='index-foot'><span role='status'>${esc(c.status)}</span>")
+    if c.offset>0 || c.end<c.total {
+        let prev = if c.offset==0 { " disabled" } else { "" }
+        let next = if c.end==c.total { " disabled" } else { "" }
+        h.push("<button type='button' aria-label='Previous page' data-page='-1'$prev>←</button><button type='button' aria-label='Next page' data-page='1'$next>→</button>")
+    }
+    h.push("</div></div>")
+    h
+}

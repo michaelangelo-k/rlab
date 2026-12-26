@@ -1,0 +1,278 @@
+namespace studio
+@derive(std.Json)
+pub struct AttemptEvent {
+    target: str
+    kind: str
+    tick_ms: u64
+    operation: u64
+    root: u64
+    count: u64
+}
+
+@derive(std.Json)
+pub struct Waterfall {
+    events: Vec<AttemptEvent>
+    tick: u64
+    more: bool
+}
+
+// The recorder assigns each attempt its own operation ID. A retry is a
+// new start. "released" describes receiver work after the caller returned.
+priv struct Attempt {
+    first: u64
+    begin: Option<u64> = .None
+    outcome: Option<u64> = .None
+    detached: Option<u64> = .None
+    released: Option<u64> = .None
+    count: u64 = 0
+}
+
+@derive(Copy)
+priv struct TraceScale {
+    first: u64
+    span: u64
+    sequence: bool
+}
+
+priv fn attempt_style(kind:str) -> str {
+    match kind {
+        "ok" | "2xx" | "3xx" => "ok"
+        "cancelled" => "cancel"
+        "downstream" => "forwarded"
+        "connection_limit" | "unavailable" | "timeout" | "pool_full" | "queue_full" | "acquire_timeout" | "4xx" | "5xx" => "fault"
+        _ => "unknown"
+    }
+}
+
+priv fn attempt_label(kind:str) -> str {
+    match kind {
+        "connection_limit" => "Connection limit"
+        "acquire_timeout" => "Acquire timeout"
+        "pool_full" => "Pool full"
+        "queue_full" => "Queue full"
+        "downstream" => "Downstream"
+        "cancelled" => "Cancelled"
+        "timeout" => "Timeout"
+        "unavailable" => "Unavailable"
+        "ok" => "OK"
+        _ => esc(kind)
+    }
+}
+
+priv fn trace_x(offset:u64, span:u64) -> str {
+    if span == 0 { return "50%" }
+    let x = (offset.to_f64() / span.to_f64() * 100000.0 + 0.5).to_u64()
+    let d = "${1000+x%1000}"
+    "${x/1000}.${d[1..]}%"
+}
+
+priv fn event_x(w: Waterfall, scale:TraceScale, i:u64) -> str {
+    trace_x(if scale.sequence { i } else { w.events[i].tick_ms - scale.first }, scale.span)
+}
+
+priv fn trace_axis(w:Waterfall, scale:TraceScale) -> (str,str) {
+    let labels = "<svg class='wf-axis' height='23' width='100%' aria-hidden='true'>"
+    let grid = ""
+    let divisions = if !scale.sequence && scale.first+scale.span > 9999 { 1u64 } else { std.num.min(3u64, scale.span) }
+    for j in 0..=divisions {
+        let offset = if divisions == 0 { 0u64 } else {
+            (scale.span/divisions)*j + (scale.span%divisions)*j/divisions
+        }
+        let x = trace_x(offset,scale.span)
+        let anchor = if divisions == 0 { "middle" } else if j == 0 { "start" } else if j == divisions { "end" } else { "middle" }
+        let label = if scale.sequence { num(offset+1) } else { "${num(scale.first+offset)} ms" }
+        labels.push("<text x='$x' y='16' text-anchor='$anchor'>$label</text>")
+        grid.push("<line class='wf-grid' x1='$x' x2='$x' y1='0' y2='100%'/>")
+    }
+    if !scale.sequence && w.tick >= scale.first && w.tick-scale.first <= scale.span {
+        let x = trace_x(w.tick-scale.first,scale.span)
+        grid.push("<line class='wf-cursor' x1='$x' x2='$x' y1='0' y2='100%'/>")
+    }
+    labels.push("</svg>")
+    (labels,grid)
+}
+
+priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
+    let first = w.events[a.first]
+    let id = first.operation
+    let route = esc(first.target)
+    let status = if a.outcome is .Some(i) { attempt_label(w.events[i].kind) } else { "No outcome" }
+    let style = if a.outcome is .Some(i) { attempt_style(w.events[i].kind) } else { "unknown" }
+    let time = w.events[a.outcome ?? a.first].tick_ms
+    let n = if a.count == 1 { "1 event" } else { "${a.count} events" }
+    let title = "#$id · $route · $n"
+    let extra = ""
+    let plot = "<svg class='wf-bar' aria-hidden='true' width='100%' height='100%'>$grid"
+    let elapsed = "—"
+    if a.begin is .Some(start) {
+        let start_ms = w.events[start].tick_ms
+        let x = event_x(w,scale,start)
+        if w.events[start].kind == "retry" { extra.push("Retry") }
+        title.push(" · ${w.events[start].kind} ${num(start_ms)} ms")
+        if a.outcome is .Some(stop) {
+            let end_ms = w.events[stop].tick_ms
+            if end_ms >= start_ms {
+                elapsed = "${num(end_ms-start_ms)} ms"
+                let end = event_x(w,scale,stop)
+                plot.push("<line class='wf-line' x1='$x' x2='$end' y1='50%' y2='50%'/>")
+            }
+        }
+        if scale.sequence || a.outcome.is_none() {
+            plot.push("<circle class='wf-start' cx='$x' cy='50%' r='3'/>")
+        }
+    } else { title.push(" · Start missing") }
+    if a.outcome is .Some(stop) {
+        if a.begin.is_none() { extra.push("Start missing") }
+        let end = event_x(w,scale,stop)
+        title.push(" · $status ${num(time)} ms")
+        if elapsed == "0 ms" && !scale.sequence {
+            plot.push("<svg x='$end' y='50%' overflow='visible'><path d='M0 -6L6 0 0 6 -6 0Z'/></svg>")
+        } else {
+            plot.push("<circle cx='$end' cy='50%' r='3.7'/>")
+        }
+    } else { title.push(" · No outcome recorded") }
+    if a.detached is .Some(d) {
+        let detail = "Detached ${num(w.events[d].tick_ms)} ms"
+        if a.released is .Some(r) {
+            detail.push(" · released ${num(w.events[r].tick_ms)} ms")
+            let x = event_x(w,scale,d)
+            let end = event_x(w,scale,r)
+            plot.push("<line class='wf-tail' x1='$x' x2='$end' y1='50%' y2='50%'/><circle cx='$end' cy='50%' r='2'/>")
+        } else { detail.push(" · release missing") }
+        title.push(" · $detail")
+        if !extra.is_empty() { extra.push(" · ") }
+        extra.push(detail)
+    } else if a.released is .Some(r) {
+        let release = "Released ${num(w.events[r].tick_ms)} ms"
+        title.push(" · $release")
+        if !extra.is_empty() { extra.push(" · ") }
+        extra.push(release)
+    }
+    plot.push("</svg>")
+    let note = if extra.is_empty() { "" } else { "<span class='wf-add'>$extra</span>" }
+    let root = if id == first.root { " wf-root" } else { "" }
+    "<button class='wf-row wf-$style$root' data-operation='$id' title='$title' aria-label='$title' data-do='event' data-value='$time:$route'>
+    <span class='wf-name'>$route</span><span class='wf-id'>$id</span>
+    <span class='wf-status'>$status</span>$plot<span class='wf-ms'>$elapsed</span>$note</button>"
+}
+
+pub fn waterfall(w: Waterfall) -> str {
+    if w.events.is_empty() { return empty("No events recorded for this request.") }
+    let root = w.events[0].root
+    let first = w.events[0].tick_ms
+    let last = first
+    let grouped:Map<u64,Attempt> = Map.new()
+    let failure:Option<u64> = .None
+    for i in 0..w.events.len() {
+        let e = w.events[i]
+        if e.count != 1 || e.root != root { return empty("Select one request from a detailed recording.") }
+        if e.tick_ms < last { return empty("The recorded events are out of order.") }
+        last = e.tick_ms
+        let a = grouped.lookup(e.operation) ?? Attempt { first:i }
+        if e.target != w.events[a.first].target { return empty("One operation has conflicting route names.") }
+        a.count += 1
+        match e.kind {
+            "start" | "retry" => {
+                if a.begin.is_some() || a.outcome.is_some() { return empty("Conflicting operation start events.") }
+                a.begin = .Some(i)
+            }
+            "detached" => { a.detached = .Some(i) }
+            "released" => { a.released = .Some(i) }
+            _ => {
+                let style = attempt_style(e.kind)
+                if style == "unknown" { return empty("Unknown event kind in this recording.") }
+                if a.outcome.is_some() { return empty("Conflicting operation outcomes.") }
+                a.outcome = .Some(i)
+                if style == "fault" && failure.is_none() { failure = .Some(i) }
+            }
+        }
+        grouped.insert(e.operation,a)
+    }
+    let rows = grouped.values()
+    // The detailed stream is chronological. Its index preserves execution
+    // order when multiple operations begin on exactly the same tick.
+    rows.sort_by { a,b => (a.begin ?? a.first).cmp(b.begin ?? b.first) }
+    let sequence = first == last
+    let scale = TraceScale { first:first, span:if sequence {w.events.len()-1} else {last-first}, sequence:sequence }
+    let (axis,grid) = trace_axis(w,scale)
+    let mode = if sequence { " wf-sequence" } else { "" }
+    let time = if sequence { "${num(first)} ms · Event order" } else { "${num(first)}–${num(last)} ms" }
+    let ops = if rows.len() == 1 { "1 operation" } else { "${num(rows.len())} operations" }
+    let count = if w.events.len() == 1 { "1 event" } else { "${num(w.events.len())} events" }
+    let h = "<div class='waterfall$mode'><div class='wf-summary'><b>Request #$root</b><span>$ops · $count</span><span>$time</span>"
+    if failure is .Some(i) {
+        let e = w.events[i]
+        h.push("<button class='wf-finding' data-do='event' data-value='${e.tick_ms}:${esc(e.target)}' title='Inspect #${e.operation} · ${esc(e.target)}'>${attempt_label(e.kind)} · ${num(e.tick_ms)} ms</button>")
+    }
+    h.push("</div>")
+    if w.more { h.push("<div class='wf-partial'>Partial request · More events are available. Durations require both a start and an outcome.</div>") }
+    h.push("<div class='wf-scroll'><div class='wf-row wf-heading'><span>Route</span><span>Operation</span><span>Outcome</span>$axis<span class='wf-ms'>Elapsed</span></div>")
+    for a in rows { h.push(attempt_row(w,a,scale,grid)) }
+    h.push("</div></div>")
+    h
+}
+
+test "a zero-duration refusal stays visible beside a longer downstream outcome" {
+    let w = std.json.decode<Waterfall>("""
+        {"tick":40,"more":false,"events":[
+          {"target":"api.get","kind":"start","tick_ms":23,"operation":7,"root":7,"count":1},
+          {"target":"db.get","kind":"start","tick_ms":40,"operation":9,"root":7,"count":1},
+          {"target":"db.get","kind":"connection_limit","tick_ms":40,"operation":9,"root":7,"count":1},
+          {"target":"api.get","kind":"downstream","tick_ms":40,"operation":7,"root":7,"count":1}]}
+        """)?
+    let h = waterfall(w)
+    assert h.contains("17 ms")
+    assert h.contains("Connection limit")
+    assert h.contains("0 ms")
+    assert h.contains("40:db.get")
+    assert h.contains("Downstream")
+}
+
+test "a request without events has no invented intervals" {
+    let h = waterfall(Waterfall { events:[], tick:7, more:false })
+    assert h.contains("No events")
+}
+
+test "same-tick execution order distinguishes two attempts on the same route" {
+    let w = std.json.decode<Waterfall>("""
+        {"tick":55,"more":false,"events":[
+          {"target":"db.get","kind":"start","tick_ms":55,"operation":2,"root":1,"count":1},
+          {"target":"db.get","kind":"start","tick_ms":55,"operation":3,"root":1,"count":1},
+          {"target":"db.get","kind":"connection_limit","tick_ms":55,"operation":3,"root":1,"count":1},
+          {"target":"db.get","kind":"cancelled","tick_ms":55,"operation":2,"root":1,"count":1}]}
+        """)?
+    let h = waterfall(w)
+    assert h.contains("55 ms · Event order")
+    assert h.contains("2 operations · 4 events")
+    assert h.contains("#2 · db.get · 2 events · start 55 ms · Cancelled 55 ms")
+    assert h.contains("#3 · db.get · 2 events · start 55 ms · Connection limit 55 ms")
+}
+
+test "release after a timeout does not inflate the elapsed time reported to the caller" {
+    let w = std.json.decode<Waterfall>("""
+        {"tick":23,"more":false,"events":[
+          {"target":"a.get","kind":"retry","tick_ms":12,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"detached","tick_ms":22,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"timeout","tick_ms":22,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"released","tick_ms":47,"operation":9,"root":5,"count":1}]}
+        """)?
+    let h = waterfall(w)
+    assert h.contains("10 ms")
+    assert h.contains("Retry")
+    assert h.contains("Detached 22 ms · released 47 ms")
+    assert h.contains("22:a.get")
+    assert !h.contains("class='wf-ms'>35 ms<")
+}
+
+test "partial events do not turn unpaired time points into measured durations" {
+    let w = std.json.decode<Waterfall>("""
+        {"tick":23,"more":true,"events":[
+          {"target":"a.get","kind":"2xx","tick_ms":12,"operation":6,"root":1,"count":1},
+          {"target":"a.get","kind":"start","tick_ms":22,"operation":7,"root":1,"count":1}]}
+        """)?
+    let h = waterfall(w)
+    assert h.contains("Partial request")
+    assert h.contains("Start missing")
+    assert h.contains("No outcome")
+    assert !h.contains("10 ms")
+}

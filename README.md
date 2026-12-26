@@ -1,9 +1,62 @@
 # RLab
 
-RLab is a command-line tool for testing how a change affects the
-reliability of a distributed system. It checks for configuration errors
-and simulates individual requests so you can compare two configurations
-under the same load and failure conditions.
+RLab is a local simulator for testing changes to distributed systems before
+you deploy them. You describe how your services call each other, how much
+traffic they receive and which reliability targets they need to meet.
+
+Run the same traffic with and without a change. Compare the results from
+the command line or open RLab Studio in your browser to trace a failed
+request and inspect each service at the moment it failed.
+
+[Try the CLI](#try-it) · [Run Studio locally](#run-studio-locally) · [Read the manual](docs/README.md)
+
+## What happens when a database slows down?
+
+When a customer chooses seats on a ticketing site, the site records a
+temporary hold in a database so nobody else can buy them during checkout.
+
+In this simulation, we slow down the seat databases in four cities for
+800 ms. Each operation takes an extra 18 ms. The map shows where work
+queues up (amber) and which services report failures (red).
+
+![The service map shows failures in Toronto, New York, Boston and Washington. The timeline shows 32 failed requests in 20 ms.](docs/screenshots/grandstand.png)
+
+**Rewind to the first failure.** At 699 ms, seven operations failed
+together. All seven belonged to one customer’s request to hold seats.
+The service that saves the hold spent 12 of the request’s 21 ms waiting
+for a database connection. **The query never started.**
+
+![The call tree and timeline trace one request from the ticket site to the database. The connection timeout propagates back through six calls.](docs/screenshots/seat-hold.png)
+
+**Inspect the database connections.** Two services use the same database.
+Seat Writer saves the holds. Quote Manager looks up prices. Each keeps its
+own pool of reusable connections. Slower queries keep them busy longer.
+
+When the request timed out, all 20 connections in Seat Writer’s pool
+were busy. Quote Manager still had an idle connection, but only requests
+from Quote Manager could use it.
+
+![At 699 ms, the database inspector shows 20 busy connections for Seat Writer and 19 busy connections and one idle connection for Quote Manager.](docs/screenshots/connection-pools.png)
+
+**Compare the two runs.** With the same traffic and reliability checks,
+the site went from **zero failed requests to 1,181**. The only change
+was the brief database slowdown.
+
+![The comparison shows the only change was the database slowdown. In Toronto, 35 of 126 attempts to save a hold failed.](docs/screenshots/slowdown-comparison.png)
+
+### Run Studio locally
+
+[Run the database slowdown experiment](docs/manual/studio.md#follow-a-seat-hold-in-grandstand)
+to explore the same failure yourself. The guide also includes a streaming
+example with 1,024,000,000 incoming requests.
+
+For a smaller first run, install the [Studio prerequisites](docs/manual/studio.md#start-locally),
+run the following command from the repository root and open the printed
+address in your browser.
+
+```sh
+make -C ui run
+```
 
 ## Try it
 
@@ -83,7 +136,7 @@ to fail.** The p99 latency for successful posts was 8 ms in both runs.
 
 ## Documentation
 
-RLab is a research preview. The example uses synthetic traffic. Results
+RLab is a research preview. The examples use synthetic traffic. Results
 depend on the measurements and assumptions in your model.
 
 See the [manual](docs/README.md) for supported capabilities, input formats,

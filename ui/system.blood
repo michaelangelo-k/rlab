@@ -1,0 +1,136 @@
+namespace studio
+
+@derive(std.Json)
+pub struct SystemView {
+    observed: bool
+    events: bool
+    bins: Vec<u64>
+    alerts: Vec<u64>
+    queues: Vec<u64>
+    pools: Vec<u64>
+    total: str
+    loss: str
+}
+
+@derive(std.Json)
+pub struct Strip {
+    id: str
+    label: str
+    city: str
+    calls: Vec<u64>
+    alerts: Vec<u64>
+    volume: u64
+    metric: str
+    peers: u64
+    selected: bool
+}
+
+@derive(std.Json)
+pub struct Strips {
+    rows: Vec<Strip>
+    heat: bool
+}
+
+priv fn stripe(v:Vec<u64>, marks:Vec<u64>, heat:bool) -> str {
+    let n = v.len()
+    let max = 1u64
+    for value in v { if value>max { max=value } }
+    let body=""
+    let flags=""
+    let cells=""
+    for i in 0..n {
+        let x=i*10
+        if v[i]>0 {
+            let y=100-std.num.max(8u64,v[i]*100/max)
+            if heat {
+                let opacity=(0.22+v[i].to_f64()/max.to_f64()*0.78)
+                cells.push("<path fill-opacity='$opacity' d='M$x 100V0 h10V100'/>")
+            } else {
+                body.push("M$x 100V$y h9V100")
+            }
+        }
+        if i<marks.len() && marks[i]>0 {
+            let y=100-std.num.max(3u64,marks[i]*100/max)
+            flags.push("M$x 100V$y h9V100")
+        }
+    }
+    "<svg class='strip-ink' aria-hidden='true' viewBox='0 0 ${n*10} 100' preserveAspectRatio='none'>$cells<path d='$body'/><path class='hot' d='$flags'/></svg>"
+}
+
+pub fn strips(s:Strips) -> str {
+    let h=""
+    for r in s.rows {
+        let active=if r.selected { "true" } else { "false" }
+        let city=if r.city.is_empty() { "" } else { "<small>${esc(r.city)}</small>" }
+        h.push("<button type='button' class='signal' aria-pressed='$active' data-row='${esc(r.id)}'>
+        <b>${esc(r.label)}$city</b><span class='partners'>${num(r.peers)}</span><div class='pulse'>${stripe(r.calls,r.alerts,s.heat)}</div>
+        <span>${num(r.volume)}</span><span>${esc(r.metric)}</span></button>")
+    }
+    h
+}
+
+pub fn system_view(s:SystemView) -> str {
+    let h="<div id='rack-size' role='separator' aria-orientation='horizontal' aria-label='Resize service activity' tabindex='0' aria-valuemin='48'></div><div id='transport'>"
+    if !s.observed {
+        h.push("<div class='transport-controls'>
+        <button id='sim-play' aria-label='Play simulation' title='Play · Space'><svg viewBox='0 0 16 16' width='16' height='16' fill='currentColor'><path d='M4 2L14 8 4 14Z'/><path d='M3 2H7V14H3Z M9 2H13V14H9Z'/></svg></button>
+        <button id='sim-prev' aria-label='Previous interval' title='Previous interval · ←'>‹</button><button id='sim-next' aria-label='Next interval' title='Next interval · →'>›</button>
+        <output id='sim-now' aria-live='off'></output><select id='sim-speed' aria-label='Playback speed'>")
+        for r in ["0.1","0.25","0.5","1","2","4","8"] {
+            h.push("<option value='$r'>$r×</option>")
+        }
+        h.push("</select><button id='sim-loss' title='Jump to the next onset of failed requests, wrapping to the first'>Next failure</button>")
+        if s.events { h.push("<button id='sim-trace' aria-label='Trace failures' title='Show failures in this interval'>Trace failures</button>") }
+        h.push("<button id='inspect-state' title='Inspect the selected millisecond'>Inspect state</button>")
+        h.push("</div>")
+    }
+    h.push("<span class='rollup'>${esc(s.total)} · ${esc(s.loss)}</span>
+    <button id='track-toggle' aria-expanded='true' aria-controls='activity'>Services <span>⌄</span></button></div>")
+    if !s.observed {
+        h.push("<div class='time-plot'>
+        <div class='series-labels'><span>Requests</span><span>Peak queue</span><span>Saturated links</span><span>Failed requests</span></div>
+        <div class='time-ink'>
+        <div>${stripe(s.bins,[],false)}</div>
+        <div>${stripe(s.queues,[],false)}</div>
+        <div>${stripe(s.pools,[],false)}</div>
+        <div>${stripe(s.alerts,[],false)}</div>
+        <input id='sim-time' type='range' min='0' step='1' aria-label='Simulation time'><div id='ticks'></div>
+        <output aria-live='off' id='time-tip' hidden></output></div>
+        <div class='series-readings'><b id='now-requests'></b><b id='now-queue'></b><b id='now-full'></b><button id='now-failed' aria-label='Failed requests in interval' title='Inspect failed requests'></button></div></div>")
+    }
+    h.push("<div id='activity'>
+      <div class='strip-head'><button data-order='name'>Service</button><button data-order='peers'>Peers</button>
+      <div class='activity-options'><button id='track-total' aria-pressed='false'>Full run</button><button id='affected' aria-pressed='false'>")
+    h.push(if s.observed { "≥100 ms" } else { "Failures" })
+    h.push("</button><button id='density' aria-pressed='false'>Heatmap</button><span id='matched'></span></div><button data-order='volume'>")
+    h.push(if s.observed { "Calls" } else { "Outcomes" })
+    h.push("</button><button data-order='metric'>Failed</button></div>
+    <div id='tracks' tabindex='0' aria-label='Service activity'><div id='lanes'></div></div></div>")
+    h
+}
+
+pub fn snapshot(s: Vec<Item>) -> str {
+    let h = "<div class='interval-stats'>"
+    for r in s {
+        let cls=if r.bad { " class='alert'" } else { "" }
+        h.push("<div><span>${esc(r.label)}</span><b$cls>${esc(r.value)}</b></div>")
+    }
+    h.push("</div>")
+    h
+}
+
+test "activity bars preserve gaps and one-off failures" {
+    let ink=stripe([0u64,1000,1],[0u64,0,1],false)
+    assert !ink.contains("M0 100")
+    assert ink.contains("M10 100V0")
+    assert ink.contains("M20 100V97")
+}
+
+test "a city label and role keep the service key intact" {
+    let s=Strip{id:"Toronto-Seat-Database",label:"Seat Database",city:"Toronto",calls:[1],alerts:[0],volume:1,metric:"0",peers:1,selected:true}
+    let h=strips(Strips{rows:[s],heat:false})
+    assert h.contains("data-row='Toronto-Seat-Database'")
+    assert h.contains("Seat Database<small>Toronto</small>")
+    let raw=Strip{id:"api",label:"api",city:"",calls:[1],alerts:[0],volume:1,metric:"0",peers:1,selected:false}
+    assert !strips(Strips{rows:[raw],heat:false}).contains("<small>")
+}

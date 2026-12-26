@@ -1,0 +1,193 @@
+namespace studio
+
+@derive(std.Json)
+pub struct PressureRoute {
+    name: str
+    label: str
+    completed: u64
+    failures: u64
+    p99: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Pressure {
+    frame: Frame
+    routes: Vec<PressureRoute>
+}
+
+priv fn loss(failed: u64, completed: u64) -> str {
+    if completed == 0 { return "—" }
+    if failed == 0 { return "0%" }
+    if failed == completed { return "100%" }
+    let bps = (failed * 10000 + completed / 2) / completed
+    if bps == 0 { return "&lt;0.01%" }
+    if bps == 10000 { return "&gt;99.99%" }
+    let suffix = "${100 + bps % 100}"
+    "${bps / 100}.${suffix[1..]}%"
+}
+
+// Draw a subset over its total so the two edges always share a scale.
+priv fn ruler(part: u64, total: u64, peak: u64) -> str {
+    let end = std.num.max(1u64, peak)
+    let a = std.num.min(part,end).to_f64() / end.to_f64() * 1000.0
+    let b = std.num.min(total,end).to_f64() / end.to_f64() * 1000.0
+    "<svg class='pr-ink' aria-hidden='true' viewBox='0 0 1000 10' preserveAspectRatio='none'>
+    <rect width='$b' height='10'/><rect width='$a' height='10'/></svg>"
+}
+
+priv fn worker_load(f: Frame) -> str {
+    let h = "<div class='pr-side'><div class='pr-head'><h2>Workers</h2><span>Settled at ${num(f.tick)} ms</span></div>
+    <div class='pr-reading'><b>${num(f.busy)} / ${num(f.workers)}</b> busy <span>${num(f.queued)} queued</span></div>
+    <div class='pr-load'>${ruler(f.busy,f.workers,f.workers)}</div>"
+    if f.limit > 0 {
+        h.push("<div class='pr-note'>${num(f.open)} / ${num(f.limit)} sessions open · ${num(f.refused)} refused this tick</div>")
+    }
+    if f.replicas.len()>1 {
+        h.push("<div class='pr-line pr-heading'><span>Replica</span><span></span><span>Busy / limit</span><span>Queued</span></div>")
+        for i in 0..f.replicas.len() {
+            let r = f.replicas[i]
+            h.push("<div class='pr-line pr-replica'><b>${esc(f.name)}-$i</b>${ruler(r.busy,r.workers,r.workers)}<span>${num(r.busy)} / ${num(r.workers)}</span><span>${num(r.queued)}</span></div>")
+        }
+    }
+    let peak = 0u64
+    for c in f.clients { peak = std.num.max(peak,c.busy+c.idle) }
+    let callers = if f.clients.len()==1 { "1 caller" } else { "${num(f.clients.len())} callers" }
+    if f.clients.is_empty() {
+        h.push("<div class='pr-note'>No incoming client pools.</div>")
+    } else {
+        h.push("<div class='pr-head pr-clients'><h2>Client pools</h2><span>$callers</span></div>")
+        h.push("<div class='pr-line pr-heading pr-key'><span>Caller</span><span title='Relative to the largest open count at this instant'>Open</span><span>Leased</span><span>Idle</span></div>")
+        for c in f.clients {
+            let name = esc(c.name)
+            let held = c.busy+c.idle
+            let replicas = if c.replicas==1 { "1 replica" } else { "${num(c.replicas)} replicas" }
+            h.push("<button type='button' class='pr-line' data-do='inspect' data-value='$name' aria-label='Inspect $name' title='Inspect $name · ${num(held)} open · $replicas · minimum ${num(c.minimum)} per replica'>
+            <b>$name</b>${ruler(c.busy,held,peak)}<span>${num(c.busy)}</span><span>${num(c.idle)}</span></button>")
+        }
+    }
+    h.push("<div id='pressure-events'></div></div>")
+    h
+}
+
+pub fn pressure(p: Pressure) -> str {
+    let completed = 0u64
+    let failed = 0u64
+    let peak = 0u64
+    for r in p.routes {
+        completed += r.completed
+        failed += r.failures
+        peak = std.num.max(peak,r.completed)
+    }
+    let tone = if failed>0 { "pr-failed" } else { "" }
+    let h = "<div class='pressure'>${worker_load(p.frame)}
+    <div class='pr-run'><div class='pr-head'><h2>Route outcomes · ${esc(p.frame.name)}</h2><span>Full run</span></div>
+    <div class='pr-reading'><b class='$tone'>${num(failed)}</b> failed out of ${num(completed)} <span>${loss(failed,completed)}</span></div>
+    <div class='pr-list'><div class='pr-route pr-heading'><span>Operation</span><span title='Completed attempts relative to the busiest operation, with failures in red'>Volume</span><span>Completed</span><span>Failed ↓</span><span>Failure rate</span><span title='Successful outcomes only'>p99 · OK</span></div>"
+    for r in p.routes {
+        let name = esc(r.name)
+        let label = esc(r.label)
+        let p99 = if r.p99 is .Some(ms) { "${num(ms)} ms" } else { "—" }
+        let bad = if r.failures>0 { "pr-failed" } else { "" }
+        h.push("<button type='button' class='pr-route' data-do='operation' data-value='$name' title='Open telemetry for $name'
+        aria-label='Open telemetry for $name, ${num(r.completed)} completed, ${num(r.failures)} failed, successful p99 $p99'>
+        <b>$label</b>${ruler(r.failures,r.completed,peak)}<span>${num(r.completed)}</span>
+        <span class='$bad'>${num(r.failures)}</span><span>${loss(r.failures,r.completed)}</span><span>$p99</span></button>")
+    }
+    if p.routes.is_empty() { h.push("<div class='pr-note'>No recorded routes for this service.</div>") }
+    h.push("</div></div></div>")
+    h
+}
+
+test "missing calls and rare failures remain distinguishable from measured zero" {
+    assert loss(0,0)=="—"
+    assert loss(0,1)=="0%"
+    assert loss(1,1000000000)=="&lt;0.01%"
+    assert loss(999999999,1000000000)=="&gt;99.99%"
+    assert loss(1,3)=="33.33%"
+}
+
+test "a saturated instant is distinct from failures across the run" {
+    let f = Frame {tick: 2345, name: "store", busy: 8, workers: 8, queued: 0, open: 0,
+        refused: 0, limit: 0, events: [], requests: [],
+        clients: [Client {name: "a'b", replicas: 1, busy: 2, idle: 5, minimum: 0}],
+        replicas: [Replica {busy: 8, workers: 8, queued: 0, open: 0}]}
+    let h = pressure(Pressure {frame: f, routes: [
+        PressureRoute {name: "store.failed", label:"failed", completed: 3, failures: 3, p99: .None},
+        PressureRoute {name: "store.ok", label:"ok", completed: 7, failures: 0, p99: .Some(0)}
+    ]})
+    assert h.contains("2,345 ms")
+    assert h.contains("8 / 8")
+    assert h.contains("data-do='inspect' data-value='a&#39;b'")
+    assert h.contains("Full run")
+    assert h.contains("data-do='operation' data-value='store.failed'")
+    assert h.contains("100%")
+    assert h.contains("0 ms")
+    assert h.contains("30.00%")
+}
+
+@derive(std.Json)
+pub struct PressureEvents {
+    route: str
+    events: Vec<Event>
+    more: bool
+    tick: u64
+}
+
+pub fn pressure_events(p: PressureEvents) -> str {
+    if p.events.is_empty() { return "" }
+    let first = p.events[0].tick_ms
+    let last = p.events[p.events.len()-1].tick_ms
+    let previous = first
+    for event in p.events {
+        if event.target != p.route || event.tick_ms < previous {
+            return empty("The event list does not match this route or time order.")
+        }
+        previous = event.tick_ms
+    }
+    let n = num(p.events.len())
+    let scope = if p.more { "First $n" } else if p.events.len()==1 { "1 event" } else { "$n events" }
+    let h = "<div class='pr-head'><h2>Route failures</h2><span>$scope</span></div>
+      <div class='pr-target'>${esc(p.route)}</div>"
+    // Scale only the timestamps on this page. Equal timestamps share
+    // a mark but remain separately inspectable in the event list.
+    if first < last {
+        h.push("<svg class='pr-stamps' width='100%' height='18' aria-hidden='true'><line x1='0' x2='100%' y1='9' y2='9'/>")
+        for event in p.events {
+            let x = trace_x(event.tick_ms-first,last-first)
+            let cls = if event.tick_ms==p.tick { "pr-now" } else { "" }
+            h.push("<line class='$cls' x1='$x' x2='$x' y1='3' y2='15'/>")
+        }
+        h.push("</svg>")
+    }
+    h.push("<div class='pr-event pr-fields'><span>Time</span><span>Reason</span><span>Failed</span></div>")
+    for event in p.events {
+        let time = "${num(event.tick_ms)} ms"
+        let selected = if event.tick_ms==p.tick { " aria-current='true'" } else { "" }
+        let reason = attempt_label(event.kind)
+        let count = num(event.count)
+        h.push("<button type='button' class='pr-event' data-do='seek' data-value='${event.tick_ms}'$selected
+        aria-label='Go to $time · $reason · $count failed'><b>$time</b><span>$reason</span><span>$count</span></button>")
+    }
+    h
+}
+
+test "a selected failure seeks in absolute milliseconds and keeps the group count" {
+    let events = std.json.decode<PressureEvents>("""
+      {"route":"edge.read","tick":119315,"more":true,"events":[
+        {"target":"edge.read","tick_ms":119053,"kind":"queue_full","count":1},
+        {"target":"edge.read","tick_ms":119315,"kind":"pool_full","count":17},
+        {"target":"edge.read","tick_ms":119577,"kind":"downstream","count":3}]}
+      """)?
+    let h = pressure_events(events)
+    assert h.contains("First 3")
+    assert h.contains("edge.read")
+    assert h.contains("data-do='seek' data-value='119315' aria-current='true'")
+    assert !h.contains("data-value='119053' aria-current='true'")
+    assert h.contains("Pool full")
+    assert h.contains(">17<")
+    assert h.contains("50.000%")
+}
+
+test "no route failures leave the worker and pool display undisturbed" {
+    assert pressure_events(PressureEvents {route:"edge.read",events:[],more:false,tick:7}) == ""
+}

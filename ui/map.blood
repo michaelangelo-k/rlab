@@ -1,0 +1,186 @@
+namespace studio
+
+@derive(std.Json)
+pub struct MapDevice {
+    id: u64
+    name: str
+    label: str
+    note: str
+    workers: str
+    copies: str
+    operations: u64
+    selected: bool
+    database: bool
+    x: u64
+    y: u64
+}
+
+@derive(std.Json)
+pub struct MapWire {
+    source: u64
+    target: u64
+    protocol: str
+    path: str
+    active: bool
+}
+
+@derive(std.Json)
+pub struct Atlas {
+    devices: Vec<MapDevice>
+    wires: Vec<MapWire>
+    total: u64
+    demand: Option<Demand>
+    packed: bool
+}
+
+// Positions are the layout engine's actor centers. The output jack and
+// incoming rail share the same 70-unit offset as the route endpoints.
+priv fn materials() -> str {
+    "<defs><pattern id='atlas-dots' width='22' height='22' patternUnits='userSpaceOnUse'>
+    <circle cx='1' cy='1' r='0.8' fill='#dfe3eb'/></pattern>
+    <marker id='atlas-arrow' markerUnits='userSpaceOnUse' markerWidth='9' markerHeight='10' refX='9' refY='5' orient='auto'>
+    <path d='M1 1L8 5L1 9' fill='none' stroke='#6e79ab' stroke-width='1.5'/></marker></defs>"
+}
+
+priv fn device(d: MapDevice, peak: u64) -> str {
+    let name = esc(d.name)
+    let kind = if d.database { "Postgres" } else { "Service" }
+    let pressed = if d.selected { "true" } else { "false" }
+    let specs = "${esc(d.copies)} × ${esc(d.workers)}"
+    let note = "$name · $kind · ${esc(d.note)} · ${esc(d.workers)} workers per replica · ${num(d.operations)} operations"
+    let condense = if d.label.len()>16 { " textLength='122' lengthAdjust='spacingAndGlyphs'" } else { "" }
+    let fit = if specs.len()>16 { " textLength='116' lengthAdjust='spacingAndGlyphs'" } else { "" }
+    let count = if d.operations==1 { "1 op" } else { "${num(d.operations)} ops" }
+    let h = "<g transform='translate(${d.x} ${d.y})'><g data-node='${d.id}' role='button' tabindex='0' aria-pressed='$pressed' aria-label='$note'><title>$note</title>
+    <g class='schematic'>
+    <rect class='chip-body' x='-70' y='-43' width='140' height='88' rx='4'/>
+    <path class='chip-rail' d='M-70 -16V16'/>
+    <text class='chip-kind' y='-27'>$kind · $count</text>
+    <text class='chip-name' y='-7'$condense>${esc(d.label)}</text>
+    <path class='chip-rule' d='M-59 3H59'/>
+    <text class='chip-count' y='20'$fit>$specs</text>
+    <text class='chip-key' y='35'>replicas × workers</text></g>"
+    if peak>0 {
+        h.push("<rect class='chip-volume' x='-70' y='-43' width='${d.operations.to_f64()*140.0/peak.to_f64()}' height='88'/>")
+    }
+    h.push("</g>")
+    if !d.database {
+        h.push("<g transform='translate(70 0)' role='button' tabindex='0' aria-label='Connect from $name' data-port='${d.id}'><title>Drag to connect from $name, or click to choose a destination</title><circle r='13' fill='transparent'/><circle r='7' fill='#fff' stroke='#414ac5' stroke-width='1.5'/><path d='M-3 0H3M0 -3V3' fill='none' stroke='#414ac5' stroke-linecap='round' stroke-width='1.4'/></g>")
+    }
+    h.push("</g>")
+    h
+}
+
+@derive(std.Json, Copy)
+pub struct RateStep {
+    at: u64
+    rate: u64
+}
+
+@derive(std.Json)
+pub struct Offered {
+    steps: Vec<RateStep>
+    peak: u64
+    note: str
+}
+
+@derive(std.Json)
+pub struct MapOperation {
+    name: str
+    timing: str
+    value: str
+    rules: u64
+    load: Offered
+}
+
+@derive(std.Json)
+pub struct Demand {
+    scenario: str
+    duration: u64
+    rows: Vec<MapOperation>
+    load: Offered
+}
+
+priv fn load_trace(load: Offered, duration: u64) -> str {
+    if !load.note.is_empty() { return "<span class='map-gap'>${esc(load.note)}</span>" }
+    if duration==0 || load.peak==0 { return "<span class='map-gap'>—</span>" }
+    let path = "M0 1000"
+    for step in load.steps {
+        let x = step.at*100000/duration
+        let y = 1000 - step.rate*1000/load.peak
+        path.push("H$x V$y")
+    }
+    "<svg class='map-signal' aria-hidden='true' viewBox='0 0 100000 1000' preserveAspectRatio='none'>
+    <path class='map-ticks' d='M25000 0V1000 M50000 0V1000 M75000 0V1000'/>
+    <path class='map-rate' d='$path H100000'/></svg>"
+}
+
+priv fn load_peak(load: Offered) -> str {
+    if load.note.is_empty() { num(load.peak) } else { "—" }
+}
+
+priv fn isolated(d: MapDevice, demand: Demand) -> str {
+    let key = if d.database { "operations" } else { "routes" }
+    let hint = if d.database { "Select a service and connect it to this database." } else { "Select + on the service to choose a destination." }
+    let max = if demand.duration%1000==0 { "${num(demand.duration/1000)} s" } else { "${num(demand.duration)} ms" }
+    let h = "<div class='map-demand'>
+    <div class='map-title'><strong>Direct traffic</strong><span>${esc(demand.scenario)} · $max</span></div>
+    <div class='map-peak'><b>${load_peak(demand.load)}</b> peak req/s</div>
+    ${load_trace(demand.load,demand.duration)}
+    <div class='map-axis'><span>0</span><span>$max</span></div></div>
+    <div class='map-operations'><div class='map-info'>No direct links in this view. $hint</div>
+    <div class='map-row map-columns'><span>Operation</span><span>Scheduled rate · row peak</span><span>Peak req/s</span><span>Timing input</span><span>Checks</span></div>"
+    for i in 0..demand.rows.len() {
+        let row = demand.rows[i]
+        let label = if row.name.is_empty() { "Unnamed" } else { esc(row.name) }
+        h.push("<button type='button' class='map-row' data-op='map-route' data-k='$key' data-n='$i' title='Edit $label'>
+        <b>$label</b>${load_trace(row.load,demand.duration)}<span>${load_peak(row.load)}</span><span>${esc(row.value)}<br><small>${esc(row.timing)}</small></span><span>${num(row.rules)}</span></button>")
+    }
+    h.push("</div>")
+    h
+}
+
+pub fn atlas(x: Atlas) -> str {
+    let mode = if x.packed { " map-packed" } else if x.demand is .Some(_) { " map-isolate" } else { "" }
+    let peak = 0u64
+    if x.packed {
+        for d in x.devices { peak = std.num.max(peak,d.operations) }
+    }
+    let h = "<div class='atlas map-draft$mode'><svg class='atlas-plane' aria-label='Scene map' role='group'>${materials()}<rect width='100%' height='100%' fill='url(#atlas-dots)'/><g class='atlas-world' text-anchor='middle'>"
+    for w in x.wires {
+        let active = if w.active { " active" } else { "" }
+        h.push("<path class='wire$active' d='${esc(w.path)}' data-from='${w.source}' data-to='${w.target}' marker-end='url(#atlas-arrow)'><title>${esc(w.protocol)}</title></path>")
+    }
+    for d in x.devices { h.push(device(d,peak)) }
+    h.push("<path class='atlas-drag' pointer-events='none'/></g></svg>")
+    if x.demand is .Some(demand) { h.push(isolated(x.devices[0],demand)) }
+    if x.packed {
+        h.push("<div class='map-key'>One cell per actor · bar width by operation count (max ${num(peak)}) · Links for selected and hovered actors</div>")
+    }
+    h.push("<div class='atlas-tools' role='group' aria-label='Map controls'>")
+    h.push("<button type='button' data-camera='out' aria-label='Zoom out'>−</button><button type='button' data-camera='reset' aria-label='Actual size' title='Actual size'>100%</button><button type='button' data-camera='in' aria-label='Zoom in'>+</button>")
+    h.push("<button type='button' data-camera='fit' aria-label='Fit all' title='Fit all devices'><svg width='15' height='15' viewBox='0 0 16 16'><path d='M2 6V2H6M10 2H14V6M14 10V14H10M6 14H2V10' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round'/></svg>Fit all</button>")
+    h.push("<button type='button' data-camera='focus' aria-label='Focus selection' title='Show direct connections'>Focus</button></div><select class='atlas-destination' aria-label='Connect to' hidden></select><span class='atlas-status' role='status'></span></div>")
+    h
+}
+
+test "only services can start a connection and edited labels stay literal" {
+    let d = MapDevice {id: 5, name: "a'b", label: "<route>", workers:"24", copies:"1", operations:3, note: "1 replica", selected: true, database: false, x: 120, y: 120}
+    assert device(d,0).contains("data-port='5'")
+    assert device(d,0).contains("a&#39;b")
+    assert device(d,0).contains("&lt;route&gt;")
+    d.database = true
+    assert !device(d,0).contains("data-port=")
+    assert device(d,0).contains("data-node='5'")
+}
+
+test "schematics preserve port direction and use draft values" {
+    let a = MapDevice {id: 5, name: "MS_3", label:"MS_3", workers:"42", copies:"1", operations:4, note:"1 replica", selected:true,
+        database:false, x:104, y:80}
+    let h = atlas(Atlas {devices:[a], wires:[], total:782, demand:.None, packed:false})
+    assert h.contains("class='schematic'")
+    assert h.contains("1 × 42")
+    assert h.contains("translate(70 0)")
+    assert h.contains("data-port='5'")
+    assert h.contains("data-node='5'")
+}
