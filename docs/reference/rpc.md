@@ -42,8 +42,9 @@ baseline fixed across planning, exploration, simulation and replay.
 [calibration evidence](api.md#read-calibration-evidence). Omitting it
 replays the selected execution.
 
-With `rlab api --stdio --yaml`, use the same fields. Each request and each
-response starts with a line containing only `---` and ends with a line
+To inspect the store's `buy` journey, start `rlab api --stdio --yaml` in
+[`examples/black-friday`](../../examples/black-friday). Each YAML request
+and response starts with a line containing only `---` and ends with a line
 containing only `...`. Quote the protocol version so it stays a string.
 
 ```yaml
@@ -70,9 +71,9 @@ individually.
 
 ## Step through a recorded run
 
-Run these calls in one process with `rlab/tests/fixtures/chain` as its
-working directory. Use a fresh output filename for each experiment. In
-this example, `experiment.run` returns code 1 because the combined pricing
+Start `rlab api --stdio` in [`tests/fixtures/chain`](../../tests/fixtures/chain)
+and send all five requests to that process. Use a fresh output filename for
+each experiment. In this example, `experiment.run` returns code 1 because the combined pricing
 and payment calls exceed checkout's deadline during the slowdown. The
 recording is still available for inspection.
 
@@ -93,20 +94,22 @@ at 459 ms with a fresh `simulation.replay` using the input files.
 
 Synchronous calls finish before the server reads the next frame. Add
 `"async":true` to `experiment.run` or `experiment.explore` to receive a
-handle immediately. For example, start in `rlab/examples/black-friday`
-and submit the following request.
+handle immediately. Start a fresh `rlab api --stdio` process in
+[`examples/black-friday`](../../examples/black-friday) and submit the following request.
 
 ```json
 {"jsonrpc":"2.0","id":"start","method":"experiment.explore","params":{"scene":"scene.yaml","scenarios":"scenarios.yaml","invariants":"invariants.yaml","async":true}}
 ```
 
-Use the returned `result.data.job` in later requests. The examples below
-assume the server returned job 1. This handle is separate from the ID
-that identifies each individual RPC request.
+Each request has its own `id`. Both requests below refer to the same job
+using the number the server returned in `result.data.job`, here assumed to be 1.
+The first checks progress. The second waits for the sweep to finish before
+collecting its result. To keep the session responsive, you can instead poll
+`job.status` until the state is `finished` and then call `job.result`.
 
 ```jsonl
 {"jsonrpc":"2.0","id":"progress","method":"job.status","params":{"job":1}}
-{"jsonrpc":"2.0","id":"collect","method":"job.result","params":{"job":1}}
+{"jsonrpc":"2.0","id":"collect","method":"job.result","params":{"job":1,"wait":true}}
 ```
 
 | Method | Effect |

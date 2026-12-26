@@ -20,21 +20,25 @@ those three chapters form one executable model.
 | How should an agent or a frontend read the data? | [API reference](reference/api.md) and [calling rlab over standard input](reference/rpc.md) |
 | How large an experiment can I run locally? | [Measured performance and workload definitions](performance/README.md) |
 
-## Worked examples
+## Examples
 
-[Calibrate a measured API](manual/scenarios.md#calibrating-measured-requests)
-to see how two implementations can produce the same baseline response
-time and differ under a slowdown.
+If you have measured response times, start with the
+[calibration example](../examples/calibration). Its `latency_ms` values
+include time spent waiting on dependencies. The [calibration guide](manual/scenarios.md#calibrating-measured-requests)
+explains why several models can fit those measurements and still yield
+different results during a slowdown.
 
-Start with [Dinner rush](examples/dinner-rush.md) for a 12-hop investigation.
-Watch a database slowdown occupy the shared proxy, then compare four
-and five replicas at the same input rate.
+The other examples specify how long each service spends processing a
+request locally with `local_work_ms`. RLab simulates downstream calls
+separately. When these examples use a [discrete distribution](manual/scene.md#explicit-local-work-network-delay-and-traffic),
+`p100` sets the longest possible processing time.
 
-The [Black Friday](examples/black-friday.md), [cascading failure](examples/cascading-failure.md)
-and [tail latency](examples/tail-latency.md) examples each compare a change
-with a control. Use the smaller fixtures below to isolate a single mechanism.
-All use synthetic workloads. The inputs describe the assumptions behind
-each result.
+| Example | What changes | What to check |
+| --- | --- | --- |
+| [Cascading failure](examples/cascading-failure.md) | Allow a second membership lookup | Can other requests still get a worker while the first attempt is running? |
+| [Dinner rush](examples/dinner-rush.md) | Increase fanout in a 12-hop call graph | Can a shared proxy meet each caller's deadline when the database slows down? |
+| [Black Friday](examples/black-friday.md) | Add search replicas | At what point do their connection pools leave too few database sessions for checkout? |
+| [Tail latency](examples/tail-latency.md) | Increase ranking time after 32 parallel reads | Can the page miss its p99 target even if every dependency meets its own? |
 
 ### Small, reproducible checks
 
@@ -59,10 +63,12 @@ open for reuse. This scene leaves idle expiry disabled. Set
 `pool.idle_timeout_ms` on the search client and repeat the replay to
 see when checkout regains access.
 
-Run the commands above from the relevant fixture directory. Each of the
-first three experiments offers 10,000 checkouts. Compare the
-`checkout.submit` row in both runs. The cancellation control already has
-search timeouts, so the overall exit code alone misses the new failure.
+For the other fixtures, use the directory and scenario name in the first
+column below. Pass that name to `--scenario` and choose a replay time
+within that scenario. Each of the first three experiments offers 10,000
+checkouts. Compare the `checkout.submit` row in both runs. In the
+cancellation example, searches time out even in the control run, so the
+exit code alone cannot tell you whether checkout has regressed.
 
 | Files | How to read the result |
 | --- | --- |

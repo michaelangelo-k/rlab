@@ -56,6 +56,8 @@ actors:
       - {endpoint_name: score, protocol: http1, local_work_ms: 18}
 
   # Each shard holds different candidates. Any one of its six replicas can answer.
+  # In each replica, 99.8% of requests need 6 ms of local processing.
+  # The remaining 0.2% need 78 ms, the p100 value for this distribution.
   - type: service
     name: shard_00
     replicas: 6

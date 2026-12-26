@@ -49,6 +49,8 @@ actors:
     routes:
       - endpoint_name: account
         protocol: http1
+        # The slowest 1% of requests need 7 ms of local processing (p100).
+        # RLab simulates the time spent on downstream calls separately.
         local_work_ms:
           points:
             - {percentile: p95, value: 1}

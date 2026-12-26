@@ -1,7 +1,20 @@
 # Running an experiment
 
-Use the [build instructions](../../README.md#try-it) once. A single
-experiment combines a [scene](scene.md), a [set of scenarios](scenarios.md)
+## Install the CLI
+
+You need a recent stable Rust toolchain and a C compiler for bundled SQLite.
+From the directory containing [Cargo.toml](../../Cargo.toml), run
+
+```bash
+cargo install --path . --locked
+```
+
+Once `rlab version` prints the installed version, you can
+[run the included example](../../README.md#try-it) or supply your own inputs.
+
+## Prepare the inputs
+
+A single experiment combines a [scene](scene.md), a [set of scenarios](scenarios.md)
 and [your invariants](invariants.md). Each is a separate YAML or JSON
 document. rlab accepts either syntax in each file regardless of its suffix.
 The same input checks apply to both. Keys must be strings. Duplicate keys,
@@ -14,9 +27,10 @@ binary. Use the same build when recording and inspecting an experiment.
 
 ## Establish a baseline
 
-In `rlab/examples/black-friday` the current search ceiling is 12. Inspect the
-checkout journey, then check whether the configured timeouts and retry
-budgets make sense for that deployment.
+Run these commands from [`examples/black-friday`](../../examples/black-friday).
+The store currently allows up to 12 search replicas. Inspect the checkout
+journey, then check whether the configured timeouts and retry budgets make
+sense for that deployment.
 
 ```sh
 rlab describe scene.yaml scenarios.yaml --journey buy --include-pools
@@ -66,6 +80,9 @@ Omit `--trial` to replay the execution selected for the main report.
 A saved recording contains one execution. Use `inspect` for that execution.
 
 ## Choose the executor
+
+Return to [`examples/black-friday`](../../examples/black-friday) for the
+remaining commands in this chapter.
 
 ```sh
 rlab run scene.yaml scenarios.yaml invariants.yaml --replicas search=12 --validate-only --explain

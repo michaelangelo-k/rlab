@@ -15,9 +15,10 @@ listener. It operates on the local files available to the invoking user.
 
 ## Inspect a run
 
-The first call below opens the store recording from the
-[CLI example](../manual/cli.md#test-a-change). Send these lines to one
-process started in the directory containing `new.rlab`.
+The [CLI example](../manual/cli.md#test-a-change) saves the proposed
+deployment's recording as `$work/new.rlab`. Start `rlab api --stdio` in
+that directory and send all six requests to the same process so that
+the queries use the recording opened by the second call.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"system.version"}
@@ -60,7 +61,7 @@ rules.
 | `experiment.plan` | All three documents, deployment parameters and optional `scenario` | Axes, cardinality, capacity bounds, `worst_case_configuration` and `ready`. |
 | `experiment.explore` | Plan parameters, optional recording parameters and `async` | [Coverage, statuses and per-configuration reports](../manual/exploration.md). |
 | `experiment.run` | All three documents, optional `scenario`, `replicas`, `executor` (`auto`, `reference` or `fanout`), recording parameters and `async` | Array of scenario reports. |
-| `simulation.replay` | All three documents, `scenario`, `at_ms` and optional `replicas` | Array with one report including the frame, reconstructed from zero. |
+| `simulation.replay` | All three documents, `scenario`, `at_ms` and optional `replicas` and `trial` | Array with one report including the frame, reconstructed from zero. |
 | `recording.open` | `path` | Select the file for this session and return its metadata. |
 | `recording.close` | None | Release the handle and return `closed: true`. |
 

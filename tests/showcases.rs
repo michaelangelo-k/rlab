@@ -1,6 +1,7 @@
 mod support;
 
 use serde_json::Value;
+use std::process::Command;
 use support::invoke;
 
 struct Example {
@@ -133,7 +134,7 @@ fn an_extra_restaurant_changes_which_customers_can_get_a_route() {
             8_000 - routes["edge.quote"]["failures"].as_u64().unwrap()
         );
         if let Some(route) = victim {
-            // Pin the worked example's observed counts as well as the
+            // Pin the example's observed counts as well as the
             // independently derived traffic and causal checks above.
             assert_eq!(lost, if route == "edge.quote" { 1_730 } else { 137 });
             assert_eq!(routes["maps_proxy.route"]["reasons"]["deadline"], lost);
@@ -291,11 +292,57 @@ fn retries_hurt_posting_only_while_abandoned_directory_calls_keep_workers() {
     assert_eq!(cancelled["routes"]["directory.members"]["detached"], 0);
     assert_eq!(cancelled["routes"]["messages.post"]["failures"], 0);
     let routes = &retry["routes"];
-    assert!(routes["directory.members"]["attempts"].as_u64().unwrap() > 75_000);
+    assert_eq!(routes["directory.members"]["attempts"], 105_005);
+    assert_eq!(baseline["routes"]["sync.open"]["failures"], 30_000);
+    assert_eq!(routes["sync.open"]["failures"], 30_000 - 348);
+    assert_eq!(baseline["routes"]["messages.post"]["p99_ms"], 8);
+    assert_eq!(routes["messages.post"]["p99_ms"], 8);
     let lost = routes["messages.post"]["failures"].as_u64().unwrap();
-    assert!(lost > 0);
+    assert_eq!(lost, 3_998);
     assert_eq!(routes["directory.can_post"]["reasons"]["queue_full"], lost);
     assert_eq!(routes["permissions.check"]["failures"], 0);
+}
+
+#[test]
+fn readme_command_reproduces_the_published_reports() {
+    let readme = include_str!("../README.md");
+    let block = |fence: &str, index| {
+        readme
+            .split(fence)
+            .nth(index)
+            .unwrap_or_else(|| panic!("missing README block {fence}"))
+            .split_once("\n```")
+            .unwrap()
+            .0
+    };
+    // Run the documented arguments directly, never shell code from Markdown.
+    let command = block("```bash\n", 1).replace("\\\n", " ");
+    let mut args = command.split_whitespace();
+    assert_eq!(args.next(), Some("rlab"));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_rlab"));
+    cli.args(args);
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&mut cli);
+    let mut lines = text.lines();
+    // The first text block contains the agent prompt, the second the report.
+    for line in block("```text\n", 2).lines() {
+        assert!(lines.any(|actual| actual == line), "missing line: {line}");
+    }
+
+    let report: Value = serde_yaml_ng::from_str(&run(cli.arg("--yaml"))).unwrap();
+    let excerpt: Value = serde_yaml_ng::from_str(block("```yaml\n", 1)).unwrap();
+    for (name, stats) in excerpt.as_object().unwrap() {
+        assert_eq!(&report[0]["routes"][name], stats, "{name}");
+    }
 }
 
 #[test]

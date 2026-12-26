@@ -12,8 +12,10 @@ const SLOW: &[&str] = &["run", "--scenario", "slowdown"];
 
 #[test]
 fn overlap_changes_the_witness() {
-    let a = invoke(SCENE, SCENARIOS, EMPTY, STEADY, 0);
-    let b = invoke(SCENE, SCENARIOS, EMPTY, SLOW, 1);
+    let rules = include_str!("../examples/calibration/invariants.yaml");
+    let a = invoke(SCENE, SCENARIOS, rules, STEADY, 0);
+    let b = invoke(SCENE, SCENARIOS, rules, SLOW, 1);
+    assert_eq!(a["calibration"]["classification"], "no_violation_observed");
     let result = &b["calibration"];
     assert_eq!(a["calibration"]["models"], result["models"]);
     assert_eq!(a["routes"]["api.get"]["p99_ms"], 100);
@@ -39,7 +41,7 @@ fn overlap_changes_the_witness() {
     assert_eq!(b["failed_requests"], 1000);
     let mut args = SLOW.to_vec();
     args.extend(["--executor", "reference"]);
-    assert_eq!(invoke(SCENE, SCENARIOS, EMPTY, &args, 1), b);
+    assert_eq!(invoke(SCENE, SCENARIOS, rules, &args, 1), b);
     assert_eq!(b["operation_ms"], b["occupancy_ms"]);
 }
 
