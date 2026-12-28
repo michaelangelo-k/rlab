@@ -10,9 +10,9 @@ mod calls;
 pub(crate) mod fanout;
 
 const MAX_PENDING: usize = 2_000_000;
-const MAX_LIVE: u64 = 500_000;
-const MAX_STARTS: u64 = 2_000_000_000;
-const MAX_SCANS: u64 = 1_000_000_000;
+const MAX_LIVE: u64 = 10_000_000;
+const MAX_STARTS: u64 = 10_000_000_000;
+const MAX_SCANS: u64 = 100_000_000_000;
 // Allow one stale timer per start even when most of the scan is live.
 // Frame scans and cleanup have independent budgets.
 const MAX_CALENDAR_SCANS: u64 = 4 * MAX_STARTS;
@@ -105,6 +105,16 @@ struct Arena {
     peak: u64,
 }
 impl Arena {
+    fn check_budget(&self, now: Tick) -> Result<(), String> {
+        if self.active >= MAX_LIVE {
+            return Err(budget("live operations", self.active, MAX_LIVE - 1, now));
+        }
+        if self.serial >= MAX_STARTS {
+            return Err(budget("starts", self.serial, MAX_STARTS - 1, now));
+        }
+        Ok(())
+    }
+
     fn get(&self, id: Id) -> Option<&Request> {
         self.slots.get(id.slot)?.as_ref().filter(|r| r.id == id)
     }
@@ -169,8 +179,16 @@ struct Resolver {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Router {
-    cursor: usize,
+    cursor: u64,
     resolver: Resolver,
+}
+impl Router {
+    fn round_robin(&mut self, replicas: usize) -> usize {
+        // A stream can submit more than 2^32 requests on a 32-bit host.
+        let index = (self.cursor % replicas as u64) as usize;
+        self.cursor += 1;
+        index
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct PoolState {
@@ -640,22 +658,7 @@ impl World<'_> {
                 self.k.now, self.k.sessions, self.k.open_units
             ));
         }
-        if self.k.jobs.active >= MAX_LIVE {
-            return Err(budget(
-                "live operations",
-                self.k.jobs.active,
-                MAX_LIVE - 1,
-                self.k.now,
-            ));
-        }
-        if self.k.jobs.serial >= MAX_STARTS {
-            return Err(budget(
-                "starts",
-                self.k.jobs.serial,
-                MAX_STARTS - 1,
-                self.k.now,
-            ));
-        }
+        self.k.jobs.check_budget(self.k.now)?;
         if self.k.reserved > MAX_PENDING {
             return Err(budget(
                 "answer slots",
@@ -716,8 +719,7 @@ impl World<'_> {
                     continue;
                 }
                 let router = &mut self.k.ingress[actor];
-                let pod = self.k.bases[actor] + first + router.cursor % (n - first);
-                router.cursor += 1;
+                let pod = self.k.bases[actor] + first + router.round_robin(n - first);
                 self.k.jobs.live(id).pod = Some(pod);
                 self.k.immediate.push_back(Action::Deliver(id));
             }
@@ -795,6 +797,38 @@ fn branch_salt(step: usize, copy: usize, attempt: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_and_cumulative_limits_are_exclusive() {
+        // Check the counters without allocating ten million requests.
+        let mut jobs = Arena {
+            active: 9_999_999,
+            serial: 9_999_999_999,
+            ..Default::default()
+        };
+        jobs.check_budget(10).unwrap();
+        jobs.active += 1;
+        assert_eq!(
+            jobs.check_budget(11).unwrap_err(),
+            "simulation budget exhausted at 11ms: live operations 10000000 exceeds 9999999"
+        );
+        jobs.active -= 1;
+        jobs.serial += 1;
+        assert_eq!(
+            jobs.check_budget(12).unwrap_err(),
+            "simulation budget exhausted at 12ms: starts 10000000000 exceeds 9999999999"
+        );
+    }
+
+    #[test]
+    fn round_robin_continues_across_the_32_bit_boundary() {
+        let mut router = Router {
+            cursor: 4_294_967_295,
+            ..Default::default()
+        };
+        assert_eq!(std::array::from_fn(|_| router.round_robin(3)), [0, 1, 2]);
+    }
+
     #[test]
     fn high_ordinals_do_not_overwrite_the_stream() {
         let mut draws = std::collections::BTreeSet::new();

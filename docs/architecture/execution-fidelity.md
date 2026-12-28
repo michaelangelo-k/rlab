@@ -69,8 +69,12 @@ leaf. Work must be positive, the HTTP responses successful and the
 per-attempt timeout strictly above the maximum service time. There can
 be no network delay, retry, event, queue, pool maintenance, user objective
 or custom pool pressure threshold. A conservative bound must rule out
-worker pressure, any rejection after the first pool, excess live state
-and a calendar larger than one million cells per array across routes.
+worker pressure, any rejection after the first pool and a calendar larger
+than one million cells per array across routes. The planner also requires
+a bound below 500,000 live operations to preserve the [timer cleanup
+bound](../formal/proofs.md#reclaiming-a-stale-timer). A larger bound
+sends automatic execution to the general scheduler, which enforces its
+own [resource limits](execution.md#resource-limits).
 
 The first pool can reject. A rejection terminates that root before any
 other call starts. Once admitted, the sampled sibling durations determine

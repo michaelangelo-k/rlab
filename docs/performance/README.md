@@ -209,3 +209,15 @@ compares full frames after seeks, checks chart lengths and verifies the
 number of executed deployments. The harness uses synthetic fixtures.
 These timings measure the cost of running RLab locally. Actual deployed
 systems have different capacity limits and latency distributions.
+
+## Thirty minutes of traffic across 360 user journeys
+
+The [delayed cleanup run](../examples/cleanup-schedules.md#reproduce-the-delayed-run)
+processed 15,438,563 requests including cleanup, starting 133,730,141
+operations. Recording ten-second metric buckets took about 80 seconds
+on a 16 GiB Apple M4 Mac mini while three other simulations ran alongside
+it. This is a single wall time measurement of the release binary with
+the reference executor. By the last tick the
+scan count reaches 1,800,999 × 4,452 = 8,018,047,548 weighted units. The previous
+budget of one billion stopped the run early. The [current budget](../architecture/execution.md#resource-limits)
+allows it to finish. Larger runs may use more CPU time and disk space.

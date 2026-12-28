@@ -77,6 +77,34 @@ mod fanout_fixture;
 use fanout_fixture::star;
 
 #[test]
+fn frame_scan_budget_includes_the_last_tick_of_drain() {
+    let c = Case::new();
+    let (mut scene, mut traffic) = star(0, 0, 1, 42);
+    // 99,999 replicas and one stream cost 100,000 units per tick.
+    // One request at tick zero keeps the simulation running until it finishes.
+    scene["actors"][0]["replicas"] = json!(99_999);
+    traffic["scenarios"][0]["workload"][0]["rps"] = json!(1000);
+    for work in [1_000_000, 1_000_001] {
+        scene["actors"][0]["routes"][0]["local_work_ms"] = json!(work);
+        c.write(&scene, &traffic, NONE, false);
+        let out = c.run("reference", "--json");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if work == 1_000_000 {
+            assert!(out.status.success(), "{r}");
+            assert_eq!(r[0]["tick_ms"], work);
+            assert_eq!(r[0]["requests"], 1);
+            assert_eq!(r[0]["failed_requests"], 0);
+        } else {
+            assert_eq!(out.status.code(), Some(2), "{r}");
+            assert_eq!(
+                r["error"],
+                "frame scan budget exceeded. Reduce duration or replica count"
+            );
+        }
+    }
+}
+
+#[test]
 fn old_deadlines_do_not_exhaust_the_calendar() {
     let c = Case::new();
     let (mut scene, mut traffic) = star(0, 0, 2100, 42);
@@ -195,6 +223,29 @@ fn planner_rejects_unsafe_shortcuts_and_preserves_exact_fallback() {
         assert_eq!(auto.status, reference.status);
         assert_eq!(auto.stdout, reference.stdout);
         assert_eq!(auto.stderr, reference.stderr);
+    }
+}
+
+#[test]
+fn fanout_keeps_its_transient_bound_when_the_reference_limit_is_higher() {
+    let c = Case::new();
+    for (work, plan) in [(249, "fanout"), (250, "reference")] {
+        let (mut scene, traffic) = star(1, 1, 1, 42);
+        // 1,000 arrivals × two routes × work, plus one transient rejection.
+        scene["actors"][1]["routes"][0]["local_work_ms"] = json!(work);
+        scene["actors"][0]["connections"][0]["timeout_ms"] = json!(251);
+        c.write(&scene, &traffic, NONE, false);
+        let explain = c.cmd(&[
+            "run",
+            "--validate-only",
+            "s",
+            "w",
+            "i",
+            "--explain",
+            "--json",
+        ]);
+        let v: Value = serde_json::from_slice(&explain.stdout).unwrap();
+        assert_eq!(v[0]["execution"]["summary"], plan, "{v}");
     }
 }
 
@@ -335,15 +386,34 @@ fn full_reference_comparison() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release budget check")]
 fn crossing_the_start_budget_returns_an_error_without_a_partial_summary() {
-    // All 101 starts are guaranteed per arrival. At 1,000 per tick
-    // the two-billionth start belongs to the 19,802nd batch.
+    // Every arrival starts one root and one child, including rejections.
+    // A single lease admits just one child every 100 ticks, so the summary
+    // executor only has to sample 50,000 admissions across five billion roots.
     let c = Case::new();
-    let (scene, traffic) = star(100, 4000, 20_000, 42);
+    let (mut scene, mut traffic) = star(1, 1, 4_999_999, 42);
+    scene["actors"][1]["routes"][0]["local_work_ms"] = json!(100);
+    scene["actors"][0]["connections"][0]["timeout_ms"] = json!(101);
     c.write(&scene, &traffic, NONE, false);
-    let out = c.run("auto", "--json");
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"error":"simulation budget exhausted at 19801ms: starts 2000000000 exceeds 1999999999"})
-    );
+    let out = c.run("fanout", "--json");
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{r}");
+    assert_eq!(r[0]["requests"], 4_999_999_000u64);
+    assert_eq!(r[0]["failed_requests"], 4_999_949_000u64);
+    assert_eq!(r[0]["operations"], 9_999_998_000u64);
+    assert_eq!(r[0]["operation_ms"], 10_000_000);
+    assert_eq!(r[0]["occupancy_ms"], r[0]["operation_ms"]);
+
+    // At the second rate, the final batch starts at 9,999,999,998 and
+    // overshoots. Both errors must identify the first forbidden start.
+    for (rps, tick) in [(1_000_000, 4_999_999), (999_999, 5_000_005)] {
+        traffic["scenarios"][0]["workload"][0]["rps"] = json!(rps);
+        traffic["scenarios"][0]["duration"] = json!(format!("{}ms", tick + 1));
+        c.write(&scene, &traffic, NONE, false);
+        let out = c.run("fanout", "--json");
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"error":format!("simulation budget exhausted at {tick}ms: starts 10000000000 exceeds 9999999999")})
+        );
+    }
 }

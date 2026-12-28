@@ -46,6 +46,19 @@ attempt number and deadlines, pending deliveries, workload and random state,
 and accumulated observations. Distinguish two replicas of the same service
 even when their capacities and route definitions are equal.
 
+Before processing tick `t`, including during drain, the executor checks
+`t × W ≤ 100,000,000,000`. Each replica contributes one unit to `W` plus
+one per configured connection, each input stream contributes one and
+each scenario event contributes two. Exceeding this [execution limit](../architecture/execution.md#resource-limits)
+aborts the run before the transition.
+
+At each scheduler budget check require fewer than 10,000,000 live
+operations and fewer than 10,000,000,000 cumulative starts. A start
+allocates a root or a downstream attempt, including an attempt that
+fails immediately. Completing an operation frees its live slot and
+leaves the cumulative count unchanged. A failed check ends the run
+without a summary.
+
 Let `I(t)` be the external inputs for millisecond `t`. A frame is a single
 transition `S(t+1) = δ(S(t), I(t))`. When inspecting time `t`, observe
 the state after processing the inputs at `t`, before advancing to `t+1`.
@@ -112,8 +125,8 @@ M(x_original) = x ^ (x >> 31)
 For seed `s`, write `P(a,b) = (a << 32) | b` for 32-bit components.
 For external ordinals above 2³² − 1 only, use
 `P(i,n) = (1 << 63) | (i << 40) | n`. This reserves disjoint fields for
-stream and position. The current two-billion-start guard prevents a
-single run reaching the second encoding. Indices start at zero
+stream and position. One stream can cross this boundary while staying
+below the start limit. Indices start at zero
 except the attempt number and the per-pool selection count, which start
 at one. A stream's ordinal counts the external requests it has submitted,
 including those the system rejected. Reusing an idle session makes no
@@ -671,8 +684,10 @@ subtract and clear the due counts, including during drain. Of n new
 requests admit the first `a = min(n, C − live₁)` where C is the first
 pool size. Let `r = n − a`.
 
-* Count `(F+1)a + 2r` starts and advance the root ordinal by n. Each
-  rejection fails one first attempt and one parent. Neither adds work.
+* Count `(F+1)a + 2r` starts. If the batch reaches or passes the
+  [start limit](#world-and-clock), report the first forbidden start
+  at this tick. Otherwise advance the root ordinal by n. Each rejection
+  fails one first attempt and one parent. Neither adds work.
 * For every admission draw each child duration using the same parent,
   step, copy and attempt as in the general transition. Its parent lasts
   the maximum of local work and these durations. For each such operation

@@ -54,7 +54,7 @@ pub struct PoolView {
     waiting: usize,
     peak: usize,
     dns_until_ms: u64,
-    round_robin_cursor: usize,
+    round_robin_cursor: u64,
     idle_by_replica: BTreeMap<String, usize>,
     waiting_in_arrival_order: Vec<u64>,
 }
