@@ -101,6 +101,11 @@ ineligible forced plan returns 2, including attempts to record with
 `--executor fanout`. All recordings and frame queries use the reference
 scheduler. The chosen executor adds no fields to the summary.
 
+Each scenario must stay below 10 million live operations and 10 billion
+total starts. Each root request and each downstream attempt counts as a
+start, including retries and immediate rejections. Other [resource limits](../architecture/execution.md#resource-limits)
+can stop the run earlier. An exhausted budget returns exit code 2.
+
 ## Test a change
 
 Each point in a [replica sweep](exploration.md) is a fresh deployment.

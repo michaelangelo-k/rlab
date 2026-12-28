@@ -518,12 +518,19 @@ to open sessions, which can remain idle for many frames.
 ## Exact fanout summaries
 
 Fix a compiled [eligible scenario](../architecture/execution-fidelity.md#when-the-summary-path-applies).
+For `n` leaves, the reference executor counts `n+1` replicas, `n` pools,
+one stream and no events. Its frame weight is therefore `2(n+1)`, the
+same as two units per calendar in the fanout executor. Both apply the
+same [limit](specification.md#world-and-clock) before each tick.
+
 Let R be the ceiling of the fixed rate divided by 1,000. At most R
 requests arrive in a tick. Each positive duration is at most D, so after
 releases each route can hold at most RD operations including new arrivals.
 The planner checks worker headroom, the total live bound and each later
 pool's capacity using these bounds. There are no late events, deadlines
 that can fire, retries or competing clients that could alter a completion.
+The transient bound `RD(n+1) + 1` must stay below 500,000 so the
+[cleanup argument](#reclaiming-a-stale-timer) still applies.
 
 Induct on tick boundaries. Initially both executions have empty calendars.
 If their live sets agree by route and release time, subtracting today's
@@ -534,6 +541,12 @@ the successful parents form the same prefix of the arrivals. Per-parent
 draws give identical releases, including the last child each parent waits
 for. Positive durations at most D cannot alias the current slot in a
 ring of D+1 cells. This reestablishes the induction hypothesis.
+
+Each admitted root starts `n+1` operations and each rejection starts
+two. The reference count increases one at a time without decreasing,
+so the first batch whose cumulative count reaches or exceeds 10 billion
+contains start 10 billion. Reporting that start and the batch tick
+gives the same error even if the batch would overshoot the limit.
 
 All new roots exist before launches begin. The greatest live count
 occurs after the last successful launch or during the first rejection,
@@ -561,5 +574,7 @@ deadline. Even allowing one extra launch per operation, fewer than
 1.5 million live records can remain at a scan against the two-million
 pending limit. Thus at least a quarter of scanned records are stale at
 reclamation under pressure. A completed child can leave one stale deadline.
-Charging four records per start covers those scans. General scheduling
-has additional timer sources and retains the independent scan limit.
+Charging four records per start covers those scans. This gives a
+40 billion record ceiling for 10 billion starts. The general scheduler
+allows more live operations and additional timer sources, so it can
+exhaust this scan budget before reaching its start limit.

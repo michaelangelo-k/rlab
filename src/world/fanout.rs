@@ -4,6 +4,10 @@
 use super::*;
 use report::RouteReport;
 
+// Keep three records per operation below 3/4 of the reference scheduler's
+// pending limit. Its stale-timer scan bound relies on this headroom.
+const MAX_FANOUT_LIVE: u64 = MAX_PENDING as u64 / 4;
+
 #[derive(Clone, Copy, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Executor {
@@ -63,7 +67,7 @@ pub(crate) fn compile<'a>(
     // extra failed attempt that can briefly coexist with every live root.
     if max_ms > 86_400_000
         || (max_ms + 1) * m.routes.len() as u64 > 1_000_000
-        || per_tick * max_ms * m.routes.len() as u64 + 1 >= MAX_LIVE
+        || per_tick * max_ms * m.routes.len() as u64 + 1 >= MAX_FANOUT_LIVE
     {
         return Err("completion calendar or transient live bound exceeds the specialization limit");
     }

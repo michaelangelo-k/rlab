@@ -391,9 +391,9 @@ failed terminations in that tick. Use the report for totals.
 
 Inputs are limited to 4 MiB per file. A scenario has a 24-hour duration
 limit and a further 24 hours for draining. The engine aborts with exit 2
-if it exhausts its budgets for live operations (500,000 exclusive), total starts
-(2 billion, exclusive), scheduled and immediate actions (2 million), populated
-objective windows (500,000), or frame scans (one billion weighted units
+if it exhausts its budgets for live operations (10 million, exclusive), total starts
+(10 billion, exclusive), scheduled and immediate actions (2 million), populated
+objective windows (500,000), or frame scans (100 billion weighted units
 based on replica, pool, stream and event counts). A separate limit of
 2 million covers reserved answer slots plus dependency records. At most
 2 million sessions can be open at once. Each open attempt costs one unit
@@ -405,8 +405,9 @@ guards limit local resource use. Reduce scope or length before retrying.
 
 If pending actions would exceed the limit, the scheduler first drops
 stale generations, preserving the order of every surviving action.
-A separate eight billion unit ceiling bounds the cumulative records
-inspected by these scans. Reaching a resource limit aborts the run.
+These scans can inspect up to 40 billion records in total, [four times
+the start limit](../formal/proofs.md#reclaiming-a-stale-timer). Other
+limits can stop a run well before it reaches 10 million live operations.
 No partial recording is published.
 
 ## What the architecture can establish

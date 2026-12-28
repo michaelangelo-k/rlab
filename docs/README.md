@@ -37,6 +37,7 @@ separately. When these examples use a [discrete distribution](manual/scene.md#ex
 
 | Example | What changes | What to check |
 | --- | --- | --- |
+| [Cleanup schedules](examples/cleanup-schedules.md) | A background job starts nine minutes later | Which of 360 journeys fail when the permissions database runs out of connections? |
 | [Cascading failure](examples/cascading-failure.md) | Allow a second membership lookup | Can other requests still get a worker while the first attempt is running? |
 | [Dinner rush](examples/dinner-rush.md) | Increase fanout in a 12-hop call graph | Can a shared proxy meet each caller's deadline when the database slows down? |
 | [Black Friday](examples/black-friday.md) | Add search replicas | At what point do their connection pools leave too few database sessions for checkout? |

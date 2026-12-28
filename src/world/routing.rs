@@ -96,14 +96,10 @@ impl World<'_> {
         }
         let start = base + offset;
         let p = match conn.balance {
-            Balance::RoundRobin => {
-                let p = start + router.cursor % n;
-                router.cursor += 1;
-                p
-            }
+            Balance::RoundRobin => start + router.round_robin(n),
             Balance::Random => {
                 router.cursor += 1;
-                let draw = endpoint_draw(self.s.seed, pool_key, router.cursor as u64);
+                let draw = endpoint_draw(self.s.seed, pool_key, router.cursor);
                 start + ((draw as u128 * n as u128) >> 64) as usize
             }
             Balance::LeastLoaded => (start..start + n)

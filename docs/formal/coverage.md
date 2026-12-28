@@ -156,6 +156,11 @@ or unreachable before changing the recorded bounds.
 
 ## What could invalidate the faster path?
 
+The [frame scan test](../../tests/execution.rs) keeps one request in
+flight on a service with 99,999 replicas and one input stream. At tick
+1,000,000 the reference executor finishes exactly at the budget. One
+extra tick of service time must yield a resource error during drain.
+
 A review of the [two executors](../architecture/execution-fidelity.md)
 found that the original cleanup budget could stop a general run while
 the calendar finished the same workload. The [scan bound](proofs.md#reclaiming-a-stale-timer)
@@ -166,8 +171,21 @@ complete reports and the frames at 1,250 ms. These were one-time
 experiments. The [release tests](../../tests/execution.rs) continuously
 check the 2.1-million deadline regression, transient occupancy, sibling
 correlation, refusal of unsupported cases, checkpoint bytes, full-scale
-counts and refusal at start number two billion. For the latter, 101,000
-starts per tick reach the limit at tick 19,801, with no report published.
+counts and refusal at start number ten billion.
+
+One test sends 1,000 requests per tick to a parent with one child.
+Every request starts two operations, even when the only pool slot is
+busy. At 100 ms per lease, 50,000 requests succeed over 4,999,999 ticks.
+That gives 9,999,998,000 starts and 10,000,000 operation-ms. One more tick
+reaches 10 billion starts at tick 4,999,999 and must return only the
+budget error. At 999,999 requests per second, the batch at tick 5,000,005
+would overshoot. Its error must still name start 10 billion.
+
+The [scheduler tests](../../src/world.rs) check both
+exclusive limits directly on the counters and round-robin selection
+across 2³². They do not allocate ten million live requests. The CLI
+planner test keeps the fanout cutoff at 500,000 independently of the
+general scheduler's larger limit.
 
 A separate review enumerated reachable configuration paths for 1,024
 seeded six-service graphs. All 12,970 findings agreed. The persistent
