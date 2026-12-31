@@ -1,11 +1,11 @@
 invariants:
-  - name: checkout_quote_availability
-    target: checkout.quote
-    metric: success_rate
-    window: 1s
-    min: 99.9%
-  - name: storefront_results_availability
-    target: storefront.results
-    metric: success_rate
-    window: 1s
-    min: 99.9%
+- name: checkout_quote_availability
+  target: checkout.quote
+  metric: success_rate
+  window: 1s
+  min: 99.9%
+- name: storefront_results_availability
+  target: storefront.results
+  metric: success_rate
+  window: 1s
+  min: 99.9%

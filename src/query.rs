@@ -1,8 +1,9 @@
 //! Selection and aggregation are shared by the human CLI and stdio client.
 use crate::{
-    input::{self, Model, Protocol},
+    input::{Effect, Model, Protocol},
+    invariant::{self, Change},
     observation::{self, Bucket, Gauge, Histogram, Observer},
-    recording::{Mode, Reader},
+    recording::Reader,
     world,
 };
 use serde::Deserialize;
@@ -36,9 +37,9 @@ pub struct Filter {
     pub replica: Option<usize>,
     pub destination: Option<String>,
     pub protocol: Option<String>,
-    pub from_ms: u64,
-    pub to_ms: Option<u64>,
-    pub bucket_ms: Option<u64>,
+    pub from_ps: u64,
+    pub to_ps: Option<u64>,
+    pub bucket_ps: Option<u64>,
 }
 #[derive(Eq, PartialEq, Ord, PartialOrd, Default)]
 struct Key<'a> {
@@ -77,14 +78,16 @@ impl Sample {
     fn value(self, dt: u64) -> Value {
         match self {
             Self::Count(count) => json!({"count":count}),
-            Self::Rate(count) => json!({"count":count,"rps":count as f64*1000./dt as f64}),
+            Self::Rate(count) => {
+                json!({"count":count,"rps":count as f64*crate::input::SECOND as f64/dt as f64})
+            }
             Self::Ratio(n, d) => {
                 json!({"numerator":n,"denominator":d,"ratio":(d>0).then(||n as f64/d as f64)})
             }
             Self::Gauge(g) => {
-                json!({"min":g.min,"max":g.max,"sum":g.sum,"last":g.last,"mean":g.sum as f64/g.ticks as f64,
-                "capacity":g.capacity,"first_peak_ms":g.first_peak_ms,"at_capacity_ms":g.at_capacity_ms,"first_at_capacity_ms":g.first_at_capacity_ms,
-                "episodes":g.episodes,"transition_peak":g.transition_peak,"first_touch_ms":g.first_touch_ms})
+                json!({"min":g.min,"max":g.max,"sum":g.sum as f64/crate::input::MS as f64,"utilization":(g.capacity_area>0).then(||g.sum as f64/g.capacity_area as f64),"last":g.last,"mean":g.sum as f64/g.duration_ps as f64,
+                "capacity":g.capacity,"first_peak_ps":g.first_peak_ps,"at_capacity_ps":g.at_capacity_ps,"first_at_capacity_ps":g.first_at_capacity_ps,
+                "episodes":g.episodes,"transition_peak":g.transition_peak,"first_touch_ps":g.first_touch_ps})
             }
             Self::Histogram(h) => {
                 let count: u64 = h.values().sum();
@@ -92,10 +95,10 @@ impl Sample {
                     let mut rank = (permille * count).div_ceil(1000);
                     h.iter().find_map(|(&k, &n)| {
                         rank = rank.saturating_sub(n);
-                        (rank == 0).then_some(k)
+                        (rank == 0).then(|| crate::api::display_time(k))
                     })
                 };
-                json!({"count":count,"p50":p(500),"p90":p(900),"p95":p(950),"p99":p(990),"p999":p(999),"max":p(1000),"histogram":h})
+                json!({"count":count,"p50":p(500),"p90":p(900),"p95":p(950),"p99":p(990),"p999":p(999),"max":p(1000),"histogram":h.iter().map(|(k,v)|(crate::api::display_time(*k).to_string(),*v)).collect::<BTreeMap<_,_>>()})
             }
         }
     }
@@ -165,7 +168,7 @@ impl Filter {
                         "route.latency_ms" => Histogram(r.latency),
                         "route.retries" => Count(r.retries),
                         "route.detached" => Count(r.detached),
-                        "route.detached_ms" => Histogram(r.detached_ms),
+                        "route.detached_ms" => Histogram(r.detached_ps),
                         "route.backoff_ms" => Histogram(r.backoff),
                         "route.amplification" => Ratio(r.started, r.started - r.retries),
                         "route.rps" => {
@@ -255,11 +258,11 @@ impl Filter {
 }
 
 pub fn bounds(r: &Reader, from: u64, to: Option<u64>) -> Result<u64, String> {
-    let end = to.unwrap_or(r.meta.end_ms);
-    if end <= from || end > r.meta.end_ms {
+    let end = to.unwrap_or(r.meta.end_ps);
+    if end <= from || end > r.meta.end_ps {
         return Err(format!(
             "invalid time range. Use [from,to) within 0..{}ms",
-            r.meta.end_ms
+            crate::api::display_time(r.meta.end_ps)
         ));
     }
     Ok(end)
@@ -271,16 +274,17 @@ pub fn series(r: &Reader, f: &Filter) -> Result<Value, String> {
     {
         return Err("unknown metric. Run rlab metrics".into());
     }
-    let from = f.from_ms;
-    let to = bounds(r, from, f.to_ms)?;
-    let base = r.meta.bucket_ms;
-    let width = f.bucket_ms.unwrap_or(base);
+    let from = f.from_ps;
+    let to = bounds(r, from, f.to_ps)?;
+    let base = r.meta.bucket_ps;
+    let width = f.bucket_ps.unwrap_or(base);
     if width == 0 || (to - from).div_ceil(width) > 100_000 {
         return Err("use a positive bucket with at most 100000 intervals".into());
     }
     let stored = from.is_multiple_of(base)
-        && (to.is_multiple_of(base) || to == r.meta.end_ms)
+        && (to.is_multiple_of(base) || to == r.meta.end_ps)
         && width.is_multiple_of(base);
+    let scope = crate::api::recording_scope(r)?;
     let mut points = vec![];
     let mut acc = BTreeMap::new();
     let mut start = from;
@@ -297,15 +301,23 @@ pub fn series(r: &Reader, f: &Filter) -> Result<Value, String> {
             return Err("no matching metric series. Check labels".into());
         }
         if end == to || end - start >= width {
+            // Validate selectors before dropping excluded routes. A valid
+            // query can have no points because its traffic was omitted.
+            if let Some(scope) = &scope {
+                acc.retain(|k, _| {
+                    k.route
+                        .is_none_or(|name| !scope.omitted_names.contains(name))
+                });
+            }
             if points.len() + acc.len() > 100_000 {
                 return Err("over 100000 points. Narrow the query".into());
             }
             for (k, v) in std::mem::take(&mut acc) {
                 let mut row = v.value(end - start);
                 row["metric"] = json!(f.metric);
-                row["start_ms"] = json!(start);
-                row["end_ms"] = json!(end);
-                row["duration_ms"] = json!(end - start);
+                row["start_ps"] = json!(start);
+                row["end_ps"] = json!(end);
+                row["duration_ps"] = json!(end - start);
                 for (n, v) in [
                     ("service", k.service),
                     ("destination", k.destination),
@@ -329,11 +341,9 @@ pub fn series(r: &Reader, f: &Filter) -> Result<Value, String> {
     if stored {
         r.buckets(from, to, &mut visit)?;
     } else {
-        if r.meta.mode == Mode::Metrics {
-            return Err("metrics-only recording requires aligned, whole stored buckets".into());
-        }
         let k = r.checkpoint(from)?;
         let mut obs = Observer::new(&r.model, k.now, width, false, false)?;
+        obs.begin_at_ps = Some(from);
         world::execute(
             &r.model,
             r.scenario(),
@@ -354,17 +364,18 @@ pub fn series(r: &Reader, f: &Filter) -> Result<Value, String> {
         )?;
         visit(obs.bucket)?;
     }
-    Ok(
-        json!({"metric":f.metric,"bucket_ms":width,"source":if stored{"recording"}else{"replay"},"points":points}),
-    )
+    Ok(crate::api::scoped(
+        json!({"metric":f.metric,"bucket_ps":width,"source":if stored{"recording"}else{"replay"},"points":points}),
+        scope,
+    ))
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Events {
     root: Option<u64>,
     failures_only: bool,
-    from_ms: u64,
-    to_ms: Option<u64>,
+    from_ps: u64,
+    to_ps: Option<u64>,
     kind: Option<String>,
     target: Option<String>,
     limit: Option<usize>,
@@ -376,30 +387,23 @@ fn is_failure(kind: &str) -> bool {
 }
 
 pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
-    if f.root.is_some() && r.meta.mode != Mode::Detailed {
-        return Err("filtering by root requires --mode detailed".into());
-    }
-    if let Some(kind) = f.kind.as_deref() {
-        if !ERRORS.contains(&kind)
-            && !matches!(
-                kind,
-                "start"
-                    | "retry"
-                    | "released"
-                    | "detached"
-                    | "ok"
-                    | "2xx"
-                    | "3xx"
-                    | "4xx"
-                    | "5xx"
-                    | "connection_limit"
-            )
-        {
-            return Err(format!("unknown event kind {kind}"));
-        }
-        if matches!(kind, "start" | "ok" | "2xx" | "3xx") && r.meta.mode != Mode::Detailed {
-            return Err("individual starts and successes require --mode detailed".into());
-        }
+    if let Some(kind) = f.kind.as_deref()
+        && !ERRORS.contains(&kind)
+        && !matches!(
+            kind,
+            "start"
+                | "retry"
+                | "released"
+                | "detached"
+                | "ok"
+                | "2xx"
+                | "3xx"
+                | "4xx"
+                | "5xx"
+                | "connection_limit"
+        )
+    {
+        return Err(format!("unknown event kind {kind}"));
     }
     if f.target
         .as_ref()
@@ -414,7 +418,7 @@ pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
     let mut rows = vec![];
     let mut n = 0;
     let mut more = false;
-    r.events(f.from_ms, bounds(r, f.from_ms, f.to_ms)?, |e| {
+    r.events(f.from_ps, bounds(r, f.from_ps, f.to_ps)?, |e| {
         if (!f.failures_only || is_failure(&e.kind))
             && f.root.is_none_or(|id| e.root == Some(id))
             && matches(&f.kind, Some(&e.kind))
@@ -431,27 +435,17 @@ pub fn events(r: &Reader, f: &Events) -> Result<Value, String> {
         }
         true
     })?;
-    Ok(json!({"events":rows,"next_offset":more.then_some(n)}))
+    Ok(crate::api::scoped(
+        json!({"events":rows,"next_offset":more.then_some(n)}),
+        crate::api::recording_scope(r)?,
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
-    tick_ms: u64,
-    root: u64,
-    operation: u64,
-    target: String,
-    kind: String,
-}
-
-impl Anchor {
-    fn matches(&self, e: &observation::Event) -> bool {
-        e.tick_ms == self.tick_ms
-            && e.root == Some(self.root)
-            && e.operation == Some(self.operation)
-            && e.target == self.target
-            && e.kind == self.kind
-    }
+    logical_operation: String,
+    kind: Option<String>,
 }
 
 pub fn inspect_request(
@@ -459,52 +453,43 @@ pub fn inspect_request(
     anchor: Anchor,
     tick: impl Fn(u64) -> Result<(), String>,
 ) -> Result<Value, String> {
-    const MAX_TICKS: u64 = 10_000;
-    const MAX_CHECKPOINTS: usize = 64;
-    let period = r
-        .meta
-        .checkpoint_ms
-        .ok_or("request inspection requires checkpoints")?;
-    if anchor.tick_ms >= r.meta.end_ms {
-        return Err("anchor outside the recording".into());
-    }
-    if !is_failure(&anchor.kind) {
-        return Err("request anchor must be a failure".into());
-    }
-    // A grouped row identifies exactly its first member. Validate all five
-    // fields together before replay so a sibling cannot stand in for it.
-    let mut group = None;
-    r.events(anchor.tick_ms, anchor.tick_ms + 1, |e| {
-        if anchor.matches(&e) {
-            group = Some(e.count);
+    let period = r.meta.checkpoint_ps;
+    let mut matched = None;
+    r.events(0, r.meta.end_ps, |e| {
+        if e.logical_operation == anchor.logical_operation && matches(&anchor.kind, Some(&e.kind)) {
+            matched = Some(e);
             return false;
         }
         true
     })?;
-    let count = group.ok_or("anchor does not match a recorded event")?;
-
-    // Checkpoints hold state immediately before their tick. The checkpoint
-    // containing the failure may already be partway through this request.
-    let mut state = r.checkpoint(anchor.tick_ms)?;
-    let mut reads = 1;
-    while !state.precedes_request(anchor.root) {
-        if reads >= MAX_CHECKPOINTS || state.now == 0 {
-            return Err("request start unavailable within 64 checkpoints".into());
+    let event = matched.ok_or("logical operation is absent from the recording")?;
+    let count = event.count;
+    let root = event.root.ok_or("aggregate has no request identity")?;
+    let mut state = r.checkpoint(event.tick_ps)?;
+    if !state.precedes_request(root) {
+        // Root serials increase monotonically. Search checkpoint numbers,
+        // keeping the latest state before launch. Pre-roll is storage
+        // overhead and does not count against the request lifetime.
+        let mut lo = 0;
+        let mut hi = state.now / period;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probe = r.checkpoint(mid * period)?;
+            if probe.precedes_request(root) {
+                state = probe;
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
-        let earlier = state.now - period;
-        if anchor.tick_ms - earlier >= MAX_TICKS {
-            return Err("request inspection exceeds 10000 ticks".into());
+        if !state.precedes_request(root) {
+            return Err("recording lacks a checkpoint before launch".into());
         }
-        state = r.checkpoint(earlier)?;
-        reads += 1;
     }
     let from = state.now;
-    if anchor.tick_ms - from >= MAX_TICKS {
-        return Err("request inspection exceeds 10000 ticks".into());
-    }
-    let until = r.meta.end_ms.min(from.saturating_add(MAX_TICKS));
+    let until = r.meta.end_ps;
     let mut obs = Observer::new(&r.model, from, until - from, true, true)?;
-    obs.trace = Some(observation::Trace::new(anchor.root));
+    obs.trace = Some(observation::Trace::new(root));
     world::execute(
         &r.model,
         r.scenario(),
@@ -516,99 +501,250 @@ pub fn inspect_request(
     )?;
     let trace = obs.trace.unwrap();
     if !trace.complete() {
-        return Err("request incomplete within 10000 replay ticks".into());
+        return Err("recorded request never completed".into());
     }
-    if !obs.events.iter().any(|e| anchor.matches(e)) {
+    if !obs.events.iter().any(|e| {
+        e.logical_operation == event.logical_operation
+            && e.kind == event.kind
+            && e.tick_ps == event.tick_ps
+            && e.root == Some(root)
+    }) {
         return Err("replayed request does not match the recorded anchor".into());
     }
     Ok(json!({
-        "group_count": count, "from_ms": from, "to_ms": obs.bucket.end,
+        "group_count": count, "from_ps": obs.events[0].tick_ps, "to_ps": obs.bucket.end,
         "events": obs.events, "requests": trace.requests
     }))
 }
 
-// Compare compiled scenario documents. Sort named declarations only.
-// Stream and call order affect the sequence of random draws.
-fn canonical_workload(text: &str) -> Result<serde_yaml_ng::Value, String> {
-    use serde_yaml_ng::Value;
-    fn default_list(parent: &mut Value, field: &str) {
-        if let Some(fields) = parent.as_mapping_mut() {
-            fields
-                .entry(field.into())
-                .or_insert_with(|| Value::Sequence(vec![]));
-        }
+// Compare the selected, executable scenario. Stream and call IDs survive
+// edits to labels and declaration order. Gate targets use these same IDs,
+// never the temporary offsets assigned while compiling the DAG.
+fn workload(reader: &Reader) -> impl PartialEq + '_ {
+    let model = &reader.model;
+    let s = reader.scenario();
+    // A call ID alone cannot make an HTTP response and a PostgreSQL
+    // operation interchangeable. Use the same receiver check as live fits.
+    let route = |i: usize| (&model.routes[i].id, model.routes[i].protocol());
+    let streams = s
+        .workload
+        .iter()
+        .map(|w| {
+            (
+                &w.id,
+                (
+                    route(w.entry),
+                    &w.rps,
+                    w.window_ps,
+                    w.timeout_ps,
+                    w.start_ps,
+                    w.end_ps,
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut active = vec![false; model.actors.len()];
+    for w in &s.workload {
+        active[model.routes[w.entry].actor] = true;
     }
-    fn sorted<'a>(parent: &'a mut Value, field: &str, by: &str) -> &'a mut [Value] {
-        let Some(Value::Sequence(items)) = parent.get_mut(field) else {
-            return &mut [];
-        };
-        items.sort_unstable_by(|a, b| a[by].as_str().cmp(&b[by].as_str()));
-        items
-    }
-    let mut doc: Value = input::decode(text)?;
-    for scenario in sorted(&mut doc, "scenarios", "name") {
-        default_list(scenario, "journeys");
-        for journey in sorted(scenario, "journeys", "entry") {
-            default_list(journey, "calls");
-        }
-        if let Some(Value::Sequence(streams)) = scenario.get_mut("workload") {
-            for stream in streams {
-                sorted(&mut stream["rps"], "points", "percentile");
+    let mut calls = BTreeMap::new();
+    for (i, steps) in s.calls.iter().enumerate() {
+        let ids = &s.call_ids[i];
+        for (j, step) in steps.iter().enumerate() {
+            active[model.routes[step.target].actor] = true;
+            let mut unlocks = Vec::new();
+            if let Some(gate) = s.gates[i].get(j) {
+                unlocks.extend(gate.unlocks.iter().map(|&dst| &ids[dst]));
+                unlocks.sort_unstable();
             }
+            calls.insert(
+                (route(i), &ids[j]),
+                (
+                    route(step.target),
+                    step.count,
+                    step.probability_ppm,
+                    unlocks,
+                ),
+            );
         }
     }
-    Ok(doc)
+    // An unreachable route runs no work. A pool minimum can still open
+    // sessions to its actor and observe an outage even without a request.
+    let mut warm = vec![false; model.actors.len()];
+    for c in model.actors.iter().flat_map(|a| &a.connections) {
+        warm[c.target] |= c.pool.min_size > 0;
+    }
+    let mut events = s
+        .comparison_events()
+        .filter(|e| {
+            active[e.actor] || (warm[e.actor] && matches!(e.effect, Effect::UnavailableReplicas(_)))
+        })
+        .map(|e| (&model.actors[e.actor].id, e.start_ps, e.end_ps, e.effect))
+        .collect::<Vec<_>>();
+    events.sort_unstable();
+    (s.seed, s.duration_ps, streams, calls, events)
+}
+
+fn predicates(reader: &Reader) -> impl PartialEq + '_ {
+    let mut result = Vec::new();
+    for (i, rules) in reader.rules.objectives.iter().enumerate() {
+        for r in rules {
+            result.push((&reader.model.routes[i].id, r.window, r.need, &r.check));
+        }
+    }
+    result.sort_unstable();
+    result
+}
+
+// A rule can fail in both reports and still trade a failing window
+// for a different one. Keep both transitions alongside the aggregate.
+fn window_changes(
+    left: &world::Report,
+    right: &world::Report,
+    checks: &[invariant::Comparison],
+) -> Vec<Value> {
+    use invariant::Outcome::{Failed, Passed};
+    let old = left
+        .findings
+        .objectives
+        .values()
+        .map(|o| (o.key.as_str(), o))
+        .collect::<BTreeMap<_, _>>();
+    let new = right
+        .findings
+        .objectives
+        .values()
+        .map(|o| (o.key.as_str(), o))
+        .collect::<BTreeMap<_, _>>();
+    let mut changes = vec![];
+    for pair in checks {
+        let Some((before, after)) = pair
+            .before_key
+            .as_deref()
+            .and_then(|k| old.get(k))
+            .zip(pair.after_key.as_deref().and_then(|k| new.get(k)))
+        else {
+            continue;
+        };
+        if before.definition() != after.definition() {
+            continue;
+        }
+        let gap_before = left
+            .findings
+            .gaps
+            .iter()
+            .any(|g| g.applies_to(&before.route_id));
+        let gap_after = right
+            .findings
+            .gaps
+            .iter()
+            .any(|g| g.applies_to(&after.route_id));
+        for w in &after.windows {
+            let Ok(i) = before
+                .windows
+                .binary_search_by_key(&w.start_ps, |x| x.start_ps)
+            else {
+                continue;
+            };
+            let b = &before.windows[i];
+            if b.end_ps != w.end_ps {
+                continue;
+            }
+            let change = match (b.outcome, w.outcome) {
+                (Passed, Failed) if !gap_before => Change::Introduced,
+                (Failed, Passed) if !gap_after => Change::Resolved,
+                _ => continue,
+            };
+            changes.push(json!({"key":pair.key,"start_ps":w.start_ps,"end_ps":w.end_ps,"change":change,"before":b,"after":w}));
+        }
+    }
+    changes
 }
 
 pub fn compare(a: &Reader, b: &Reader) -> Result<Value, String> {
-    let left = a.report()?;
-    let right = b.report()?;
+    let mut left = a.report()?;
+    let mut right = b.report()?;
     let diff = |a: u64, b: u64| json!({"before":a,"after":b,"delta":b as i64-a as i64});
     let mut routes = BTreeMap::new();
-    for (name, r) in &right.routes {
-        if let Some(l) = left.routes.get(name) {
+    fn names(m: &Model) -> BTreeMap<&str, &str> {
+        m.routes
+            .iter()
+            .map(|r| (r.id.as_str(), r.name.as_str()))
+            .collect()
+    }
+    let old = names(&a.model);
+    let new = names(&b.model);
+    for (id, name) in &new {
+        if let Some(previous) = old.get(id)
+            && let Some(l) = left.routes.get(*previous)
+            && let Some(r) = right.routes.get(*name)
+        {
             let row = json!({
+                "route_id": id, "before_name":previous, "after_name":name,
                 "attempts": diff(l.attempts,r.attempts),
                 "failures": diff(l.failures,r.failures),
-                "p99_ms": match (l.p99_ms,r.p99_ms) {
+                "p99_ps": match (l.p99_ps,r.p99_ps) {
                     (Some(p),Some(q)) => diff(p,q),
-                    _ => json!({"before":l.p99_ms,"after":r.p99_ms})
+                    _ => json!({"before":l.p99_ps,"after":r.p99_ps})
                 }
             });
             routes.insert(name, row);
         }
     }
-    let changes = |old: &world::Report, new: &world::Report| {
-        new.findings
-            .violations
-            .keys()
-            .filter(|k| old.findings.supports_absence(k))
-            .cloned()
+    let route_diff = |old: &BTreeMap<&str, &str>, new: &BTreeMap<&str, &str>| {
+        new.iter()
+            .filter(|(id, _)| !old.contains_key(*id))
+            .map(|(_, name)| name.to_string())
             .collect::<Vec<_>>()
     };
-    let route_diff = |old: &world::Report, new: &world::Report| {
-        new.routes
-            .keys()
-            .filter(|k| !old.routes.contains_key(*k))
-            .cloned()
-            .collect::<Vec<_>>()
+    let same_fit = left
+        .calibration
+        .as_ref()
+        .and_then(|e| e.selected_fit())
+        .zip(right.calibration.as_ref().and_then(|e| e.selected_fit()))
+        .is_some_and(|(a, b)| a == b);
+    let same_workload =
+        workload(a) == workload(b) && crate::paired::same_arrivals(a.scenario(), b.scenario());
+    let same_rules = predicates(a) == predicates(b);
+    let omitted_before = left.calibration.as_ref().map(|e| e.omitted_routes());
+    let omitted_after = right.calibration.as_ref().map(|e| e.omitted_routes());
+    let same_scope = omitted_before == omitted_after;
+    let aligned = same_fit && same_workload && same_scope;
+    // Use this pair of recordings, regardless of which baseline was
+    // pinned when either study ran.
+    let matched_roots = if aligned {
+        left.root_failures = a.failed_roots()?;
+        right.root_failures = b.failed_roots()?;
+        crate::paired::differences(&left, &right)
+    } else {
+        None
     };
-    // Both archives already compiled. Most comparisons vary only the scene.
-    let same_fit = left.calibration.as_ref().and_then(|e| e.selected_fit())
-        == right.calibration.as_ref().and_then(|e| e.selected_fit());
-    let same_workload = a.meta.scenario == b.meta.scenario
-        && a.meta.seed == b.meta.seed
-        && (a.inputs.scenarios == b.inputs.scenarios
-            || canonical_workload(&a.inputs.scenarios)?
-                == canonical_workload(&b.inputs.scenarios)?);
-    let same_rules = a.inputs.invariants == b.inputs.invariants
-        || input::decode::<Value>(&a.inputs.invariants)?
-            == input::decode::<Value>(&b.inputs.invariants)?;
-    Ok(
-        json!({"before":a.meta,"after":b.meta,"same_workload":same_workload,"same_fit":same_fit,
-        "added_routes":route_diff(&left,&right),"removed_routes":route_diff(&right,&left),
+    let checks = invariant::compare(
+        (&a.model, a.scenario(), &left),
+        (&b.model, b.scenario(), &right),
+        aligned,
+    );
+    let windows = if aligned {
+        window_changes(&left, &right, &checks)
+    } else {
+        vec![]
+    };
+    Ok(json!({
+        "matched":aligned&&same_rules,
+        "new_failures":matched_roots.as_ref().map(|r|r.0),
+        "recoveries":matched_roots.as_ref().map(|r|r.1),
+        "first_new_failure":matched_roots.as_ref().and_then(|r|r.2.as_ref()),
+        "first_recovery":matched_roots.as_ref().and_then(|r|r.3.as_ref()),
+        "window_changes":windows,
+        "same_scope":same_scope,
+        "omitted_routes":{"before":omitted_before,"after":omitted_after},
+        "qualification":if !same_scope {"Different simulated routes"} else if !same_workload {"Different traffic or events"}else if !same_fit {"Different fitted timings"}else if !same_rules {"Different objectives"}else{"Same traffic, timing model and objectives"},
+        "before":a.meta,"after":b.meta,"same_workload":same_workload,"same_fit":same_fit,
+        "added_routes":route_diff(&old,&new),"removed_routes":route_diff(&new,&old),
         "insufficient":{"before":left.findings.insufficient,"after":right.findings.insufficient},
         "same_rules":same_rules,"requests":diff(left.requests,right.requests),"failed_requests":diff(left.failed_requests,right.failed_requests),
-        "introduced":changes(&left,&right),"resolved":changes(&right,&left),"routes":routes}),
-    )
+        "introduced":invariant::changes(&checks,Change::Introduced),
+        "resolved":invariant::changes(&checks,Change::Resolved),
+        "checks": checks, "routes":routes
+    }))
 }

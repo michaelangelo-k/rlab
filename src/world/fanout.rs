@@ -1,306 +1,351 @@
-//! Exact summary specialization. Every sampled cost belongs to one root until
-//! its final reply is known. Only then may completions lose request identity.
-//! See docs/formal/specification.md for the admissibility argument.
+//! A single inbound request starts every leaf immediately. Specialize only
+//! while all grants are uncontested. If one condition fails, discard this
+//! private summary and execute the reference engine from time zero.
 use super::*;
 use report::RouteReport;
 
-// Keep three records per operation below 3/4 of the reference scheduler's
-// pending limit. Its stale-timer scan bound relies on this headroom.
-const MAX_FANOUT_LIVE: u64 = MAX_PENDING as u64 / 4;
-
-#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Executor {
-    #[default]
-    Auto,
-    Reference,
-    Fanout,
-}
-
-struct Leaf<'a> {
-    route: &'a Route,
-    capacity: u64,
-    salt: u64,
-}
-
-/// Construction is the only route into the specialized executor.
 pub(crate) struct Plan<'a> {
-    model: &'a Model,
-    scenario: &'a Scenario,
-    root: &'a Route,
-    leaves: Vec<Leaf<'a>>,
-    width: usize,
-    rate: u64,
+    m: &'a Model,
+    s: &'a Scenario,
+    rules: &'a Rules,
+    fit: &'a crate::calibration::Fit,
+    root: usize,
+    limit: usize,
+    ttl: u64,
+    uniform: Option<u64>,
 }
-
 pub(crate) fn compile<'a>(
     m: &'a Model,
     s: &'a Scenario,
-    rules: &Rules,
+    rules: &'a Rules,
 ) -> Result<Plan<'a>, &'static str> {
-    if m.routes.iter().any(|r| r.measurement.is_some()) {
-        return Err("calibrated execution needs the reference scheduler");
-    }
     let [stream] = s.workload.as_slice() else {
         return Err("requires one input stream");
     };
-    if !stream.rps.is_fixed() || stream.deadline_ms.is_some() || !s.events.is_empty() {
-        return Err("varying load, an external deadline or an event needs the reference executor");
-    }
-    if rules.has_objectives() || rules.pool != 1_000_000 {
-        return Err("window objectives or a custom pressure threshold need individual outcomes");
-    }
-    let root = &m.routes[stream.entry];
-    let calls = &s.calls[stream.entry];
-    if calls.is_empty()
+    let root = stream.entry;
+    let calls = &s.calls[root];
+    let fit = s.timing.as_ref().ok_or("requires frozen timing")?;
+    if rules.has_objectives()
+        || !s.events.is_empty()
+        || calls.is_empty()
+        || !s.gates[root].is_empty()
         || calls.len() + 1 != m.routes.len()
         || m.routes.len() != m.actors.len()
-        || !s.gates[stream.entry].is_empty()
-        || m.actors[root.actor].connections.len() != calls.len()
+        || m.actors[m.routes[root].actor].connections.len() != calls.len()
     {
-        return Err("requires one root and one single-route service per independent call");
+        return Err("requires one independent star without events or window objectives");
     }
-    let rate = stream.rps.sample(0);
-    let per_tick = rate.div_ceil(1000);
-    let max_ms = m.routes.iter().map(|r| r.latency.max()).max().unwrap();
-    // Bound a dense ring before converting durations to indices. Include the
-    // extra failed attempt that can briefly coexist with every live root.
-    if max_ms > 86_400_000
-        || (max_ms + 1) * m.routes.len() as u64 > 1_000_000
-        || per_tick * max_ms * m.routes.len() as u64 + 1 >= MAX_FANOUT_LIVE
-    {
-        return Err("completion calendar or transient live bound exceeds the specialization limit");
-    }
-    let mut seen = vec![false; m.actors.len()];
+    let mut limit = usize::MAX;
+    let mut ttl = stream.timeout_ps.unwrap_or(u64::MAX);
+    let mut actors = BTreeSet::new();
+    let mut uniform = fit
+        .fixed_ps(root)
+        .filter(|(t, delay)| *t > 0 && *delay == 0)
+        .map(|p| p.0);
     for route in &m.routes {
         let actor = &m.actors[route.actor];
-        if std::mem::replace(&mut seen[route.actor], true)
+        if !actors.insert(route.actor)
             || actor.replicas != 1
+            || actor.is_database()
             || actor.queue.capacity != 0
-            || !matches!(route.response_class(), Some(HttpClass::Ok))
-            || route.latency.min() == 0
+            || route.response_class() != Some(HttpClass::Ok)
         {
-            return Err(
-                "requires single-replica HTTP success routes with positive work and no queues",
-            );
+            return Err("requires single-replica HTTP success routes with no queues");
         }
-        // Strict headroom means a worker pressure finding is impossible.
-        if actor.workers as u64 * rules.worker.0 <= per_tick * max_ms * 1_000_000 {
-            return Err("cannot exclude worker pressure");
-        }
+        limit = limit.min(actor.workers);
     }
-    let mut leaves = Vec::with_capacity(calls.len());
-    let mut visited = vec![false; m.routes.len()];
-    visited[stream.entry] = true;
-    for (step, call) in calls.iter().enumerate() {
-        let route = &m.routes[call.target];
-        if std::mem::replace(&mut visited[call.target], true)
-            || !s.calls[call.target].is_empty()
-            || !m.actors[route.actor].connections.is_empty()
-            || call.count != 1
-            || call.probability_ppm != 1_000_000
-        {
-            return Err("only simultaneous unconditional calls to distinct leaves are eligible");
-        }
-        let edge = &m.actors[root.actor].connections[call.connection];
-        let pool = edge.pool;
-        if edge.network_ms.max() != 0
+    let mut seen = BTreeSet::new();
+    for c in calls {
+        let edge = &m.actors[m.routes[root].actor].connections[c.connection];
+        let pool = &edge.pool;
+        if !seen.insert(c.target)
+            || c.target == root
+            || !s.calls[c.target].is_empty()
+            || !m.actors[m.routes[c.target].actor].connections.is_empty()
+            || c.count != 1
+            || c.probability_ppm != 1_000_000
+            || edge.network_ps.max() != 0
             || edge.retry.max_attempts != 1
-            || edge.timeout_ms <= route.latency.max()
             || pool.queue.capacity != 0
-            || pool.min_size != 0
-            || pool.idle_timeout_ms.is_some()
-            || pool.max_lifetime_ms.is_some()
+            || pool.min_size > 0
+            || pool.idle_timeout_ps.is_some()
+            || pool.max_lifetime_ps.is_some()
         {
-            return Err(
-                "network time, retries, attainable deadlines or managed pools require individual execution",
-            );
+            return Err("requires unconditional independent calls with unmanaged pools");
         }
-        if step != 0 && (pool.size as u64) < per_tick * route.latency.max() {
-            return Err("a later pool could reject after earlier calls have started");
-        }
-        leaves.push(Leaf {
-            route,
-            capacity: pool.size as u64,
-            salt: branch_salt(step, 0, 1),
-        });
+        limit = limit.min(pool.size);
+        ttl = ttl.min(edge.timeout_ps);
+        uniform = uniform.filter(|t| fit.fixed_ps(c.target) == Some((*t, 0)));
+    }
+    limit = limit.min(MAX_PENDING / (8 * m.routes.len()));
+    if limit < 2 {
+        return Err("insufficient guaranteed headroom");
     }
     Ok(Plan {
-        model: m,
-        scenario: s,
+        m,
+        s,
+        rules,
+        fit,
         root,
-        leaves,
-        width: max_ms as usize + 1,
-        rate,
+        limit,
+        ttl,
+        uniform,
     })
 }
-
-struct Calendar {
-    due: Vec<u64>,
-    histogram: Vec<u64>,
-    live: u64,
-}
-impl Calendar {
-    fn new(width: usize) -> Self {
-        Self {
-            due: vec![0; width],
-            histogram: vec![0; width],
-            live: 0,
-        }
-    }
-    fn schedule(&mut self, slot: usize, duration: usize) {
-        let size = self.due.len();
-        self.due[(slot + duration) % size] += 1;
-        self.histogram[duration] += 1;
-    }
-    fn report(self, successes: u64, failures: u64, reason: End) -> Result<RouteReport, String> {
-        let mut samples = Samples::default();
-        for (ms, n) in self.histogram.into_iter().enumerate() {
-            if n > 0 {
-                samples.latency.insert(ms as u64, n);
-                samples.count += n;
-            }
-        }
-        if self.live != 0 || samples.count != successes {
-            return Err("fanout accounting failed after drain".into());
-        }
-        let mut reasons = BTreeMap::new();
-        if failures > 0 {
-            reasons.insert(reason.label().to_owned(), failures);
-        }
-        Ok(RouteReport {
-            attempts: successes + failures,
-            completed: successes + failures,
-            failures,
-            p99_ms: samples.percentile(99),
-            detached: 0,
-            detached_ms: 0,
-            reasons,
-        })
-    }
-}
-
 impl Plan<'_> {
     pub(crate) fn run(
         self,
         mut tick: impl FnMut(u64) -> Result<(), String>,
     ) -> Result<Report, String> {
-        let s = self.scenario;
-        let stream = &s.workload[0];
-        let mut findings = invariant::static_checks(self.model, s)?;
-        let mut calendars: Vec<_> = (0..=self.leaves.len())
-            .map(|_| Calendar::new(self.width))
-            .collect();
-        let mut requests = 0;
-        let mut failed = 0;
+        let Self {
+            m,
+            s,
+            rules,
+            root,
+            fit,
+            limit,
+            ttl,
+            uniform,
+        } = self;
+        let mut arrivals = Arrivals::new(m, s);
+        let mut stats: Vec<_> = m.routes.iter().map(|_| Samples::default()).collect();
+        let mut due = BTreeMap::<u64, u64>::new();
+        let mut roots = VecDeque::new();
         let mut peak = 0;
-        let mut work = 0u128;
         let mut lifetime = 0u128;
-        let mut operations = 0;
-        let mut carry = 0;
-        let mut now = 0;
-        let cost = 2 * calendars.len() as u64;
-        loop {
-            if now * cost > MAX_SCANS {
-                return Err("frame scan budget exceeded. Reduce duration or replica count".into());
-            }
-            tick(now)?;
-            let slot = now as usize % self.width;
-            for c in &mut calendars {
-                c.live -= std::mem::take(&mut c.due[slot]);
-            }
-            if (stream.start_ms..stream.end_ms).contains(&now) {
-                carry += self.rate;
-                let arrivals = carry / 1000;
-                carry %= 1000;
-                // All roots are created first. A rejection on the first
-                // launch terminates that root before its next launch.
-                let admitted = arrivals.min(self.leaves[0].capacity - calendars[1].live);
-                let skipped = arrivals - admitted;
-                operations += admitted * calendars.len() as u64 + skipped * 2;
-                if operations >= MAX_STARTS {
-                    return Err(budget("starts", MAX_STARTS, MAX_STARTS - 1, now));
+        let mut live = 0;
+        let mut n = 0;
+        let mut last = s.duration_ps - 1;
+        let weight = m.routes.len() as u64;
+        // The fallback discards simulated results, but the study must still
+        // account for traffic windows and summary work already visited.
+        macro_rules! fallback {
+            () => {{
+                let mut r = super::execute(m, s, rules, None, None, None, |k, _| tick(k.now))?;
+                r.scans += n * weight + arrivals.scans();
+                if r.scans > MAX_SCANS {
+                    return Err(budget("resource visits", r.scans, MAX_SCANS, r.tick_ps));
                 }
-                for ordinal in requests..requests + admitted {
-                    let key = root_key(s.seed, 0, ordinal);
-                    let mut last = self.root.latency.sample(World::mix(key ^ 1));
-                    for (leaf, c) in self.leaves.iter().zip(&mut calendars[1..]) {
-                        let child = World::mix(key ^ leaf.salt);
-                        let ms = leaf.route.latency.sample(World::mix(child ^ 1));
-                        c.schedule(slot, ms as usize);
-                        last = last.max(ms);
-                        lifetime += ms as u128;
-                    }
-                    calendars[0].schedule(slot, last as usize);
-                    lifetime += last as u128;
-                }
-                requests += arrivals;
-                failed += skipped;
-                calendars[0].live += admitted;
-                for (leaf, c) in self.leaves.iter().zip(&mut calendars[1..]) {
-                    c.live += admitted;
-                    if admitted > 0 && c.live == leaf.capacity {
-                        let from = &self.model.actors[self.root.actor].name;
-                        let to = &self.model.actors[leaf.route.actor].name;
-                        findings.fail(
-                            format!("connection_pool_utilization {from}-0 -> {to}"),
-                            Some(now),
-                            || format!("{} of {} leases in use", c.live, leaf.capacity),
-                        );
-                    }
-                }
-                let live: u64 = calendars.iter().map(|c| c.live).sum();
-                peak = peak.max(live + skipped + u64::from(skipped > 0));
-            }
-            let active: u64 = calendars.iter().map(|c| c.live).sum();
-            work += active as u128;
-            if now + 1 >= s.duration_ms && active == 0 {
-                break;
-            }
-            now += 1;
+                return Ok(r);
+            }};
         }
-        if lifetime != work {
-            return Err("fanout work conservation failed".into());
+        let mut next_check = 0;
+        while let Some(t) = arrivals.peek() {
+            let visits = n + arrivals.scans();
+            if visits >= next_check {
+                tick(t)?;
+                next_check = visits + 1024
+            }
+            let Some((_, ordinal)) = arrivals.pop(s)? else {
+                continue;
+            };
+            while roots.front().is_some_and(|x| *x <= t) {
+                roots.pop_front();
+            }
+            while due.first_key_value().is_some_and(|(x, _)| *x <= t) {
+                live -= due.pop_first().unwrap().1;
+            }
+            // One root per release for fixed stars. For a varying star the
+            // latest leaf can differ per root, so count only live roots.
+            if roots.len() + 1 >= limit {
+                fallback!()
+            }
+            n += 1;
+            if n * weight >= MAX_STARTS {
+                return Err(budget("starts", n * weight, MAX_STARTS - 1, t));
+            }
+            let hold = if let Some(h) = uniform {
+                if h >= ttl {
+                    fallback!()
+                }
+                lifetime += u128::from(h) * u128::from(weight);
+                *due.entry(t + h).or_default() += weight;
+                h
+            } else {
+                let key = root_key(s.seed, s.workload[0].key, ordinal);
+                let u = World::mix(key ^ 1);
+                let Some((mut h, 0)) = fit.schedule(root, u, None) else {
+                    fallback!()
+                };
+                for (step, c) in s.calls[root].iter().enumerate() {
+                    let child = World::mix(key ^ branch_salt(c.key, 0, 1));
+                    let draw = fit.child_draw((root, u), step, 0, World::mix(child ^ 1), 1);
+                    let Some((v, _)) =
+                        fit.schedule(c.target, draw, fit.inherited_rank(c.target, 1, u))
+                    else {
+                        fallback!()
+                    };
+                    if v == 0 || v >= ttl {
+                        fallback!()
+                    }
+                    *due.entry(t + v).or_default() += 1;
+                    stats[c.target].record(true, v);
+                    lifetime += u128::from(v);
+                    h = h.max(v);
+                }
+                if h >= ttl {
+                    fallback!()
+                }
+                stats[root].record(true, h);
+                *due.entry(t + h).or_default() += 1;
+                lifetime += u128::from(h);
+                h
+            };
+            // A monotone upper envelope also bounds overlapping variable
+            // durations when release order differs from arrival order.
+            roots.push_back((t + hold).max(roots.back().copied().unwrap_or(0)));
+            last = last.max(t + hold);
+            live += weight;
+            peak = peak.max(live);
         }
-        let mut routes = BTreeMap::new();
-        let mut results = calendars.into_iter();
-        routes.insert(
-            self.root.name.clone(),
-            results
-                .next()
-                .unwrap()
-                .report(requests - failed, failed, End::Downstream)?,
-        );
-        for (i, (leaf, c)) in self.leaves.iter().zip(results).enumerate() {
-            routes.insert(
-                leaf.route.name.clone(),
-                c.report(
-                    requests - failed,
-                    if i == 0 { failed } else { 0 },
-                    End::PoolFull,
-                )?,
+        tick(last)?;
+        let mut findings = invariant::static_checks(m, s)?;
+        if n == 0 {
+            findings.gap(
+                invariant::Gap::NoRequests,
+                "Workload generated no requests".into(),
             );
         }
-        if requests == 0 {
-            findings
-                .insufficient
-                .push("Workload generated no requests".into());
-        }
+        // An eligible star always starts every leaf for every arrival.
+        let coverage = report::TimerCoverage::new(s, n > 0);
+        let routes = m
+            .routes
+            .iter()
+            .zip(coverage.missing(m, s))
+            .enumerate()
+            .map(|(i, (r, unobserved_timers))| {
+                (
+                    r.name.clone(),
+                    RouteReport {
+                        attempts: n,
+                        unobserved_timers,
+                        timed_attempts: if i != root || s.workload[0].timeout_ps.is_some() {
+                            n
+                        } else {
+                            0
+                        },
+                        completed: n,
+                        failures: 0,
+                        p99_ps: if n == 0 {
+                            None
+                        } else {
+                            uniform.or_else(|| stats[i].percentile(99))
+                        },
+                        reasons: BTreeMap::new(),
+                        detached: 0,
+                        detached_ps: 0,
+                    },
+                )
+            })
+            .collect();
+        // Per operation reserve 2 replica visits, 2 pool visits, 2 routing
+        // visits, 1 work timer, and 2 visits for expiry or reclamation.
+        // See docs/architecture/execution.md for the headroom argument.
+        let replay_scans = 9 * n * weight + arrivals.scans();
         Ok(Report {
             calibration: None,
+            root_failures: vec![],
+            scans: n * weight + arrivals.scans(),
+            replay_scans,
             scenario: s.name.clone(),
             seed: s.seed,
-            tick_ms: now,
-            requests,
-            failed_requests: failed,
-            operations,
+            tick_ps: last,
+            requests: n,
+            failed_requests: 0,
+            operations: n * weight,
             peak_live_operations: peak,
-            operation_ms: lifetime,
-            occupancy_ms: work,
+            operation_ps: lifetime,
+            occupancy_ps: lifetime,
             routes,
             peak_connections: BTreeMap::new(),
             findings,
             snapshot: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{calibration::Study, traffic::Pattern};
+    mod fixture {
+        include!("../../tests/support/star.rs");
+    }
+    #[test]
+    fn exact_reports_for_uncontested_stars_and_saturation_fallback() {
+        for n in [1, 3, 7] {
+            for cap in [2, 1000, 8000] {
+                let (mut actors, traffic) = fixture::star(n, cap, 3);
+                actors["actors"][0]["connections"][0]["balance"] =
+                    serde_json::json!("least_outstanding_requests");
+                let m = parse(&actors.to_string(), &traffic.to_string()).unwrap();
+                let rules = Rules::parse(&m, "invariants: []").unwrap();
+                let mut s = Study::preflight(&m, &m.scenarios[0]).unwrap();
+                for pattern in Pattern::ALL {
+                    s.pattern = pattern;
+                    let compiled = compile(&m, &s, &rules).unwrap();
+                    assert_eq!(compiled.uniform, Some(MS));
+                    let full = execute(&m, &s, &rules, None, None, None, |_, _| Ok(())).unwrap();
+                    let fast = compiled.run(|_| Ok(())).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&fast).unwrap(),
+                        serde_json::to_value(&full).unwrap(),
+                        "{pattern:?} fanout {n}, limit {cap}"
+                    );
+                    assert!(
+                        fast.replay_scans >= full.scans,
+                        "summary must reserve a complete general replay"
+                    );
+                    if cap == 8000 {
+                        assert_eq!(fast.scans, full.operations + 1);
+                        assert_eq!(full.operations, full.requests * (n as u64 + 1));
+                        assert_eq!(full.operation_ps, full.operations as u128 * MS as u128);
+                        assert_eq!(full.failed_requests, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fanout_checks_cancellation_and_charges_windows_between_arrivals() {
+        let (actors, mut traffic) = fixture::star(1, 8000, 1);
+        traffic["scenarios"][0]["workload"][0]["rps"] = serde_json::json!({
+            "window":"100ns","points":[{"percentile":"p50","value":0},{"percentile":"p100","value":1}]
+        });
+        let m = parse(&actors.to_string(), &traffic.to_string()).unwrap();
+        let rules = Rules::parse(&m, "invariants: []").unwrap();
+        let s = Study::preflight(&m, &m.scenarios[0]).unwrap();
+        let stopped = compile(&m, &s, &rules).unwrap().run(|t| {
+            if t > 0 && t < MS {
+                Err("stopped".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stopped.err().as_deref(), Some("stopped"));
+        let fast = compile(&m, &s, &rules).unwrap().run(|_| Ok(())).unwrap();
+        let full = execute(&m, &s, &rules, None, None, None, |_, _| Ok(())).unwrap();
+        assert_eq!((fast.operations, fast.scans), (2, 10_002));
+        assert!(fast.replay_scans >= full.scans);
+    }
+
+    #[test]
+    fn study_selects_only_summaries_with_room_for_replay() {
+        let (actors, traffic) = fixture::star(1, 8000, 1);
+        let m = parse(&actors.to_string(), &traffic.to_string()).unwrap();
+        let rules = || Rules::parse(&m, "invariants: []").unwrap();
+        for (room, selectable) in [(20_001, false), (20_002, true)] {
+            let mut work = crate::calibration::Work::default();
+            let mut study = Study::new(m.clone(), rules(), false);
+            work.scans = MAX_SCANS - room;
+            let selected = study
+                .select(&m, &m.scenarios[0], &rules(), None, &mut work, |_| Ok(()))
+                .unwrap();
+            // The first steady trial generates 2,000 operations and one
+            // rate sample. A general replay needs a separate reservation.
+            assert_eq!(selected.scenario.is_some(), selectable);
+            assert_eq!(work.reserved_scans, if selectable { 18_001 } else { 0 });
+        }
     }
 }

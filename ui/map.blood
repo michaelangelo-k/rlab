@@ -73,7 +73,7 @@ priv fn device(d: MapDevice, peak: u64) -> str {
 
 @derive(std.Json, Copy)
 pub struct RateStep {
-    at: u64
+    at_ps: u64
     rate: u64
 }
 
@@ -96,7 +96,7 @@ pub struct MapOperation {
 @derive(std.Json)
 pub struct Demand {
     scenario: str
-    duration: u64
+    duration_ps: u64
     rows: Vec<MapOperation>
     load: Offered
 }
@@ -106,7 +106,7 @@ priv fn load_trace(load: Offered, duration: u64) -> str {
     if duration==0 || load.peak==0 { return "<span class='map-gap'>—</span>" }
     let path = "M0 1000"
     for step in load.steps {
-        let x = step.at*100000/duration
+        let x = (step.at_ps.to_f64()/duration.to_f64()*100000.0).to_u64()
         let y = 1000 - step.rate*1000/load.peak
         path.push("H$x V$y")
     }
@@ -122,11 +122,11 @@ priv fn load_peak(load: Offered) -> str {
 priv fn isolated(d: MapDevice, demand: Demand) -> str {
     let key = if d.database { "operations" } else { "routes" }
     let hint = if d.database { "Select a service and connect it to this database." } else { "Select + on the service to choose a destination." }
-    let max = if demand.duration%1000==0 { "${num(demand.duration/1000)} s" } else { "${num(demand.duration)} ms" }
+    let max = if demand.duration_ps%1000000000000==0 { "${num(demand.duration_ps/1000000000000)} s" } else { "${show_ms(demand.duration_ps)} ms" }
     let h = "<div class='map-demand'>
     <div class='map-title'><strong>Direct traffic</strong><span>${esc(demand.scenario)} · $max</span></div>
     <div class='map-peak'><b>${load_peak(demand.load)}</b> peak req/s</div>
-    ${load_trace(demand.load,demand.duration)}
+    ${load_trace(demand.load,demand.duration_ps)}
     <div class='map-axis'><span>0</span><span>$max</span></div></div>
     <div class='map-operations'><div class='map-info'>No direct links in this view. $hint</div>
     <div class='map-row map-columns'><span>Operation</span><span>Scheduled rate · row peak</span><span>Peak req/s</span><span>Timing input</span><span>Checks</span></div>"
@@ -134,7 +134,7 @@ priv fn isolated(d: MapDevice, demand: Demand) -> str {
         let row = demand.rows[i]
         let label = if row.name.is_empty() { "Unnamed" } else { esc(row.name) }
         h.push("<button type='button' class='map-row' data-op='map-route' data-k='$key' data-n='$i' title='Edit $label'>
-        <b>$label</b>${load_trace(row.load,demand.duration)}<span>${load_peak(row.load)}</span><span>${esc(row.value)}<br><small>${esc(row.timing)}</small></span><span>${num(row.rules)}</span></button>")
+        <b>$label</b>${load_trace(row.load,demand.duration_ps)}<span>${load_peak(row.load)}</span><span>${esc(row.value)}<br><small>${esc(row.timing)}</small></span><span>${num(row.rules)}</span></button>")
     }
     h.push("</div>")
     h

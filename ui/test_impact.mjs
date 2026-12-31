@@ -28,7 +28,7 @@ function fixture(edges, routes = ["web.get", "phone.get"]) {
         scenario: "sale",
         min_rps: 20,
         max_rps: 40,
-        deadline_ms: 190,
+        timeout_ms: 190,
         start_ms: 0,
         end_ms: 1000,
       })),

@@ -1,4 +1,5 @@
-import { cityName, roleName, serviceName } from "./display.js";
+import { durationPs, ms, onGrid } from "./timing.js";
+import { availableProtocols } from "./fields.js";
 // Device ids are indices in scene.actors, even in a filtered view. Resolve names
 // before laying out columns. Edits can temporarily leave a target ambiguous.
 function links(actors) {
@@ -20,7 +21,7 @@ function links(actors) {
 function capacity(actor) {
   const count = actor.replicas ?? "1";
   const replicas = typeof count === "object" ? `${count.min}–${count.max}` : count;
-  if (actor.type === "postgres" && replicas === "1" && actor.max_connections)
+  if (!!actor.operations?.length && replicas === "1" && actor.max_connections)
     return actor.max_connections === "1" ? "1 session max" : `${actor.max_connections} sessions max`;
   return replicas === "1" ? "1 replica" : `${replicas} replicas`;
 }
@@ -55,10 +56,7 @@ function layers(ids, wires) {
   return result;
 }
 
-export const ms = (s) => {
-  const m = /^(\d+)(ms|s|m)$/.exec(s);
-  return m ? Number(m[1]) * { ms: 1, s: 1000, m: 60000 }[m[2]] : 0;
-};
+export { ms };
 
 // Sum simultaneous fixed-rate windows at their exact change points. Keep
 // variable rates and incomplete drafts out of the deterministic projection.
@@ -66,18 +64,26 @@ function offered(streams, duration) {
   const changes = new Map();
   for (const stream of streams) {
     if (typeof stream.rps === "object") return { note: "Variable rate", steps: [], peak: 0 };
-    const raw = stream.start ?? "0ms", start = ms(raw);
-    const stop = stream.duration == null ? duration : start + ms(stream.duration);
+    const raw = stream.start ?? "0ms",
+      start = ms(raw);
+    const stop = stream.duration == null ? duration : onGrid(start + ms(stream.duration));
     const rate = Number(stream.rps);
-    if (!/^\d+(ms|s|m)$/.test(raw) || stop <= start || stop > duration ||
-        !/^\d+$/.test(stream.rps) || rate < 1 || rate > 1_000_000)
+    if (
+      durationPs(raw) == null ||
+      stop <= start ||
+      stop > duration ||
+      !/^\d+$/.test(stream.rps) ||
+      rate < 1 ||
+      !Number.isSafeInteger(rate)
+    )
       return { note: "Check traffic", steps: [], peak: 0 };
     changes.set(start, (changes.get(start) || 0) + rate);
     changes.set(stop, (changes.get(stop) || 0) - rate);
   }
   const steps = [];
-  let peak = 0, rate = 0;
-  for (const [at, delta] of [...changes].sort(([a],[b]) => a - b)) {
+  let peak = 0,
+    rate = 0;
+  for (const [at, delta] of [...changes].sort(([a], [b]) => a - b)) {
     rate += delta;
     peak = Math.max(peak, rate);
     steps.push({ at, rate });
@@ -86,21 +92,24 @@ function offered(streams, duration) {
 }
 
 export function mapDraft(scene, list, scenario, checks) {
-  const display = (v) => /^\d{1,15}$/.test(v) ? Number(v).toLocaleString("en-US") : v || "—";
+  const display = (v) => (/^\d{1,15}$/.test(v) ? Number(v).toLocaleString("en-US") : v || "—");
   for (const device of scene.devices) {
     const a = list[device.id];
     device.workers = display(a.workers);
-    device.copies = typeof a.replicas === "object"
-      ? display(a.replicas.min) + "–" + display(a.replicas.max) : display(a.replicas ?? "1");
-    device.operations = (a.routes ?? a.operations ?? []).length;
+    device.copies =
+      typeof a.replicas === "object"
+        ? display(a.replicas.min) + "–" + display(a.replicas.max)
+        : display(a.replicas ?? "1");
+    device.operations = (a.routes?.length ?? 0) + (a.operations?.length ?? 0);
   }
   scene.demand = null;
   if (scene.total < 64 || scene.devices.length !== 1 || scene.wires.length) return scene;
   const actor = list[scene.devices[0].id];
   const duration = ms(scenario?.duration);
-  const length = Number.isSafeInteger(duration) && duration <= 86_400_000 ? duration : 0;
-  const aliases = new Map((scenario?.journeys ?? []).filter(j => j.alias).map(j => [j.alias,j.entry]));
-  const traffic = new Map(), rules = new Map();
+  const length = Number.isFinite(duration) ? duration : 0;
+  const aliases = new Map((scenario?.journeys ?? []).filter((j) => j.alias).map((j) => [j.alias, j.entry]));
+  const traffic = new Map(),
+    rules = new Map();
   for (const w of scenario?.workload ?? []) {
     const id = aliases.get(w.journey) ?? w.journey;
     if (!traffic.has(id)) traffic.set(id, []);
@@ -108,19 +117,22 @@ export function mapDraft(scene, list, scenario, checks) {
   }
   for (const check of checks) rules.set(check.target, (rules.get(check.target) || 0) + 1);
   const streams = [];
-  const rows = (actor.routes ?? actor.operations ?? []).map((r) => {
+  const rows = [...(actor.routes ?? []), ...(actor.operations ?? [])].map((r) => {
     const name = r.endpoint_name || r.operation_name || "";
     const id = actor.name + "." + name;
     const direct = traffic.get(id) ?? [];
     streams.push(...direct);
-    const local = "local_work_ms" in r, measured = "latency_ms" in r;
-    const timing = local === measured ? "Check" : local ? "Local work" : "Measured";
-    const input = local === measured ? null : (r.local_work_ms ?? r.latency_ms);
-    const value = !input ? "—" : typeof input === "object" ? "Profile" : display(input) + " ms";
+    const ranks = Object.keys(r.latency_ms ?? {});
+    const timing = "Response time";
+    const value = ranks.length ? ranks.length + " percentiles" : "—";
     return { name, timing, value, rules: rules.get(id) || 0, load: offered(direct, length) };
   });
-  scene.demand = { rows, duration: length, scenario: scenario?.name || "No scenario",
-    load: offered(streams, length) };
+  scene.demand = {
+    rows,
+    duration: length,
+    scenario: scenario?.name || "No scenario",
+    load: offered(streams, length),
+  };
   return scene;
 }
 
@@ -173,16 +185,16 @@ export function planMap(actors, selected, focus = false) {
     column.map((id, j) => {
       const actor = actors[id],
         name = actor.name || "Unnamed";
-      const label = cityName(name) && !packed ? roleName(name) : serviceName(name);
+      const label = name;
       const letters = Array.from(label);
       const offset = (height - column.length) / 2;
       return {
         id,
-        name: serviceName(name),
-        label: cityName(name) ? label : letters.length > 18 ? letters.slice(0, 17).join("") + "…" : name,
+        name,
+        label: letters.length > 18 ? letters.slice(0, 17).join("") + "…" : name,
         selected: selected === id,
         note: capacity(actor),
-        database: actor.type === "postgres",
+        database: !!actor.operations?.length,
         x: 104 + i * step,
         y: 80 + rowHeight * (j + (columns.length > 3 ? Math.floor(offset) : offset)),
       };
@@ -462,10 +474,10 @@ export function mountMap(container, actors, selected, render, pick, connect) {
   function choose(id) {
     clearGesture();
     begin(id);
-    const taken = new Set(actors[id].connections?.map((link) => link.target));
-    destination.replaceChildren(new Option("Connect " + serviceName(actors[id].name) + " to…", ""));
+    destination.replaceChildren(new Option("Connect " + actors[id].name + " to…", ""));
     actors.forEach((actor, i) => {
-      if (actor.name && !taken.has(actor.name)) destination.add(new Option(serviceName(actor.name), String(i)));
+      if (actor.name && availableProtocols(actors[id], actor).length)
+        destination.add(new Option(actor.name, String(i)));
     });
     destination.hidden = false;
     destination.focus({ preventScroll: true });

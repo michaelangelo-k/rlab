@@ -1,111 +1,129 @@
 # What crosses a connection
 
-The protocol determines which endpoint the client can reach and what one
-open session represents. Once a client acquires a permit it holds that
-permit until the receiver releases the work or delivery fails. This
-can outlast the caller's timeout. Persistent sessions make a second
-request behave differently from the first. Opening a session selects a
-replica, while reusing one keeps its existing destination.
+An actor can serve HTTP requests, execute PostgreSQL queries and call other
+actors using both protocols. Each replica has a shared worker limit and
+worker queue. A client on that replica owns a separate pool, DNS answer,
+waiting queue, selection cursor and outstanding request counts for each
+destination and protocol. A server enforces its own admission limits.
 
-Set `protocol` on each receiving route or operation and on each outbound
-connection in the [scene](../manual/scene.md). If a service accepts
-`http1` on `api.get` and calls `data.read`, the connection to `data` and
-the database operation `read` must both declare `postgres_simple`.
-rlab checks the connection even if the scenario never calls `data`.
-Direct workload traffic uses the receiving route's protocol.
+Declare `protocol` at both ends of a connection. A journey from an HTTP
+route to a PostgreSQL operation needs a `postgres_simple` client at the
+caller. The destination's `max_connections` counts PostgreSQL sessions
+only. A second connection between these actors can use `http1`. Their
+pools have independent limits. When a destination serves both protocols,
+replay distinguishes its pools with `#http1` and `#postgres_simple`.
 
-| `protocol` | Receiver and modeled exchange | Outside this model |
+| Protocol | Exchange | Outside this model |
 | --- | --- | --- |
-| `http1` | A service route receives one request at a time on a reusable HTTP/1.1 connection. Pipelining is disabled. A service can open several connections. | Headers, methods, individual status codes, body sizes, streaming and TLS. |
-| `postgres_simple` | One simple query at a time on a session to a database operation. The database first admits the connection against `max_connections`. Its worker queue then controls query admission. A session can survive many queries. | SQL execution, transaction state, authentication, locks, reserved slots, pooling proxies and wire messages. |
+| `http1` | One request at a time on a reusable HTTP/1.1 connection, with pipelining disabled. | Methods, headers, individual status codes, streaming, body sizes, connection setup and TLS. |
+| `postgres_simple` | One simple query at a time. Opening a session consumes one server connection slot. The query then competes for a worker. | SQL semantics, transaction state, authentication, locks, reserved slots, pooling proxies and wire messages. |
 
-These are reliability models of subsets of [HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112.html#name-persistence)
-and [PostgreSQL simple query flow](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-SIMPLE-QUERY).
-No packets leave the process. The model rejects protocol names outside the
-table, including HTTP/2, HTTP/3 and gRPC. A multiplexed stream requires a
-different capacity model.
+The supported subsets are explicit. Unsupported protocols fail compilation.
+No network connection leaves the simulator. The configured `network_ms`
+models transit to the receiver. An answer becomes visible to the caller
+at receiver completion. There is no separate reply delay.
 
 ## What an HTTP caller receives
 
-A route's `response_class` is the response it sends when its local work
-and all required downstream calls succeed. The default `2xx` and an
-explicit `3xx` both complete the call. The simulator does not follow a
-redirect. A `4xx` ends this call without a retry. A `5xx` lets the direct
-caller try again if its policy permits. That distinction matters when a
-gateway makes three attempts and its own client has a shorter deadline.
-An earlier timeout still counts as a timeout even if the server would
-have returned a `2xx`.
+A route sends its configured `response_class` after processing and all
+required calls succeed. The default `2xx` and an explicit `3xx` complete
+the call. RLab does not follow redirects. A `4xx` ends this call without
+retry. A `5xx` permits a retry when the client policy allows one. If the
+attempt has already timed out, a later reply cannot change its outcome.
 
-The class belongs to one hop. For example, a dependency's `4xx` stops
-the gateway retrying that dependency. The gateway reports a downstream
-failure to its own caller. A retry policy on that outer connection can
-still launch a new gateway request. Consult the [metric reference](metrics.md)
-for how individual attempts contribute to rates.
+This is a policy for one hop. A dependency's `4xx` stops a gateway from
+retrying that call. The gateway reports a downstream failure to its own
+caller. That caller may retry the gateway request. External traffic sends
+each generated request once. RLab applies configured retries without
+inferring application idempotency. Actual HTTP clients have to consider
+whether an operation can safely be repeated.
+[RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2)
 
 ## Following a new session
 
-1. A route becomes eligible to call a destination. Its client replica asks
-   the corresponding pool for one permit. The attempt deadline is already running.
-2. The pool reuses an idle session when possible. The default is the
-   most recently returned session. Set `reuse: fifo` to take the oldest idle one.
-   Otherwise the client uses the current endpoint set or its local DNS answer.
-   A configured `dns_ttl_ms` caches the set, including an empty answer. At or
-   after expiration the next open refreshes the answer. This is DNS behavior
-   for discovery, not another value for the connection's protocol.
-3. For a new session the client uses its own round-robin cursor, a seeded
-   random index or the least-loaded endpoint. The latter minimizes busy plus
-   queued work, then open connections, then replica number. A stale selection
-   can be unavailable. The attempt fails and the retry policy decides what follows.
-4. Database session capacity is checked on opening. A successful open consumes
-   a session even before delivery. The configured network delay is outbound.
-   The receiver checks availability again on delivery. There is no separate
-   return latency. Existing admitted and queued work can drain during an outage.
-5. Completion returns a reusable session to its owning pool. An unavailable
-   endpoint or an abandoned attempt closes the session on release. A
-   refusal to open creates no session. Other failures, such as a full
-   worker queue, return the session unless it has reached its maximum age.
+1. A call becomes eligible. Its timeout starts before it asks the client's
+   pool for a permit. If all permits are leased, a request waits up to the
+   acquisition timeout or fails immediately if the queue is full.
+2. With `round_robin` and `random`, reuse a pinned idle session when
+   possible. The default reuse policy takes the most recently returned
+   session. `reuse: fifo` takes the oldest. Otherwise select a new address
+   from the local DNS answer, refreshing it at expiry. The setting
+   `dns_ttl_ms` also applies to an empty answer. Without a TTL, each lookup
+   sees the current available set.
+3. With `least_outstanding_requests`, choose among endpoints with usable
+   idle sessions and, when there is room to open another connection, the
+   DNS answer. Minimize the number of dispatched requests this client is
+   still waiting for at the endpoint. Break ties using the logical request
+   and local replica index. Reuse an idle session at the selected address
+   if possible. Warm opens may use only the DNS answer.
+4. The destination may reject a new connection because the chosen replica
+   is unavailable or its PostgreSQL connection limit is full. A refusal
+   creates no session. On dispatch over either a new or a reused session,
+   increment that endpoint's outstanding count **before transit**.
+5. The receiver checks availability on delivery, then admits the operation
+   to a worker, queues it or rejects it. Already admitted or queued work
+   can drain through an outage. A session that reaches an unavailable
+   endpoint closes. A full worker queue can return a reusable session.
+6. On reply, timeout or abandonment, decrement the outstanding count once.
+   Neither a late response nor a stale timer can decrement it again.
+   An idle connection contributes zero. The server's worker count and
+   the client's count of leases are separate quantities.
+
+For example, one client dispatching 15 calls over three fresh endpoints
+with no replies yet and room for 15 connections assigns five to each.
+A second client may see three idle endpoints at the very same time. Neither
+learns the other's choices or the server's queue length.
 
 ## When a caller stops waiting
 
-In the [catalog example](../../tests/fixtures/cancel/scene.yaml), search
-waits 100 ms for a suggestion. The first call starts at 0 ms. At 100 ms
-search receives a timeout and can fail or retry. At that instant the
-catalog is still processing the call. With `cancel_ms: 100`, the catalog
-releases its worker at 200 ms. If it finished at 150 ms it would release
-the worker then. Either way the late completion cannot change the
-timeout that search already received.
+The [cancellation example](../../tests/fixtures/cancel/scene.yaml) has a
+caller waiting 100 ms for a suggestion. In the first Steady run, its first
+call starts at 0 ms. Search times out at 100 ms and closes the HTTP
+connection. With `cancel_ms: 100`, the catalog worker continues until
+200 ms. If it had finished at 150 ms it would release the worker then.
+A retry can therefore overlap an earlier attempt's server work.
 
-For both protocols, rlab applies the delay only after the request reaches
-the receiver's queue or a worker. Before delivery it removes the local
-waiter or discards the in-flight delivery immediately. A receiver using
-`on_disconnect: continue` ignores the cancellation signal. It can start
-more work, including retries, while it finishes. Its caller's pool keeps
-the lease until the receiver stops and then discards the session. A retry
-that starts earlier needs another permit. This is a conservative ownership
-assumption. Some clients can replace a socket while server work continues.
+| At abandonment | HTTP/1.1 client | PostgreSQL client |
+| --- | --- | --- |
+| Still waiting for a lease | Remove the waiter. | Remove the waiter. |
+| In transit | Discard delivery, close connection, release lease. | Discard delivery, close session, release lease. |
+| Queued or running at receiver | Close the connection and release its lease immediately. | Keep the lease until completion or cancellation. A normal late result drains the session and can permit reuse. Effective cancellation retires the session. |
 
-An explicit deadline can stop work before cancellation arrives. If search
-sets `propagate_deadline: true`, the catalog knows the 100 ms deadline
-and enforces it even in `continue` mode. Each hop can forward only the
-deadline it received or its own shorter timeout. If search keeps its
-timeout private, the catalog can send its own timeout to a database,
-but it cannot forward the 100 ms value. For external traffic the entry
-route sees the client deadline unless it uses `continue`. In that case
-the timer belongs only to the client.
+A persistent HTTP connection requires consuming the entire response before
+reuse. Closing on abandonment is RLab's client policy.
+[RFC 9112 §9.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)
+
+A PostgreSQL client waits for the response even after requesting cancellation.
+The model treats a completed query as reaching `ReadyForQuery`. It models
+cancellation delivery delay and the race with a normal reply. It omits the
+extra connection for a `CancelRequest` and conservatively closes the session
+after effective cancellation. A stale cancellation cannot interrupt a
+subsequent query in this model.
+[PostgreSQL 18 message flow §§54.2.2 and 54.2.8](https://www.postgresql.org/docs/18/protocol-flow.html)
+
+A queued or running receiver with `on_disconnect: cancel` stops when the
+cancellation arrives, unless it finishes first. With `continue` it can
+keep processing, including downstream calls. A propagated deadline sets an
+independent stop even in `continue` mode. Each hop with
+`propagate_deadline: true` forwards the earlier of its own expiry and the
+expiry it received. These fields describe application policy. The modeled
+wire protocols do not automatically transmit the caller's timeout. For
+external traffic the entry route sees the timeout unless set to `continue`.
 
 ## When a connection stops occupying capacity
 
-At the start of each frame, after processing timeouts, all pools retire
-expired idle sessions. The maximum lifetime runs from the original open,
-even across many queries. An in-use session that reaches that age can
-finish the current operation. The idle timeout runs from the most recent
-return. With `idle_eviction: excess`, the pool stops retiring idle sessions
-once its total open count reaches `min_size`. Maximum lifetime takes
-precedence over that floor.
+Maximum lifetime starts at open. An in-use session can finish its current
+operation and retires on return if it has reached that lifetime. Idle time
+starts at the most recent return. With `idle_eviction: excess`, the pool
+protects its minimum open count from idle retirement. A maximum lifetime
+takes precedence over this floor. A previously protected, already idle
+session exposed by growth becomes eligible for retirement at the next
+representable instant.
 
-After all retirements, clients try to restore their minimums in replica
-and destination order. They use the normal discovery, balancing and
-capacity checks. A failed open ends that pool's refill for this tick.
-A session closed later in the tick can leave a shortfall until the next
-refill. Opening and closing are instantaneous. The model omits handshake
-cost, background retry backoff and wire-level cancellation messages.
+On a maintenance event, all due pools retire expired idle sessions before
+any opens. Clients try to restore their minimums in stable actor, replica
+and connection order. An unsuccessful warm open stops that pool's refill.
+A shortfall after settlement schedules a retry one millisecond later.
+A checkpoint, another actor's traffic or finer chart buckets cannot advance
+that retry. Opening and closing are instantaneous. RLab does not model
+connection setup costs or a background client's adaptive retry policy.

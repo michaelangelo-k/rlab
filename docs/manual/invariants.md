@@ -36,8 +36,8 @@ cannot replace a built-in check. Rebuild after changing the built-in file.
 | `database_pools_fit_capacity` | All configured client pools together allow more open sessions than the database fleet supports. If their minimums alone exceed capacity, the finding identifies that stronger condition. |
 | `database_connection_utilization` | A database replica reaches 95% of its required `max_connections`. Open sessions include idle ones. Integer cross-multiplication handles fractional thresholds. |
 | `connection_pool_utilization` | A client pool has leased all its permits. Acquisition takes a permit before attempting to open a session. Even a failed open can briefly use the last permit. |
-| `worker_utilization` | All workers on a replica are occupied for 1,000 consecutive frames. |
-| `queue_utilization` | A bounded worker or pool queue is full for 1,000 consecutive frames. A zero-capacity queue rejects excess work immediately and has no utilization ratio. |
+| `worker_utilization` | All workers on a replica are occupied for one continuous second. |
+| `queue_utilization` | A bounded worker or pool queue is full for one continuous second. A zero-capacity queue rejects excess work immediately and has no utilization ratio. |
 | `retry_budget_fits_deadline` | The longest chain of prerequisite budgets plus this call's attempts and maximum backoffs exceeds the incoming deadline. The comparison uses the full reservation even with deadline forwarding. |
 | `connection_acquisition_fits_timeout` | A pool that supports waiting allows a longer acquisition wait than the attempt timeout. |
 | `latency_below_timeout` | An external request or downstream attempt is still live at its deadline. Expiry wins a tie with completion. A recovered retry cannot erase that expiry. |
@@ -47,16 +47,20 @@ cannot replace a built-in check. Rebuild after changing the built-in file.
 `rlab run --validate-only` evaluates the declared configuration. A finding here means a
 configuration constraint failed, even if the test traffic would complete
 without errors. In a `run` report, these findings have `first_ms: null`.
-Findings with a tick describe what happened during that particular run.
+Findings with a timestamp describe what happened during that particular run.
 Both kinds can cause exit code 1.
 
 Consider a database that permits 400 connections. Checkout can open 136
 sessions. Every search replica can open 22 more. Twelve search replicas
 bring the total to 400, an exact fit. Adding one replica raises the
 ceiling to 422, so validation reports a 22-session excess. The
-[`database_capacity` fields](exploration.md#read-the-evidence) identify
+[`database_capacity` fields](exploration.md) identify
 the clients and pool sizes behind the total. Count each configured pool
 once, even if several routes share it or the scenario never calls it.
+When replica counts vary, RLab checks the largest shortfall for full pools
+and for warm minimums separately. If warm minimums alone exceed the
+database limit in any allowed deployment, the finding identifies that
+deployment.
 
 A similar distinction matters for deadlines. Suppose A waits five seconds
 for B. Each time B calls C, it allows three seconds. One immediate retry
@@ -73,7 +77,12 @@ The check charges network delay and connection acquisition inside each
 attempt's timeout. It adds the largest permitted backoff
 between attempts. If the reservation exactly fits, validation allows it.
 A response arriving exactly at the deadline still loses to expiry in the
-simulation.
+simulation. Times in findings use decimal milliseconds. For example,
+a pool that can wait 10800000.000000001 ms exceeds a 10800000 ms timeout
+by one picosecond.
+
+Each entry in `after` must be a string matching a call ID. For an ID
+written as `"1"`, use `after: ["1"]`. An unquoted number is invalid.
 
 For the [promotion](../../tests/fixtures/chain), the quote and authorization
 each have an 80 ms attempt timeout. With the dependency, reserving both
@@ -106,13 +115,13 @@ latency default. The optional `min_samples` is a positive integer, default 1.
 
 | Metric | Additional required fields | Population and comparison |
 | --- | --- | --- |
-| `latency` | `percentile` (integer 1–100), `max` (positive duration) | Nearest rank among **successful** attempts. Fails strictly above the limit. |
+| `latency` | `percentile` (decimal 0–100), `max` (positive duration) | Nearest rank among **successful** attempts. Fails strictly above the limit. |
 | `success_rate` | `min` (0%–100%, up to four decimal places) | Successful completions divided by all attempts. Fails below the minimum. |
 | `attempts` | `max` (nonnegative integer) | Counts all starts, including retries. Fails above the limit. |
 | `failures` | `max` (nonnegative integer) | Counts unsuccessful attempts including cancellations. Fails above the limit. |
 
 Each observation belongs to the window in which the operation **started**.
-A 10-second window includes starts from 0 through 9999 ms. A start at
+A 10-second window includes starts at or after zero and before 10,000 ms. A start at
 9999 ms that completes at 10149 ms contributes to the first window. Windows
 are consecutive and aligned to zero. A partially filled final window is
 evaluated after the drain. Empty gaps have no observations. A rule with no
@@ -121,4 +130,4 @@ observations or too few eligible samples in a populated window is insufficient.
 The CLI labels a user finding with the exclusive end of its start window.
 In JSON, `window_end_ms` is that label. `first_ms` gives the earliest frame
 where the window has closed and all those results are available. Replay at
-that tick. The `user.` prefix keeps objectives separate from built-in checks.
+that instant. The `user.` prefix keeps objectives separate from built-in checks.

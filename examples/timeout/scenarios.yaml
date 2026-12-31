@@ -1,0 +1,10 @@
+scenarios:
+  - name: slowdown
+    duration: 1s
+    workload:
+      - {id: purchases, journey: api.submit, rps: 1000, timeout_ms: 20}
+    journeys:
+      - entry: api.submit
+        calls: [{id: submit, target: orders.write}]
+    events:
+      - {target: orders, at: 400ms, duration: 200ms, extra_ms: 3}

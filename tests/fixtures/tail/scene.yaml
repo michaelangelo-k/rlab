@@ -1,63 +1,80 @@
 actors:
-  - type: service
-    name: home
-    workers: 4096
-    routes:
-      - {endpoint_name: page, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: offers
-        protocol: http1
-        timeout_ms: 500
-        pool: {size: 4096}
-      - target: stock
-        protocol: http1
-        timeout_ms: 500
-        pool: {size: 4096}
-      - target: reviews
-        protocol: http1
-        timeout_ms: 500
-        pool: {size: 4096}
-      - target: profile
-        protocol: http1
-        timeout_ms: 500
-        pool: {size: 4096}
-  - type: service
-    name: offers
-    workers: 4096
-    routes:
-      - endpoint_name: get
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.2, value: 5}
-            - {percentile: p100, value: 150}
-  - type: service
-    name: stock
-    workers: 4096
-    routes:
-      - endpoint_name: get
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.2, value: 5}
-            - {percentile: p100, value: 150}
-  - type: service
-    name: reviews
-    workers: 4096
-    routes:
-      - endpoint_name: get
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.2, value: 5}
-            - {percentile: p100, value: 150}
-  - type: service
-    name: profile
-    workers: 4096
-    routes:
-      - endpoint_name: get
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.2, value: 5}
-            - {percentile: p100, value: 150}
+- id: home
+  name: home
+  workers: 4096
+  routes:
+  - id: page
+    endpoint_name: page
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: offers
+    protocol: http1
+    timeout_ms: 500
+    pool:
+      size: 4096
+  - target: stock
+    protocol: http1
+    timeout_ms: 500
+    pool:
+      size: 4096
+  - target: reviews
+    protocol: http1
+    timeout_ms: 500
+    pool:
+      size: 4096
+  - target: profile
+    protocol: http1
+    timeout_ms: 500
+    pool:
+      size: 4096
+- id: offers
+  name: offers
+  workers: 4096
+  routes:
+  - id: get
+    endpoint_name: get
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p99.2: 5
+      p99.2000000001: 150
+      p100: 150
+- id: stock
+  name: stock
+  workers: 4096
+  routes:
+  - id: get
+    endpoint_name: get
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p99.2: 5
+      p99.2000000001: 150
+      p100: 150
+- id: reviews
+  name: reviews
+  workers: 4096
+  routes:
+  - id: get
+    endpoint_name: get
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p99.2: 5
+      p99.2000000001: 150
+      p100: 150
+- id: profile
+  name: profile
+  workers: 4096
+  routes:
+  - id: get
+    endpoint_name: get
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p99.2: 5
+      p99.2000000001: 150
+      p100: 150

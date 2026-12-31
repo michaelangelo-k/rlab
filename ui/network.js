@@ -1,12 +1,14 @@
+import { binAt, onGrid } from "./timing.js";
+import { operationName } from "./display.js";
+import { pairedSummary } from "./evidence.js";
 import { investigate } from "./investigate.js";
 import { indexMotion, windowText, pressure, recent, clock } from "./playhead.js";
 import { serviceEvidence, operationNote } from "./service-evidence.js";
-import { selectionFor, locate, activity, remember, method, serviceSearch } from "./system.js";
-import { cityName, roleName, serviceName, operationName } from "./display.js";
+import { selectionFor, activity, remember, method, serviceSearch } from "./system.js";
 import { territory, alignTrees } from "./territory.js";
 import { viewport } from "./canvas.js";
 import { corridors, neighborhood } from "./paths.js";
-import { indexLinks, connections, scopeLinks, layered, pairId, keyFor } from "./connections.js";
+import { indexLinks, connections, scopeLinks, layered, pairId, keyFor, poolId } from "./connections.js";
 
 const count = (n, label) => n.toLocaleString("en-US") + " " + label + (n === 1 ? "" : "s");
 const sum = (values, key) => values.reduce((v, r) => v + r[key], 0);
@@ -19,12 +21,8 @@ const ranked = (a, b) =>
   value(b) - value(a) || a.source.localeCompare(b.source) || a.target.localeCompare(b.target);
 const distinct = (edges) => new Set(edges.flatMap((e) => [e.source, e.target]));
 const cap = 80;
-const peerLabel = (id, actor) => (cityName(id) === cityName(actor) ? roleName(id) : serviceName(id));
-const linkNote = ({ source, target }) => {
-  const city = cityName(source);
-  if (city && city !== cityName(target)) return city + " → " + serviceName(target);
-  return ["→ " + peerLabel(target, source), city].filter(Boolean).join(" · ");
-};
+const peerLabel = (id) => id;
+const linkNote = ({ target, protocol }) => "→ " + target + (protocol ? " · " + protocol : "");
 let sample;
 
 // Each recording has its own model. All the matched recordings share one
@@ -51,29 +49,38 @@ export async function system({
   const $ = (s) => page.querySelector(s),
     key = run.meta.scenario,
     shared = selectionFor(key);
-  const observed = study && shared.observed,
+  const observed = !!study && shared.observed,
     graph = contents.graph;
-  const s = (shared.graph ??= { min: 1, slow: false, view: emptyView(), stack: [], from: 0, to: 180000 });
+  const s = (shared.graph ??= {
+    min: 1,
+    slow: false,
+    view: emptyView(),
+    stack: [],
+    from: 0,
+    to: study?.duration,
+  });
 
-  if (s.observed !== observed) {
+  // Graph addresses belong to a single recording. Only carry the actor's
+  // identity across a switch. Old links, paths and back history can refer
+  // to unrelated actors that now have those names.
+  if (s.observed !== observed || (!observed && s.run !== run.id)) {
+    const actor = observed ? s.actorId : graph.nodes.find((n) => n.actor_id === s.actorId)?.id;
     s.observed = observed;
-    s.stack = [];
-    s.view = { ...s.view, camera: {}, tab: null, scroll: 0, chain: null };
-  }
-  if (shared.touched && shared.actor !== s.sharedActor) {
-    s.view = serviceView(shared.actor);
-    s.stack = [];
-  }
-  if (!observed && s.run !== run.id) {
     s.run = run.id;
-    if (!graph.nodes.some((n) => n.id === s.view.actor)) {
-      s.view = emptyView();
-      s.stack = [];
-    }
+    s.stack = [];
+    s.view = actor ? serviceView(actor) : emptyView();
+  }
+  if (shared.pendingActor) {
+    s.view = serviceView(shared.pendingActor);
+    delete shared.pendingActor;
+    s.stack = [];
   }
   page.textContent = "Laying out services…";
   if (observed && !sample) {
-    const [meta, all] = await Promise.all([query("sample"), query("network", { from: 0, to: 180000 })]);
+    const [meta, all] = await Promise.all([
+      query("sample"),
+      query("network", { from: 0, to: study?.duration }),
+    ]);
     const nodes = meta.rows.map((r) => ({ id: r.name }));
     sample = { meta, edges: all.edges, layout: territory(nodes, all.edges) };
   }
@@ -91,7 +98,7 @@ export async function system({
     leaders.clear();
     for (const n of layout.nodes) if (!callers.has(n.id)) leaders.add(n.id);
   }
-  const configs = new Map(graph.nodes.map((n) => [n.id, n]));
+  const configs = new Map(graph.nodes.map((n) => [observed ? n.actor_id : n.id, n]));
   const nodes = layout.nodes.map((n) => {
     const config = configs.get(n.id);
     const failures = observed
@@ -114,14 +121,10 @@ export async function system({
     }
   }
   const flags = observed ? meta.bins.map((_, i) => Number(meta.rows.some((r) => r.slow[i]))) : [];
-  const title = ["Grandstand-Tickets", "Grandstand-Streaming"].includes(run.meta.scenario)
-    ? "Grandstand"
-    : "Simulation";
-  page.innerHTML = render(28, { title, study, observed, bins: meta?.bins ?? [], alerts: flags });
+  const title = run.name;
+  page.innerHTML = render(28, { title, study: !!study, observed, bins: meta?.bins ?? [], alerts: flags });
   const search = $(".net-search input"),
     panel = $("#net-panel");
-  const cities = new Set(nodes.map((n) => cityName(n.id)).filter(Boolean));
-  panel.classList.toggle("city-services", cities.size > 0);
   let edges,
     index,
     lookup,
@@ -144,18 +147,32 @@ export async function system({
     bin = 0,
     playing = false,
     layer = "all";
+  if (!observed && contents.report.paired) {
+    const inspectExample = (service, time, route, root) => {
+      expand(false);
+      push(serviceView(service));
+      return replay(service, time, route, root);
+    };
+    pairedSummary(contents, dialog, render, inspectExample, () => dock?.pause(), $("#net-count"), timing, {
+      query,
+      run,
+    });
+  }
   const c = contents.report.calibration;
-  if (!observed && c?.selected_trial != null) {
+  const exclusions =
+    !observed && c.omitted_routes.length ? count(c.omitted_routes.length, "excluded route") : "";
+  if (!observed && c?.selected_run != null) {
     const summary = document.createElement("button");
-    summary.id = "timing-trial";
-    summary.title = "Compare timing assumptions";
+    summary.id = "traffic-patterns";
+    summary.title = exclusions ? "Partial simulation · " + exclusions : "Compare traffic patterns";
+    summary.classList.toggle("alert", !!exclusions);
     summary.textContent =
-      "Trial " +
-      (c.selected_trial + 1) +
-      " of " +
-      c.trials.length +
+      (exclusions ? "Partial · " : "") +
+      "Traffic patterns · " +
+      c.runs[c.selected_run].pattern +
       " · " +
-      c.classification.replaceAll("_", " ");
+      c.runs.length +
+      " runs";
     summary.onclick = () => {
       dock?.pause();
       timing();
@@ -174,12 +191,12 @@ export async function system({
     const metric = (label, text, bad = false) => row("", label, "", String(text), bad);
     if (search.value || v.finding || (v.destination && !pool) || (!pool && !actor)) return;
     const values = pool
-      ? [
-          metric("Grants", num(pool.grants[bin])),
-          metric("Peak leases", num(pool.busy[bin]) + " / " + num(pool.limit)),
-          metric("Waiting", num(pool.waiting[bin]), pool.waiting[bin] > 0),
-          metric("Full", num(pool.full[bin]) + " ms", pool.full[bin] > 0),
-        ]
+      ? (pool.pools ?? [pool]).flatMap((p) => [
+          metric(p.protocol + " grants", num(p.grants[bin])),
+          metric("Peak leases", num(p.busy[bin]) + " / " + num(p.limit)),
+          metric("Waiting", num(p.waiting[bin]), p.waiting[bin] > 0),
+          metric("Full", num(p.full[bin]) + " ms", p.full[bin] > 0),
+        ])
       : [
           metric("Outcomes", num(actor.calls[bin])),
           metric("Failed", num(actor.failed[bin]), actor.failed[bin] > 0),
@@ -189,7 +206,7 @@ export async function system({
           ),
           metric("Queued", num(actor.queue[bin]), actor.queue[bin] > 0),
           metric("Full", num(actor.workerFull[bin]) + " ms"),
-          configs.get(id)?.kind === "database"
+          configs.get(id)?.max_connections != null
             ? metric("Refused", num(actor.refused[bin]), actor.refused[bin] > 0)
             : metric("Granted out", num(index.get(id).out.reduce((total, e) => total + grants(e), 0))),
         ];
@@ -209,7 +226,7 @@ export async function system({
     if (s.view.tab === "live" && (!s.view.actor || search.value) && currentRows) {
       if (running || dragging) updateRows();
       else filterNames();
-    } else if (currentRows?.action === "edge") updateRows();
+    } else if (currentRows?.action === "pool") updateRows();
     if ($("#net-key") && !fan && !s.view.actor) $("#net-key").textContent = legend();
   }
   const legend = () =>
@@ -238,8 +255,8 @@ export async function system({
         a.textContent = num(left);
         b.textContent = num(right);
         b.classList.toggle("alert", right > 0);
-      } else if (el.dataset.edge) {
-        const m = tracks.links.get(el.dataset.edge);
+      } else if (el.dataset.pool) {
+        const m = tracks.pools.get(el.dataset.pool);
         if (!m) continue;
         a.textContent = num(m.grants[bin]);
         b.textContent = num(m.busy[bin]) + " / " + num(m.limit);
@@ -281,10 +298,8 @@ export async function system({
         }));
     }
     const previousLeft = rail.scrollLeft;
-    const city = cityName(node.id);
-    rail.classList.toggle("city-services", !!city);
     rail.innerHTML = render(31, {
-      actor: roleName(node.id),
+      actor: node.id,
       callers: dir === "out" ? [] : branches(node.in, true),
       callees: dir === "in" ? [] : branches(node.out, false),
       observed,
@@ -292,15 +307,6 @@ export async function system({
       width: rail.clientWidth,
       height: rail.clientHeight,
     });
-    if (city) {
-      const title = rail.querySelector(".fan-title");
-      const location = title.cloneNode(false);
-      location.setAttribute("class", "fan-city");
-      location.setAttribute("dy", "-20");
-      location.textContent = city;
-      title.before(location);
-      title.ownerSVGElement.setAttribute("aria-label", "Direct connections for " + serviceName(node.id));
-    }
     if (tracks) {
       for (const b of rail.querySelectorAll(".branch")) {
         const e = tracks.links.get(b.dataset.edge);
@@ -323,8 +329,18 @@ export async function system({
                 : full
                   ? "full"
                   : "";
-        b.querySelector("title").textContent +=
-          " · " + num(e.busy[bin]) + " / " + num(e.limit) + " leases · " + num(waiting) + " waiting";
+        for (const p of e.pools ?? [e]) {
+          b.querySelector("title").textContent +=
+            " · " +
+            p.protocol +
+            " · " +
+            num(p.busy[bin]) +
+            " / " +
+            num(p.limit) +
+            " leases · " +
+            num(p.waiting[bin]) +
+            " waiting";
+        }
       }
     }
     if (keepScroll === true) rail.scrollLeft = previousLeft;
@@ -344,7 +360,7 @@ export async function system({
       return;
     }
     const id = b?.dataset.node;
-    const eid = b?.dataset.edge;
+    const eid = b?.dataset.pool ? keyFor(tracks.pools.get(b.dataset.pool)) : b?.dataset.edge;
     if (fan) {
       for (const el of rail.querySelectorAll(".branch"))
         el.classList.toggle("lit", !!eid && eid === el.dataset.edge);
@@ -367,11 +383,12 @@ export async function system({
   let pendingEvent;
   register(stop, {
     pause: () => dock?.pause?.(),
-    interval: () => tracks && { start: bin * tracks.width, width: tracks.width, service: s.view.actor },
+    interval: () =>
+      tracks && { start: onGrid(bin * tracks.width), width: tracks.width, service: s.view.actor },
     at(time) {
       dock?.pause?.();
-      if (!investigation?.pinned() && tracks && Math.floor(time / tracks.width) !== bin)
-        dock.seek(Math.floor(time / tracks.width));
+      if (!investigation?.pinned() && tracks && binAt(time, tracks.width) !== bin)
+        dock.seek(binAt(time, tracks.width));
     },
     locateEvent(event) {
       if (investigation) investigation.fromState(event);
@@ -388,13 +405,6 @@ export async function system({
     color: actor ? 1 + (index.get(actor).group % 8) : 0,
     strength,
   });
-  function sync(actor) {
-    s.sharedActor = actor || shared.actor;
-    if (actor) {
-      locate(key, actor);
-      shared.touched = true;
-    }
-  }
   const kind = (v) =>
     v.edge ? "edge" : v.destination ? "path" : v.finding ? "find" : v.actor ? "node" : "index";
   const label = (v) =>
@@ -402,7 +412,7 @@ export async function system({
       edge: "Link",
       path: "Shortest paths",
       find: "Find path",
-      node: serviceName(v.actor),
+      node: v.actor,
       index: "Services",
     })[kind(v)];
   function push(next) {
@@ -513,10 +523,10 @@ export async function system({
           priority,
           entry: item(
             String(j),
-            roleName(title),
+            title,
             clock(state.at * tracks.width),
             state.label,
-            a ? cityName(title) : linkNote(e),
+            a ? "" : linkNote(e),
             state.active,
             title,
           ),
@@ -543,14 +553,14 @@ export async function system({
       );
       answers = [];
       list(
-        "edge",
+        "pool",
         "Caller → callee",
         "Grants",
         "Peak / cap",
         pools.map((e) =>
           item(
-            keyFor(e),
-            roleName(e.source),
+            poolId(e),
+            e.source,
             num(e.grants[bin]),
             num(e.busy[bin]) + " / " + num(e.limit),
             linkNote(e),
@@ -585,14 +595,14 @@ export async function system({
         "Failed",
         rows.map((n) => {
           const [left, right] = score(n);
-          return item(n.id, roleName(n.id), num(left), num(right), cityName(n.id), right > 0, n.id);
+          return item(n.id, n.id, num(left), num(right), "", right > 0, n.id);
         }),
       );
       return;
     }
     const max = rows.reduce((m, r) => Math.max(m, score(r)), 1);
     const on = v.tab === "slow" || v.tab === "failed";
-    const col = on ? (observed ? "≥100 ms" : "Failed") : v.tab === "out" ? "Callees" : "Callers";
+    const col = on ? (observed ? "Slow" : "Failed") : v.tab === "out" ? "Callees" : "Callers";
     list(
       "node",
       v.finding ? "Destination" : "Service",
@@ -601,10 +611,10 @@ export async function system({
       rows.map((n) =>
         item(
           n.id,
-          roleName(n.id),
+          n.id,
           num(observed ? n.calls : new Set([...n.in, ...n.out]).size),
           num(on ? score(n) : v.tab === "out" ? n.out.length : n.in.length),
-          cityName(n.id),
+          "",
           on && score(n) > 0,
           n.id,
           Math.round((100 * score(n)) / max),
@@ -615,14 +625,14 @@ export async function system({
   function renderPanel(params) {
     panel.dataset.actor = params.actor || "";
     const { actor, target, view } = params;
-    const sameCity = view === "node" || (target && cityName(actor) === cityName(target));
     panel.innerHTML = render(29, {
       observed,
       ...params,
-      city: sameCity ? cityName(actor) : "",
-      actor_label: sameCity ? roleName(actor) : serviceName(actor),
-      target_label: sameCity ? roleName(target) : serviceName(target),
+      actor_label: actor,
+      target_label: target,
     });
+    if (observed && params.actions)
+      panel.querySelector("[data-do=edit]").dataset.value = configs.get(actor).id;
     grid = $("#net-grid");
   }
   function showIndex() {
@@ -635,12 +645,12 @@ export async function system({
       row("volume", observed ? "Calls" : "Links"),
       row("in", "Callers"),
       row("out", "Callees"),
-      observed ? row("slow", "≥100 ms") : row("failed", "Failures"),
+      observed ? row("slow", "Slow") : row("failed", "Failures"),
     ];
     renderPanel({
       view: v.finding ? "find" : "index",
       title: v.finding
-        ? "Path from " + serviceName(v.actor)
+        ? "Path from " + v.actor
         : events.length && layer === "all" && v.tab === "live" && !search.value
           ? "Pressure timeline"
           : layer === "pools" && v.tab === "live" && !search.value
@@ -651,7 +661,8 @@ export async function system({
       note: v.finding
         ? "Choose a destination or click it on the map."
         : observed
-          ? "Alibaba 2022 · " +
+          ? meta.source +
+            " · " +
             key +
             "\n" +
             num(sum(edges, "calls")) +
@@ -666,9 +677,7 @@ export async function system({
                   : layer === "queue"
                     ? "by peak queue"
                     : "by failed operations")
-              : (cities.size
-                  ? num(cities.size) + (cities.size === 1 ? " city" : " cities")
-                  : count(layout.groups.length, "group")) +
+              : count(layout.groups.length, "group") +
                 " · " +
                 count(graph.nodes.length, "service") +
                 " in the recording",
@@ -677,7 +686,7 @@ export async function system({
       active: v.tab || "volume",
       actions: false,
       reverse: false,
-      back: v.finding ? serviceName(v.actor) : search.value ? "Clear search" : "",
+      back: v.finding ? v.actor : search.value ? "Clear search" : "",
     });
     filterNames();
   }
@@ -692,7 +701,7 @@ export async function system({
     const stats = observed
       ? [
           row("", "Calls", "", num(n.calls)),
-          row("", "≥100 ms", "", num(n.slow), n.slow > 0),
+          row("", "Slow", "", num(n.slow), n.slow > 0),
           row("", "Peers", "", num(distinctPeers(n))),
         ]
       : [
@@ -702,7 +711,7 @@ export async function system({
         ];
     renderPanel({
       view: "node",
-      title: roleName(n.id),
+      title: n.id,
       actor: n.id,
       target: "",
       note: changed || (!observed ? config.kind + " · " + count(config.routes.length, "operation") : ""),
@@ -760,7 +769,7 @@ export async function system({
           num(grants(e)),
           time + " ms",
           e.slow ? count(e.slow, "slow call") : "",
-          e.p99 >= 100,
+          e.p99 >= meta?.slow_ms,
           id,
           tracks ? 0 : Math.round((value(e) / peak) * 100),
         );
@@ -784,7 +793,7 @@ export async function system({
       title: "",
       actor: v.actor,
       target: v.destination,
-      back: serviceName(v.actor),
+      back: v.actor,
       stats: [],
       tabs: [],
       active: "",
@@ -876,11 +885,11 @@ export async function system({
       [...route.edges].map((e) =>
         item(
           keyFor(e),
-          roleName(e.source),
+          e.source,
           num(value(e)),
-          observed ? num(e.p99) + " ms" : e.config[0].protocol,
+          observed ? num(e.p99) + " ms" : e.config.map((c) => c.protocol).join(", "),
           linkNote(e),
-          e.p99 >= 100,
+          e.p99 >= meta?.slow_ms,
           e.source,
         ),
       ),
@@ -940,7 +949,7 @@ export async function system({
               operationName(step.source_route),
               step.count,
               num(step.probability_ppm / 10000) + "%",
-              "→ " + (cityName(e.target) ? operationName(step.target_route) : step.target_route),
+              "→ " + step.target_route,
             ),
           ),
         ),
@@ -950,7 +959,7 @@ export async function system({
     }
     const stats = [
       row("", "Calls", "", num(e.calls)),
-      row("", "≥100 ms", "", num(e.slow), !!e.slow),
+      row("", "Slow", "", num(e.slow), !!e.slow),
       row("", "p99", "", num(e.p99) + " ms"),
     ];
     const note =
@@ -981,7 +990,9 @@ export async function system({
         "Interface",
         "Calls",
         "p99",
-        d.interfaces.map((i) => item("", i.name, num(i.count), num(i.p99) + " ms", i.mode, i.p99 >= 100)),
+        d.interfaces.map((i) =>
+          item("", i.name, num(i.count), num(i.p99) + " ms", i.mode, i.p99 >= meta?.slow_ms),
+        ),
       );
     else
       list(
@@ -1128,7 +1139,7 @@ export async function system({
     }
     dock?.sync(n?.id || "", search.value, visibleGroup, s.from, s.to);
     if (tracks) showFrame(bin, playing, false);
-    sync(n?.id || "");
+    s.actorId = observed ? n?.id : configs.get(n?.id)?.actor_id;
     changed = "";
   }
   function apply() {
@@ -1261,7 +1272,9 @@ export async function system({
     dialog.innerHTML = render(5, {
       title: "Reading the graph",
       intro: observed
-        ? "Each arrow points from caller to callee. Size reflects incident calls. A red dot marks a service on a call lasting at least 100 ms."
+        ? "Each arrow points from caller to callee. Size reflects incident calls. A red dot marks a service on a call lasting at least " +
+          meta.slow_ms +
+          " ms."
         : "Arrows show configured client connections. Size reflects link count. On Traffic and Failures, red marks services with failed operations in the selected interval.",
       sections: [
         {
@@ -1289,7 +1302,7 @@ export async function system({
                   row(
                     "",
                     "Time and filters",
-                    "Drag across the strip to select call start times. ≥100 ms keeps whole links with a slow call. p99 is calculated over all calls on a link within the interval.",
+                    "Drag across the strip to select call start times. Slow keeps whole links with a slow call. p99 is calculated over all calls on a link within the interval.",
                   ),
                 ]
               : [
@@ -1373,6 +1386,7 @@ export async function system({
     }
     if (d.layer) return highlight(d.layer === layer ? "all" : d.layer);
     if (d.node) return pickNode(d.node);
+    if (d.pool) return pickEdge(lookup.get(keyFor(tracks.pools.get(d.pool))));
     if (d.edge) return pickEdge(lookup.get(d.edge));
     if (d.openTrace) return trace(d.openTrace);
     if (d.chain != null) {
@@ -1421,7 +1435,7 @@ export async function system({
         const scroll = $(".net-scroll").scrollTop;
         s.view.limit = rowsShown += cap;
         showRows();
-        if (tracks && ["edge", "pressure"].includes(currentRows.action)) updateRows();
+        if (tracks && ["pool", "pressure"].includes(currentRows.action)) updateRows();
         $(".net-scroll").scrollTop = scroll;
         return;
       }
@@ -1443,7 +1457,7 @@ export async function system({
       case "net-metrics":
         return telemetry(configs.get(panel.dataset.actor).routes[0]);
       case "net-capacity":
-        return replay(panel.dataset.actor, Math.floor(shared.run.at || 0));
+        return replay(panel.dataset.actor, onGrid(shared.run.at || 0));
     }
   };
   if (observed) brush();
@@ -1465,7 +1479,8 @@ export async function system({
       source: observed ? shared.sample : shared.run,
       data,
       observed,
-      events: run.meta.mode !== "metrics",
+      exclusions,
+      events: true,
       update: showFrame,
       pick: pickNode,
       selectWindow,

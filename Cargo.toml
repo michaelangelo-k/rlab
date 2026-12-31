@@ -1,13 +1,13 @@
 [package]
 name = "rlab"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = {version = "1", features = ["float_roundtrip"]}
+serde_json = {version = "1", features = ["float_roundtrip", "arbitrary_precision"]}
 serde_yaml_ng = "0.10"
 serde_path_to_error = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }

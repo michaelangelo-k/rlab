@@ -2,6 +2,8 @@ namespace studio
 
 @derive(std.Json)
 pub struct Client {
+    protocol: str
+    active: u64
     name: str
     replicas: u64
     busy: u64
@@ -12,7 +14,7 @@ pub struct Client {
 @derive(std.Json)
 pub struct Event {
     root: Option<u64>
-    tick_ms: u64
+    tick_ps: u64
     kind: str
     target: str
     count: u64
@@ -20,7 +22,7 @@ pub struct Event {
 
 @derive(std.Json)
 pub struct Frame {
-    tick: u64
+    tick_ps: u64
     name: str
     busy: u64
     workers: u64
@@ -40,7 +42,7 @@ priv fn use_grid(f: Frame) -> bool {
     }
     let held: u64 = 0
     for c in f.clients {
-        if c.replicas > 16 || c.name.len() > 13 { return false }
+        if c.protocol != "postgres_simple" || c.replicas > 16 || c.name.len() > 13 { return false }
         held += c.busy + c.idle
     }
     held == f.open
@@ -136,13 +138,13 @@ pub fn diagram(f: Frame) -> str {
     h
 }
 test "full sessions are not refusals" {
-    let f = Frame { tick: 1014, name: "catalog", busy: 196, workers: 400, queued: 0, open: 400, refused: 0, limit: 400, clients: [], events: [], replicas: [], requests: [] }
+    let f = Frame { tick_ps: 1014, name: "catalog", busy: 196, workers: 400, queued: 0, open: 400, refused: 0, limit: 400, clients: [], events: [], replicas: [], requests: [] }
     assert diagram(f).contains("400 / 400 open")
     assert diagram(f).contains("0 refused")
-    f.tick += 1
+    f.tick_ps += 1
     f.refused = 4
-    f.events.push(Event {root: .None, tick_ms: 1015, target: "catalog.price", kind: "connection_limit", count: 4})
-    f.events.push(Event {root: .None, tick_ms: 1015, target: "checkout.quote", kind: "downstream", count: 4})
+    f.events.push(Event {root: .None, tick_ps: 1015, target: "catalog.price", kind: "connection_limit", count: 4})
+    f.events.push(Event {root: .None, tick_ps: 1015, target: "checkout.quote", kind: "downstream", count: 4})
     assert diagram(f).contains("4 refused")
 }
 
@@ -156,9 +158,9 @@ pub struct Replica {
 
 priv fn capacity(f: Frame) -> str {
     let name = esc(f.name)
-    let h = "<div class='resources'><h1>$name</h1><p>Workers at the end of ${num(f.tick)} ms</p>"
+    let h = "<div class='resources'><h1>$name</h1><p>Workers at ${show_ms(f.tick_ps)} ms</p>"
     if f.limit > 0 { h.push(pair("Open sessions", "${num(f.open)} / ${num(f.limit)}"))
-        h.push(pair("Refused opens during this tick", num(f.refused)))
+        h.push(pair("Refused opens at this instant", num(f.refused)))
     }
     h.push("<div class='worker heading'><span>Replica</span><span>Utilization</span><span>Busy / limit</span><span>Queued</span></div>")
     for i in 0..f.replicas.len() {
@@ -170,7 +172,7 @@ priv fn capacity(f: Frame) -> str {
     }
     if !f.clients.is_empty() { h.push("<h3>Client pools</h3>") }
     for c in f.clients {
-        h.push(row(Item {id: c.name.clone(), label: c.name, note: "", value: "${num(c.busy)} leased · ${num(c.idle)} idle", bad: false}, "service"))
+        h.push(row(Item {id: c.name.clone(), label: c.name, note: "${c.protocol} · ${num(c.active)} outstanding", value: "${num(c.busy)} leased · ${num(c.idle)} idle", bad: false}, "service"))
     }
     h.push("</div>")
     h

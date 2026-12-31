@@ -18,7 +18,6 @@ pub struct Options {
     pub replicas: Vec<String>,
     pub strategy: String,
     pub budget: usize,
-    pub seed: u64,
 }
 
 impl Default for Options {
@@ -28,7 +27,6 @@ impl Default for Options {
             replicas: vec![],
             strategy: "exhaustive".into(),
             budget: 1000,
-            seed: 0,
         }
     }
 }
@@ -44,18 +42,13 @@ enum Strategy {
 pub struct Plan {
     grid: grid::Grid,
     model: input::Model,
-    worst_case_capacity: BTreeMap<String, capacity::Capacity>,
+    worst_case_capacity: capacity::Bounds,
     worst_case_configuration: BTreeMap<String, invariant::Findings>,
     axes: Vec<grid::Axis>,
     options: Options,
     strategy: Strategy,
     total: u64,
     planned: u64,
-}
-
-pub(crate) fn lower_corner(scene: &str) -> Result<String, String> {
-    let grid = grid::Grid::read(scene, &[])?;
-    grid.concrete(&grid.corner(false))
 }
 
 pub fn resolve(scene: &str, replicas: &[String]) -> Result<String, String> {
@@ -87,12 +80,12 @@ pub fn plan(
         Strategy::Sampled => total.min(options.budget as u64),
     };
     let model = grid.models(scenarios)?;
-    let capacity = capacity::capacity(&model, &grid.corner(true), &grid.corner(false), None);
+    let capacity = capacity::Bounds::new(&model, &grid.corner(true), &grid.corner(false));
     let mut worst_case_configuration = BTreeMap::new();
     let mut keys = 0;
     for s in &model.scenarios {
         if scenario.is_none_or(|name| s.name == name) {
-            let findings = invariant::configuration_checks(&model, s, &capacity)?;
+            let findings = invariant::configuration_checks(&model, s, capacity.checks())?;
             keys = findings.check_limit(keys)?;
             worst_case_configuration.insert(s.name.clone(), findings);
         }
@@ -122,7 +115,7 @@ impl Plan {
     pub fn summary(&self) -> Value {
         json!({
             "strategy":self.strategy,
-            "seed":self.options.seed,
+
             "total_configurations":self.total,
             "planned":self.planned(),
             "ready":self.planned<=self.options.budget as u64,
@@ -216,7 +209,7 @@ fn classify(reports: &[Value]) -> Result<&'static str, String> {
         let violations = report["violations"]
             .as_object()
             .ok_or("report missing violations")?;
-        if !violations.is_empty() {
+        if !violations.is_empty() || report["calibration"]["violations_observed"] == true {
             return Ok("failed");
         }
         missing |= !report["insufficient"]

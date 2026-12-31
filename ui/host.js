@@ -1,6 +1,10 @@
+import { beforeEnd, binAt, drawing, onGrid, timeText } from "./timing.js";
+import { inspectPatterns, omissions } from "./patterns.js";
+import { ms } from "./layout.js";
 // Browser boundary. Blood produces the DOM fragments. Only the local bridge
 // has file access. Query epochs keep a late reply from replacing a newer view.
-import { displayMarkup, displayText, matches, operationName } from "./display.js";
+import { indexEvidence, labelStreams } from "./evidence.js";
+import { matches, operationName } from "./display.js";
 const $ = (selector) => document.querySelector(selector);
 const dialog = $("dialog");
 const input = new TextEncoder(),
@@ -15,7 +19,7 @@ const row = (id, label, note = "", value = "", bad = false) => ({
   bad,
 });
 const group = (title, action, rows) => ({ title, action, rows });
-const num = (n) => (n == null ? "—" : n.toLocaleString("en-US"));
+const num = (n) => (n == null ? "—" : timeText(n));
 const serviceOf = (route) => route.split(".")[0];
 const countLabel = (value, singular, plural = singular + "s") =>
   num(value) + " " + (value === 1 ? singular : plural);
@@ -37,7 +41,7 @@ function readSeries(params) {
   }
   return seriesCache.get(key);
 }
-let wasm, library, run, contents, focus, journey, tick, before;
+let wasm, library, run, contents, focus, journey, tick, before, evidence, streams;
 let current = "Investigate",
   epoch = 0,
   seekEpoch = 0,
@@ -54,28 +58,28 @@ const frames = new Map();
 const graph = () => contents.graph;
 const report = () => contents.report;
 const node = () => graph().nodes.find((n) => n.id === focus);
-const atEnd = (t) => Math.max(0, Math.min(run.meta.end_ms - 1, Math.round(t)));
+const atEnd = (t) => beforeEnd(t, run.meta.end_ms);
 const options = (values, selected, title) => {
   const select = document.createElement("select");
   select.setAttribute("aria-label", title);
-  for (const [value, label] of values) select.add(new Option(displayText(label), value, false, value === selected));
+  for (const [value, label] of values) select.add(new Option(label, value, false, value === selected));
   return select;
 };
 
 function render(view, model) {
-  const bytes = input.encode(JSON.stringify(model));
+  const bytes = input.encode(drawing(view, model));
   const src = wasm.blood_alloc(bytes.length, 16);
   if (!src) throw Error("Insufficient WebAssembly memory.");
   try {
     new Uint8Array(wasm.memory.buffer, src, bytes.length).set(bytes);
-    for (let size = 65536; size <= 16 * 1024 * 1024;) {
+    for (let size = 65536; size <= 16 * 1024 * 1024; ) {
       const out = wasm.blood_alloc(size, 16);
       if (!out) break;
       const allocated = size;
       try {
         const n = wasm.render(view, src, bytes.length, out, size);
         if (!n) throw Error(`The recording does not match view ${view}. Check the engine version.`);
-        if (n <= size) return displayMarkup(output.decode(new Uint8Array(wasm.memory.buffer, out, n)));
+        if (n <= size) return output.decode(new Uint8Array(wasm.memory.buffer, out, n));
         size = n;
       } finally {
         wasm.blood_free(out, allocated);
@@ -120,8 +124,17 @@ async function openRun(id, retain = false) {
   const data = await query("open", { id });
   if (token !== epoch) return;
   const last = run;
+  const previous = retain && last && node();
+  const previousRoute = previous?.route_ids?.[previous.routes.indexOf(selectedRoute)];
   contents = data;
+  evidence = indexEvidence(contents);
+  if (previous) {
+    const next = graph().nodes.find((n) => n.actor_id === previous.actor_id);
+    focus = next?.id;
+    selectedRoute = next?.routes[next.route_ids.indexOf(previousRoute)];
+  }
   run = library.runs[id];
+  streams = labelStreams(graph().workload.filter((w) => w.scenario === run.meta.scenario));
   before =
     last && last.id !== id && last.meta.scenario === run.meta.scenario
       ? last.id
@@ -133,9 +146,9 @@ async function openRun(id, retain = false) {
   const timed = Object.entries(report().violations)
     .filter(([, v]) => v.first_ms != null)
     .sort((a, b) => a[1].first_ms - b[1].first_ms)[0];
-  const subject = timed?.[0].split(" ").at(-1).replace(/-\d+$/, "");
-  const entry = graph().workload.find((w) => report().routes[w.route]?.failures) ?? graph().workload[0];
-  const defaultNode = serviceOf(first?.target || subject || entry?.route || graph().nodes[0].id);
+  const subject = evidence.targets.get(timed?.[0]);
+  const entry = streams.find((w) => report().routes[w.route]?.failures) ?? streams[0];
+  const defaultNode = serviceOf(first?.target || subject?.service || entry?.route || graph().nodes[0].id);
   if (!retain || last?.meta.scenario !== run.meta.scenario || !node())
     focus = graph().nodes.find((n) => n.id === defaultNode)?.id || graph().nodes[0].id;
   tick = atEnd(
@@ -144,19 +157,21 @@ async function openRun(id, retain = false) {
   streamFilter = "";
   journey = entryRoute = entry?.route || graph().nodes[0].routes[0];
   windowMs = null;
-  full = run.meta.mode === "metrics" || run.meta.bucket_ms >= 1000;
+  full = run.meta.bucket_ms >= 1000;
   frames.clear();
   pin = null;
   lastFrame = null;
   frameError = null;
   finding = null;
-  rootId = run.meta.mode === "detailed" ? first?.root : null;
+  rootId = first?.root;
   selectedRoute =
     retain && node().routes.includes(selectedRoute)
       ? selectedRoute
       : node().routes.includes(first?.target)
         ? first.target
-        : node().routes[0];
+        : node().routes.includes(subject?.route)
+          ? subject.route
+          : node().routes[0];
   if (first?.target !== selectedRoute) rootId = null;
   lens = rootId != null && !retain && first?.kind !== "connection_limit" ? "Trace" : "Capacity";
   if (graph().nodes.length < 64 || (retain && last?.meta.scenario === run.meta.scenario)) {
@@ -169,8 +184,6 @@ async function openRun(id, retain = false) {
 
 function recordingName(r) {
   if (window.innerWidth >= 590) return r.name;
-  if (["Grandstand-Streaming", "Grandstand-Tickets"].includes(r.meta.scenario))
-    return r.name.replace("Slow rights checks", "Slow").replace("Slow seat writes", "Slow");
   return r.id + 1 + " · " + r.name.split(" · ").at(-1);
 }
 
@@ -186,7 +199,6 @@ function shell() {
     services: graph().nodes.map((n) => row(n.id, n.id)),
     tick,
     end: run.meta.end_ms,
-    grouped: run.meta.mode === "replay",
   });
   document.title = `RLab · ${run.name} · ${current}`;
 }
@@ -199,7 +211,7 @@ function bar() {
 }
 function button(label, action, value = "") {
   const el = document.createElement("button");
-  el.textContent = displayText(label);
+  el.textContent = label;
   el.dataset.do = action;
   el.dataset.value = value;
   return el;
@@ -229,12 +241,12 @@ function play() {
   control.textContent = "Ⅱ";
   control.setAttribute("aria-label", "Pause replay");
   const advance = async () => {
-    const next = tick >= plot.end - 1 ? plot.start : Math.min(tick + plot.step, plot.end - 1);
+    const next = onGrid(tick + plot.step) >= plot.end ? plot.start : tick + plot.step;
     const stamp = performance.now();
     const id = playback;
     await seek(next);
     if (id !== playback) return;
-    if (!plot || tick >= plot.end - 1 || document.hidden) return pause();
+    if (!plot || onGrid(tick + plot.step) >= plot.end || document.hidden) return pause();
     playback = setTimeout(advance, Math.max(0, 100 - (performance.now() - stamp)));
   };
   playback = setTimeout(advance, 0);
@@ -337,7 +349,7 @@ async function navigate(name) {
       dialog,
       run,
       contents,
-      study: library.sample === run.meta.scenario,
+      study: library.sample?.scenario === run.meta.scenario ? library.sample : null,
       active: () => page.isConnected,
       inspect: inspectInterval,
       timing: showTiming,
@@ -376,7 +388,7 @@ function evidenceHeader() {
   const kind = contents.first[0];
   const code = finding ? report().violations[finding] : null;
   const event = kind && kind.target === selectedRoute ? kind : null;
-  let origin = n.kind === "database" ? "PostgreSQL" : "Service";
+  let origin = n.kind === "mixed" ? "HTTP and PostgreSQL" : n.kind === "database" ? "PostgreSQL" : "Service";
   const count = r
     ? num(r.failures) + " of " + num(r.attempts) + (r.attempts === 1 ? " attempt failed" : " attempts failed")
     : "";
@@ -386,9 +398,11 @@ function evidenceHeader() {
     ? "First " + prettyEvent(event.kind).toLowerCase() + " at " + num(event.tick_ms) + " ms"
     : "";
   const active = contents.raw?.scenarios?.scenarios?.find((s) => s.name === run.meta.scenario);
-  const effect = active?.events?.find((e) => e.target === focus);
+  const effect = active?.events?.find(
+    (e) => e.target === focus && ms(e.at) <= tick && tick < onGrid(ms(e.at) + ms(e.duration)),
+  );
   const bits = effect && Object.entries(effect).find(([k]) => !["target", "at", "duration"].includes(k));
-  const time = (s) => parseInt(s) * (s.endsWith("ms") ? 1 : s.endsWith("s") ? 1000 : 60000);
+  const time = ms;
   const settings = bits
     ? "Injected " +
       (bits[0] === "extra_ms" ? "+" + bits[1] + " ms" : bits[1] + " " + bits[0].replaceAll("_", " ")) +
@@ -399,7 +413,7 @@ function evidenceHeader() {
       " ms"
     : "";
   $("#headline").innerHTML = render(2, { title, origin, event: message, count, settings });
-  if (title.includes(".") && title === displayText(title)) {
+  if (title.includes(".")) {
     const index = title.indexOf(".") + 1;
     $("#headline h1").replaceChildren(
       title.slice(0, index),
@@ -417,8 +431,8 @@ function evidenceHeader() {
     $("#headline").prepend(exposure);
   }
   if (code?.first_ms === null) $("#headline .eyebrow").textContent = "Configuration · No event time";
-  $("#edit-here").textContent = finding?.startsWith("user.") ? "Edit rule" : "Edit model";
-  $("#edit-here").title = "Edit a copy of " + displayText(finding || focus);
+  $("#edit-here").textContent = evidence.definitions.has(finding) ? "Edit rule" : "Edit model";
+  $("#edit-here").title = "Edit a copy of " + (finding || focus);
 }
 function prettyEvent(kind) {
   return (
@@ -484,7 +498,7 @@ function showCapacity(frame) {
 }
 
 function setLens(mode) {
-  if (mode === "Trace" && (run.meta.mode !== "detailed" || rootId == null)) mode = "Capacity";
+  if (mode === "Trace" && rootId == null) mode = "Capacity";
   lens = mode;
   const token = ++detailEpoch;
   if (!$("#lens")) return;
@@ -494,12 +508,8 @@ function setLens(mode) {
       el.setAttribute("aria-label", "Trace");
       el.removeAttribute("title");
     }
-    el.disabled = el.dataset.value === "Trace" && (run.meta.mode !== "detailed" || rootId == null);
-    if (el.disabled)
-      el.title =
-        run.meta.mode === "detailed"
-          ? "Select an event from a request first."
-          : "Run with individual operations recorded to inspect a request.";
+    el.disabled = el.dataset.value === "Trace" && rootId == null;
+    if (el.disabled) el.title = "Select an event from a request first.";
     el.setAttribute("aria-pressed", String(mode === el.dataset.value));
   }
   $("#picture").hidden = mode !== "Capacity";
@@ -540,54 +550,17 @@ function setLens(mode) {
     const snapshot = { tick_ms: tick, target: selectedRoute, root: rootId };
     workspace?.locateEvent(snapshot);
   };
-  if (mode === "Impact") showLosses();
   if (mode === "Evidence") showDetail();
 }
 function updateFollow() {
   const link = $("#map-request");
   if (!link) return;
   link.hidden = true;
-  if (!lastFrame || lastFrame.tick !== tick || !selectedRoute || run.meta.mode === "metrics") return;
+  if (!lastFrame || lastFrame.tick !== tick || !selectedRoute) return;
   const hit = lastFrame.events.some(
     (e) => e.target === selectedRoute && (rootId == null || rootId === e.root),
   );
   link.hidden = !hit;
-}
-const lossPage = 40;
-function showLosses(offset = 0) {
-  const panel = $("#detail");
-  if (!lastFrame || lastFrame.tick !== tick) {
-    panel.textContent = frameError || "Reading this millisecond…";
-    return;
-  }
-  const entries = new Set(graph().workload.map((w) => w.route));
-  const downstream = new Set(graph().edges.flatMap((e) => e.calls.map((c) => c.target_route)));
-  const byRoute = new Map();
-  for (const e of lastFrame.events) {
-    const route = e.target;
-    if (!byRoute.has(route)) {
-      const role = entries.has(route)
-        ? downstream.has(route)
-          ? "Entry and downstream"
-          : "Entry"
-        : "Downstream";
-      const { attempts, failures, p99_ms } = report().routes[route];
-      byRoute.set(route, { route, role, count: 0, reason: "", attempts, failures, p99_ms });
-    }
-    const r = byRoute.get(route);
-    r.count += e.count;
-    r.reason += (r.reason ? " · " : "") + prettyEvent(e.kind);
-  }
-  const rows = [...byRoute.values()].sort((a, b) => b.count - a.count || b.failures - a.failures);
-  panel.innerHTML = render(21, {
-    tick,
-    more: lastFrame.more,
-    offset,
-    total: rows.length,
-    rows: rows.slice(offset, offset + lossPage),
-  });
-  panel.dataset.offset = offset;
-  panel.scrollTop = 0;
 }
 function displayTrace(data) {
   const prior = $(".lab .wf-scroll"),
@@ -610,36 +583,17 @@ function displayTrace(data) {
       );
   }
 }
-function showTiming() {
-  const c = report().calibration;
-  const label = (value) => value[0].toUpperCase() + value.slice(1).replaceAll("_", " ");
-  const trials = c.trials.map((trial, i) => {
-    const a = c.models[trial.model].assumptions;
-    const seed = Number.isSafeInteger(trial.seed) ? " · Seed " + trial.seed : "";
-    return row(
-      "",
-      (i === c.selected_trial ? "Recorded · " : "") + "Trial " + (i + 1),
-      a.lead_percent + "% lead · " + a.correlation + " · " + a.fallback_curve + seed,
-      num(trial.baseline_failed_requests) + " → " + num(trial.failed_requests) + " failed",
-      trial.failed_requests > trial.baseline_failed_requests,
-    );
-  });
-  const checks = Object.entries(c.by_invariant).map(([name, value]) => row("", name, "", label(value)));
-  const sections = [group("Failed requests · " + c.baseline + " → " + run.meta.scenario, "", trials)];
-  if (checks.length) sections.push(group("Checks", "", checks));
-  if (c.next_measurement) sections.push(group("Next measurement", "", [row("", c.next_measurement)]));
-  dialog.className = "info";
-  dialog.innerHTML = render(5, {
-    title: label(c.classification),
-    intro:
-      "The map replays trial " +
-      (c.selected_trial + 1) +
-      ". Each trial tests one timing assumption and seed. The fraction of trials that fail does not estimate the probability of an outage." +
-      (c.untested_models ? " Untested timing models · " + num(c.untested_models) : ""),
-    sections,
-  });
-  dialog.prepend(button("Close", "close"));
-  dialog.showModal();
+function showTiming(runId) {
+  inspectPatterns(
+    dialog,
+    contents,
+    query,
+    async (id) => {
+      library = await query("library");
+      await openRun(id);
+    },
+    runId,
+  );
 }
 function showDetail() {
   const f = lastFrame;
@@ -659,11 +613,9 @@ function showDetail() {
         ),
       ]),
     );
-  const rule = contents.raw?.invariants?.invariants.find(
-    (r) => "user." + r.name + " " + r.target === finding || r.name === finding,
-  );
-  if (rule) {
-    const gaps = report().insufficient.filter((s) => s.includes(rule.name));
+  const objective = evidence.definitions.get(finding);
+  if (objective?.rule) {
+    const { rule, gaps } = objective;
     const summary =
       rule.metric === "success_rate"
         ? "Success ≥ " + rule.min
@@ -698,8 +650,19 @@ function showDetail() {
           f.clients.map((c) =>
             row(
               c.name,
-              c.name,
-              num(c.replicas) + " × " + num(c.minimum) + " minimum target",
+              c.name + " · " + c.protocol,
+              c.outstanding
+                .map(
+                  (peers, i) =>
+                    c.name +
+                    "-" +
+                    i +
+                    " → " +
+                    Object.entries(peers)
+                      .map(([name, n]) => name + " · " + num(n))
+                      .join(", "),
+                )
+                .join("\n") + " outstanding",
               num(c.busy) + " leased · " + num(c.idle) + " idle",
             ),
           ),
@@ -710,20 +673,13 @@ function showDetail() {
         group(
           "Failures on " +
             focus +
-            " during this tick" +
+            " at this instant" +
             (events.length > 100 ? " · first 100 of " + num(events.length) : "") +
             (f.more ? " · partial recording response" : ""),
-          run.meta.mode === "detailed" ? "request" : "service",
+          "request",
           events
             .slice(0, 100)
-            .map((e) =>
-              row(
-                run.meta.mode === "detailed" ? e.root + ":" + e.target : serviceOf(e.target),
-                e.target,
-                prettyEvent(e.kind),
-                run.meta.mode === "detailed" ? "#" + e.root : "×" + num(e.count),
-              ),
-            ),
+            .map((e) => row(e.root + ":" + e.target, e.target, prettyEvent(e.kind), "#" + e.root)),
         ),
       );
     if (f.live)
@@ -785,7 +741,7 @@ function probe() {
     el.append(text);
   };
   const tag = document.createElement("b");
-  tag.textContent = displayText(f.name) + "  /  " + num(f.tick) + " ms settled";
+  tag.textContent = f.name + "  /  " + num(f.tick) + " ms settled";
   el.append(tag);
   if (f.limit) stat("Free sessions", f.limit - f.open, pin ? pin.limit - pin.open : null);
   stat("Busy workers", f.busy, pin?.busy);
@@ -811,7 +767,7 @@ function aim(item) {
     pin = null;
     focus = name;
   }
-  rootId = run.meta.mode === "detailed" ? item.root : null;
+  rootId = item.root;
   selectedRoute = item.route && match?.routes.includes(item.route) ? item.route : node().routes[0];
   if (item.time != null) tick = atEnd(item.time);
   lens = item.finding
@@ -841,7 +797,7 @@ async function selectObject(item, view) {
 }
 function hub() {
   const total = graph().nodes.length,
-    db = graph().nodes.filter((n) => n.kind === "database").length;
+    db = graph().nodes.filter((n) => n.max_connections != null).length;
   const count = contents.raw?.scenarios?.scenarios?.find((s) => s.name === run.meta.scenario)?.journeys
     ?.length;
   const block = $("#outcome");
@@ -854,16 +810,19 @@ function hub() {
     failures,
     rate: ppm > 0 && ppm < 0.01 ? "<0.01" : ppm.toLocaleString("en-US", { maximumFractionDigits: 2 }),
     scope:
-      countLabel(total - db, "service") +
+      (report().calibration.omitted_routes.length
+        ? "Partial · " + countLabel(report().calibration.omitted_routes.length, "excluded route") + " · "
+        : "") +
+      countLabel(total, "actor") +
       " · " +
-      countLabel(db, "database") +
+      countLabel(db, "PostgreSQL receiver") +
       (count ? " · " + countLabel(count, "journey") : ""),
   });
   const root = $("#catalog");
   import("./catalog.js")
     .then(({ catalog }) => {
       if (!root.isConnected) return;
-      indexPanel = catalog({ root, render, contents, run, focus, select: (i) => selectObject(i) });
+      indexPanel = catalog({ root, render, contents, evidence, run, focus, select: (i) => selectObject(i) });
       indexPanel.focus(focus, selectedRoute);
     })
     .catch(fail);
@@ -875,8 +834,8 @@ function interval() {
   const end = run.meta.end_ms;
   if (full || end <= 140) return [0, end];
   if (!windowMs || tick < windowMs[0] || tick >= windowMs[1]) {
-    const left = Math.max(0, Math.min(end - 140, tick - 50));
-    windowMs = [left, left + 140];
+    const left = onGrid(Math.max(0, Math.min(end - 140, tick - 50)));
+    windowMs = [left, onGrid(left + 140)];
   }
   return windowMs;
 }
@@ -885,12 +844,12 @@ async function replay(token) {
   $("#play").disabled = true;
   $("#zoom").textContent = full ? "Zoom to 1 ms" : "Show full run";
   $("#pin").textContent = pin ? "Unpin" : "Pin time";
-  $("#pin").disabled = run.meta.mode === "metrics";
-  $("#zoom").disabled = run.meta.mode === "metrics" || run.meta.end_ms <= 140;
+  $("#pin").disabled = false;
+  $("#zoom").disabled = run.meta.end_ms <= 140;
   $("#first").disabled = !contents.first.length;
   $("#first").textContent =
     contents.first[0]?.kind === "connection_limit" ? "First refusal" : "First failure in run";
-  const db = node().kind === "database" && node().replicas === 1;
+  const db = node().max_connections != null && node().replicas === 1;
   const specs = db
     ? [
         { metric: "database.open_connections", service: focus },
@@ -948,18 +907,9 @@ async function seek(time) {
   for (const el of document.querySelectorAll("[data-do=step]"))
     el.disabled = atEnd(tick + Number(el.dataset.value)) === tick;
   draw();
-  if (run.meta.mode === "metrics") {
-    $("#picture").textContent = "Metrics recording · Exact replica state requires replay checkpoints.";
-
-    return;
-  }
   frameError = null;
   const key = [run.id, focus, tick].join("/");
   if (!frames.has(key)) {
-    if (lens === "Impact") {
-      $("#detail").setAttribute("aria-busy", "true");
-      showLosses();
-    }
     $("#pin").disabled = true;
     $("#probe").setAttribute("aria-busy", "true");
     $("#picture").setAttribute("aria-busy", "true");
@@ -981,7 +931,6 @@ async function seek(time) {
       $("#probe").removeAttribute("aria-busy");
       $("#probe").textContent = "Unable to read this frame.";
       if (lens === "Evidence") showDetail();
-      if (lens === "Impact") showLosses();
 
       return;
     } finally {
@@ -1003,7 +952,6 @@ async function seek(time) {
   updateFollow();
   if (lens === "Capacity") showCapacity(f);
   if (lens === "Evidence") showDetail();
-  if (lens === "Impact") showLosses();
   if (lens === "Trace" && traces.has([run.id, rootId].join("/"))) {
     displayTrace(traces.get([run.id, rootId].join("/")));
   }
@@ -1016,7 +964,7 @@ function calls(route) {
       e.calls
         .filter((c) => c.source_route === route && (!c.scenario || c.scenario === run.meta.scenario))
         .map((c) => {
-          const notes = [e.protocol, `${e.timeout_ms} ms timeout`, `pool ${e.pool.size}`];
+          const notes = [c.id, e.protocol, `${e.timeout_ms} ms timeout`, `pool ${e.pool.size}`];
           if (c.after_steps.length) notes.push("after steps " + c.after_steps.map((i) => i + 1).join(", "));
           if (c.probability_ppm !== 1000000) notes.push(`${c.probability_ppm / 10000}%`);
           return {
@@ -1033,23 +981,20 @@ function scenarios() {
     results = document.createElement("div");
   $("#page").append(results);
   search.type = "search";
-  search.placeholder = "Filter traffic by entry route";
+  search.placeholder = "Filter traffic by entry route or stream ID";
   search.setAttribute("aria-label", "Filter traffic");
   toolbar.append(
     search,
     button("Edit scenario", "edit-section", "Scenarios"),
     button("All inputs", "source", "scenarios"),
   );
-  if (!graph().workload.some((w) => w.route === journey) && graph().workload.length)
+  if (!streams.some((w) => w.route === journey) && streams.length)
     toolbar.append(button("Back to entry", "journey", entryRoute));
   const refresh = () => {
     results.innerHTML = render(10, {
       name: run.meta.scenario,
       duration: run.meta.duration_ms,
-      seed: contents.seed,
-      streams: graph().workload.filter((r) =>
-        matches(r.route, search.value),
-      ),
+      streams: streams.filter((r) => matches(r.label, search.value) || matches(r.id, search.value)),
       calls: calls(journey),
       route: journey,
     });
@@ -1085,7 +1030,7 @@ function model(scene) {
       : [],
     active_group: scene ? "" : capability,
     supported: library.capabilities[capability] ?? [],
-    workload: graph().workload,
+    workload: streams,
   };
 }
 
@@ -1169,7 +1114,11 @@ async function failures(token) {
   bar().append(select, button("Edit invariants", "edit-section", "Invariants"));
   pane(
     render(9, {
-      ...report(),
+      requests: report().requests,
+      failed_requests: report().failed_requests,
+      insufficient: report().insufficient,
+      omissions: omissions(report().calibration, graph()),
+      inapplicable: report().inapplicable,
       routes,
       violations: Object.entries(report().violations).map(([name, v]) => ({ name, ...v })),
       events: result.events,
@@ -1212,7 +1161,7 @@ async function telemetry(token) {
     const values = graph()
       .nodes.filter((n) =>
         metric.startsWith("database.")
-          ? n.kind === "database"
+          ? n.max_connections != null
           : !metric.startsWith("pool.") || graph().edges.some((e) => e.source === n.id),
       )
       .map((n) => n.id);
@@ -1232,13 +1181,18 @@ async function telemetry(token) {
         Array.from({ length: owner.replicas }, (_, i) => i),
         0,
       );
-    if (meta.labels.includes("destination"))
-      select(
-        "destination",
-        graph()
-          .edges.filter((e) => e.source === owner.id)
-          .map((e) => e.target),
-      );
+    if (meta.labels.includes("destination")) {
+      const links = graph().edges.filter((e) => e.source === owner.id);
+      select("destination", [...new Set(links.map((e) => e.target))]);
+      if (meta.labels.includes("protocol")) {
+        const protocols = () =>
+          links.filter((e) => e.target === controls.destination.value).map((e) => e.protocol);
+        select("protocol", protocols());
+        controls.destination.addEventListener("change", () => {
+          controls.protocol.replaceChildren(...protocols().map((p) => new Option("protocol · " + p, p)));
+        });
+      }
+    }
   }
   if (meta.labels.includes("status"))
     select("status", [
@@ -1393,7 +1347,7 @@ async function edit(service, source = false, section) {
   const token = ++epoch;
   seekEpoch++;
   current = "Build";
-  $("#status").textContent = "Opening local copy…";
+  if (run) $("#status").textContent = "Opening local copy…";
   const { build } = await import("./build.js");
   if (token !== epoch) return;
   await build({
@@ -1407,8 +1361,9 @@ async function edit(service, source = false, section) {
     focus: source ? focus : service || focus,
     tab: source ? service : "scene",
     source,
-    rule: !service && finding,
+    rule: !service && evidence?.definitions.get(finding)?.name,
     exit: async () => {
+      if (!run) return;
       await navigate(previous);
       if (priorInspector) await inspectHere();
     },
@@ -1437,9 +1392,7 @@ function find() {
   dialog.append(results);
   field.oninput = () => {
     results.replaceChildren();
-    for (const [label, action, id] of choices
-      .filter(([k]) => matches(k, field.value))
-      .slice(0, 12)) {
+    for (const [label, action, id] of choices.filter(([k]) => matches(k, field.value)).slice(0, 12)) {
       const el = button(label, action, id);
       el.className = "item";
       results.append(el);
@@ -1478,8 +1431,6 @@ document.addEventListener("click", async (e) => {
   if (dialog.open && action !== "close") dialog.close();
   if (action !== "play") pause();
   switch (action) {
-    case "lossPage":
-      return showLosses(+$("#detail").dataset.offset + Number(value) * lossPage);
     case "lens":
       return setLens(value);
     case "request": {
@@ -1489,12 +1440,10 @@ document.addEventListener("click", async (e) => {
     case "route":
       return selectObject({ route: value });
     case "finding": {
-      const target = value.split(" ").at(-1),
-        v = report().violations[value];
-      const service = graph().nodes.some((n) => n.id === target)
-        ? target
-        : serviceOf(target).replace(/-\d+$/, "");
-      return selectObject({ finding: value, route: target, service, time: v?.first_ms });
+      const location = evidence.targets.get(value);
+      if (location)
+        return selectObject({ ...location, finding: value, time: report().violations[value]?.first_ms });
+      return;
     }
 
     case "pin":
@@ -1555,7 +1504,7 @@ document.addEventListener("click", async (e) => {
       aim({ service: value });
       return navigate("Scene");
     case "serviceMetric":
-      metric = node().kind === "database" ? "database.open_connections" : "replica.inflight";
+      metric = node().max_connections != null ? "database.open_connections" : "replica.inflight";
       return navigate("Telemetry");
     case "cap":
       capability = value;
@@ -1600,14 +1549,7 @@ document.addEventListener("click", async (e) => {
       const rows = f.events
         .filter((e) => serviceOf(e.target) === focus)
         .slice(0, 100)
-        .map((e) =>
-          row(
-            run.meta.mode === "detailed" ? e.root + ":" + e.target : "",
-            e.target,
-            prettyEvent(e.kind),
-            run.meta.mode === "detailed" ? "Request #" + num(e.root) : num(e.count),
-          ),
-        );
+        .map((e) => row(e.root + ":" + e.target, e.target, prettyEvent(e.kind), "Request #" + num(e.root)));
       dialog.innerHTML = render(5, {
         title: name,
         intro: "Recorded state at " + num(f.tick) + " ms",
@@ -1745,9 +1687,7 @@ document.addEventListener("keydown", (e) => {
 let drag, scheduled;
 function point(x) {
   const pos = (x - drag.left) / drag.width;
-  const next = atEnd(
-    Math.max(drag.start, Math.min(drag.end - 1, Math.floor(drag.start + pos * (drag.end - drag.start)))),
-  );
+  const next = atEnd(Math.max(drag.start, beforeEnd(drag.start + pos * (drag.end - drag.start), drag.end)));
   if (current === "Telemetry") {
     drag = null;
   }
@@ -1766,16 +1706,13 @@ document.addEventListener("pointermove", (e) => {
     const el = e.target.closest(".plot");
     if (el && plot) {
       const rect = el.getBoundingClientRect();
-      const ms = Math.min(
-        plot.end - 1,
-        plot.start + Math.floor(((e.clientX - rect.left) / rect.width) * (plot.end - plot.start)),
+      const ms = beforeEnd(
+        plot.start + ((e.clientX - rect.left) / rect.width) * (plot.end - plot.start),
+        plot.end,
       );
-      const index = Math.floor((ms - plot.start) / plot.step);
-      const from = plot.start + index * plot.step;
-      const time =
-        plot.step === 1
-          ? num(ms) + " ms"
-          : num(from) + "–" + num(Math.min(plot.end, from + plot.step)) + " ms";
+      const index = binAt(ms - plot.start, plot.step);
+      const from = onGrid(plot.start + index * plot.step);
+      const time = num(from) + "–" + num(Math.min(plot.end, onGrid(from + plot.step))) + " ms";
       el.title = time + " · " + plot.tracks.map((t) => t.name + " " + num(t.values[index])).join(" · ");
     }
     return;
@@ -1798,6 +1735,7 @@ async function start() {
   wasm = module.instance.exports;
   wasm.__wasm_call_ctors?.();
   library = lib;
-  await openRun(library.runs.length - 1);
+  if (!library.runs.length) await edit();
+  else await openRun(library.runs.length - 1);
 }
 start().catch(fail);

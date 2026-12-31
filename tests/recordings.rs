@@ -71,7 +71,7 @@ impl Case {
         );
         assert!(raw.stdout == out.stdout, "observation changed execution");
         let meta = self.json(&["metadata", "test.rlab"], 0);
-        let end = meta["end_ms"].as_u64().unwrap();
+        let end = meta["end_ms"].as_f64().unwrap().ceil() as u64;
         assert_eq!(meta["checkpoints"], end.div_ceil(period));
         assert!(self.run(&["report", "test.rlab", "--json"], 0).stdout == raw.stdout);
         end
@@ -82,7 +82,7 @@ impl Case {
         let saved = self.run(&["inspect", "test.rlab", "--at", &at, format, "--trace"], 0);
         let trace: Value = serde_json::from_slice(&saved.stderr).unwrap();
         assert_eq!(trace["checkpoint_ms"], t / period * period);
-        assert_eq!(trace["ticks_executed"], t % period + 1);
+        assert!(trace["events_executed"].as_u64().unwrap() > 0);
         assert!(
             reference.stdout == saved.stdout,
             "{id} {at} {format} diverged at byte {:?}",
@@ -142,50 +142,50 @@ fn resume_matches_every_output_byte_at_boundaries_during_failures_and_after_traf
 
 const SCENE:&str="
 actors:
-  - type: service
+  - id: edge
     name: edge
     replicas: 2
     workers: 4
     queue: {capacity: 3}
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 2}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 2, p100: 2}}]
     connections:
       - target: data
         protocol: http1
         balance: random
-        network_ms: {points: [{percentile: p80, value: 0}, {percentile: p100, value: 2}]}
+        network_ms: 0
         dns_ttl_ms: 4
         cancel_ms: 3
         timeout_ms: 5
         retry: {max_attempts: 3, initial_delay_ms: 2, backoff: exponential, jitter: full}
         pool: {size: 3, queue_capacity: 4, acquire_timeout_ms: 2, discipline: lifo, min_size: 1, idle_timeout_ms: 2, max_lifetime_ms: 8}
-  - type: service
+  - id: data
     name: data
     replicas: 2
     workers: 2
     queue: {capacity: 3}
     routes:
-      - endpoint_name: read
+      - id: read
+        endpoint_name: read
         protocol: http1
-        local_work_ms:
-          points: [{percentile: p40, value: 1}, {percentile: p100, value: 6}]
-      - {endpoint_name: touch, protocol: http1, local_work_ms: 1, on_disconnect: continue}
+        latency_ms: {p0: 1, p100: 1}
+      - {id: touch, endpoint_name: touch, protocol: http1, latency_ms: {p0: 1, p100: 1}, on_disconnect: continue}
 ";
 const TRAFFIC: &str = "
 scenarios:
   - name: stress
-    seed: 1
     duration: 36ms
     workload:
-      - journey: edge.get
+      - id: w0001
+        journey: edge.get
         rps:
           window: 4ms
           points: [{percentile: p50, value: 1200}, {percentile: p100, value: 2300}]
-        deadline_ms: 12
+        timeout_ms: 12
     journeys:
       - entry: edge.get
         calls:
           - {target: data.read, count: 2, id: read}
-          - {target: data.touch, after: [read]}
+          - {id: c0002, target: data.touch, after: [read]}
     events:
       - {target: data, at: 7ms, duration: 8ms, unavailable_replicas: 1}
       - {target: data, at: 16ms, duration: 5ms, workers: 1}
@@ -194,13 +194,9 @@ const RULES: &str =
     "invariants: [{name: reads, target: edge.get, metric: failures, max: 0, window: 6ms}]";
 
 #[test]
-fn every_tick_across_seeded_overlaps_stale_messages_retries_and_warm_session_expiry() {
-    for (seed, period) in [(1, 1), (102, 7), (u64::MAX, 11)] {
-        let c = Case::new([
-            SCENE,
-            &TRAFFIC.replace("seed: 1", &format!("seed: {seed}")),
-            RULES,
-        ]);
+fn checkpoints_preserve_overlaps_stale_messages_retries_and_session_expiry() {
+    for period in [1, 7, 11] {
+        let c = Case::new([SCENE, TRAFFIC, RULES]);
         let end = c.record(period, 1);
         assert!(end > 36);
         for t in 0..end {
@@ -238,7 +234,7 @@ fn copy_is_self_contained_and_damaged_checkpoint_is_never_replaced_by_a_full_rer
     let db = Connection::open(isolated.0.join("test.rlab")).unwrap();
     assert_eq!(
         db.execute(
-            "UPDATE blocks SET payload=X'00' WHERE kind='checkpoint' AND start=15",
+            "UPDATE blocks SET payload=X'00' WHERE kind='checkpoint' AND start=X'000000037E11D600'",
             []
         )
         .unwrap(),
@@ -308,26 +304,34 @@ fn stored_aggregation_matches_fine_replay_for_all_metrics_including_partial_last
 fn a_zero_duration_peak_and_a_held_session_have_distinct_occupancy() {
     let c = Case::new([
         "actors:
-  - type: service
+  - id: edge
     name: edge
     workers: 1
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 0}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 0, p100: 0}}]
     connections:
       - {target: pg, protocol: postgres_simple, timeout_ms: 10, pool: {size: 1, idle_timeout_ms: 4}}
-  - type: postgres
+  - id: pg
     name: pg
     workers: 1
     max_connections: 1
-    operations: [{operation_name: read, protocol: postgres_simple, local_work_ms: 0}]",
+    operations: [{id: read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 0, p100: 0}}]",
         "scenarios:
   - name: once
     duration: 7ms
-    workload: [{journey: edge.get, rps: 1000, duration: 1ms}]
-    journeys: [{entry: edge.get, calls: [{target: pg.read}]}]",
+    workload: [{id: w0001, journey: edge.get, rps: 1000, duration: 1ms}]
+    journeys: [{entry: edge.get, calls: [{id: c0001, target: pg.read}]}]",
         "invariants: []",
     ]);
     c.json(&["run", "--record", "test.rlab", "--bucket", "2ms"], 1);
     let q = ["--bucket", "8ms"];
+    for (name, peak) in [("simulation.live_operations", 2), ("replica.inflight", 1)] {
+        let rows = c.rows(name, &q);
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row["max"], 0);
+            assert_eq!(row["transition_peak"], peak);
+        }
+    }
     let busy = &c.rows("pool.busy", &q)[0];
     assert_eq!(busy["max"], 0);
     assert_eq!(busy["transition_peak"], 1);
@@ -372,10 +376,11 @@ fn protocol_status_and_histogram_counts_reconcile_with_results_across_buckets() 
     assert_eq!(report[0]["failed_requests"], 5000);
     let t = c.rows("route.rps", &["--route", route, "--status", "ok"]);
     let last = t.last().unwrap();
-    assert_eq!(last["duration_ms"], end - 2000);
-    assert_eq!(
-        last["rps"].as_f64().unwrap(),
-        last["count"].as_f64().unwrap() * 1000. / (end - 2000) as f64
+    let duration = last["duration_ms"].as_f64().unwrap();
+    assert_eq!(duration.ceil() as u64, end - 2000);
+    assert!(
+        (last["rps"].as_f64().unwrap() - last["count"].as_f64().unwrap() * 1000. / duration).abs()
+            < 1e-8
     );
     let zoom = c.rows(
         "database.open_connections",
@@ -395,24 +400,15 @@ fn protocol_status_and_histogram_counts_reconcile_with_results_across_buckets() 
 }
 
 #[test]
-fn detailed_records_all_starts_and_outcomes_metrics_only_rejects_reconstruction() {
+fn recording_preserves_all_starts_and_outcomes_at_every_resolution() {
     let c = Case::new([SCENE, TRAFFIC, RULES]);
-    let detail = c.json(&["run", "--record", "test.rlab", "--mode", "detailed"], 1);
-    let summary = c.json(&["run", "--record", "metrics.rlab", "--mode", "metrics"], 1);
-    assert_eq!(detail, summary);
-    c.json(&["inspect", "metrics.rlab", "--at", "0ms"], 2);
-    c.json(
-        &[
-            "series",
-            "metrics.rlab",
-            "--bucket",
-            "1ms",
-            "--metric",
-            "route.rps",
-        ],
-        2,
+    let detail = c.json(&["run", "--record", "test.rlab"], 1);
+    let summary = c.json(
+        &["run", "--record", "metrics.rlab", "--checkpoint", "1ms"],
+        1,
     );
-    c.json(&["series", "metrics.rlab", "--metric", "route.rps"], 0);
+    assert_eq!(detail, summary);
+    c.json(&["inspect", "metrics.rlab", "--at", "0ms"], 0);
     let mut offset = 0;
     let mut ids = std::collections::BTreeSet::new();
     loop {
@@ -506,7 +502,15 @@ fn all_structured_reports_match_in_json_and_yaml_and_export_data_is_usable() {
 
 #[test]
 fn vega_lite_charts_preserve_each_metric_and_its_series_boundaries() {
-    let c = Case::fixture("warm");
+    let mixed = SCENE
+        .replace("  - id: data", "      - {target: data, protocol: postgres_simple, timeout_ms: 5, pool: {size: 4}}\n  - id: data")
+        + "    max_connections: 20
+    operations: [{id: query, operation_name: query, protocol: postgres_simple, latency_ms: {p0: 1, p100: 1}}]";
+    let traffic = TRAFFIC.replace(
+        "    events:",
+        "          - {target: data.query, id: query}\n    events:",
+    );
+    let c = Case::new([&mixed, &traffic, RULES]);
     c.record(1000, 1);
     let metrics = c.json(&["metrics"], 0);
     let metrics = metrics.as_array().unwrap();
@@ -552,6 +556,13 @@ fn vega_lite_charts_preserve_each_metric_and_its_series_boundaries() {
         assert_eq!(chart["encoding"]["y"]["field"], y, "{id}");
         assert_eq!(chart["encoding"]["color"]["field"], "series");
         let values = chart["data"]["values"].as_array_mut().unwrap();
+        if id == "pool.busy" {
+            for protocol in ["http1", "postgres_simple"] {
+                assert!(values.iter().any(|row| row["destination"] == "data"
+                    && row["replica"] == 0
+                    && row["protocol"] == protocol));
+            }
+        }
         let mut identities = std::collections::BTreeSet::new();
         for value in values.iter_mut() {
             let label = value.as_object_mut().unwrap().remove("series").unwrap();
@@ -570,22 +581,11 @@ fn vega_lite_charts_preserve_each_metric_and_its_series_boundaries() {
 #[test]
 fn missing_event_chunks_are_errors_even_when_surrounding_ticks_are_intact() {
     let c = Case::new([SCENE, TRAFFIC, RULES]);
-    c.json(
-        &[
-            "run",
-            "--mode",
-            "detailed",
-            "--record",
-            "test.rlab",
-            "--bucket",
-            "2ms",
-        ],
-        1,
-    );
+    c.json(&["run", "--record", "test.rlab", "--bucket", "2ms"], 1);
     let db = Connection::open(c.0.join("test.rlab")).unwrap();
     let n = db
         .execute(
-            "DELETE FROM blocks WHERE kind='events' AND start>=2 AND start<4",
+            "DELETE FROM blocks WHERE kind='events' AND start=(SELECT MIN(start) FROM blocks WHERE kind='events')",
             [],
         )
         .unwrap();
@@ -607,11 +607,11 @@ fn final_window_guard_aborts_before_linking_a_recording() {
     }
     let c = Case::new([
         "actors:
-  - type: service
+  - id: a
     name: a
     workers: 4
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 0}]",
-        "scenarios: [{name: demo, duration: 1ms, workload: [{journey: a.get, rps: 1000}]}]",
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 0, p100: 0}}]",
+        "scenarios: [{name: demo, duration: 1ms, workload: [{id: w0001, journey: a.get, rps: 1000}]}]",
         &rules,
     ]);
     let err = c.json(&["run", "--record", "test.rlab"], 2);
@@ -631,7 +631,7 @@ fn an_intact_checkpoint_from_another_scene_must_not_pass_integrity_checks() {
         [b.0.join("test.rlab").to_str().unwrap()],
     )
     .unwrap();
-    assert_eq!(db.execute("INSERT OR REPLACE INTO main.blocks SELECT * FROM other.blocks WHERE kind='checkpoint' AND start=15",[]).unwrap(),1);
+    assert_eq!(db.execute("INSERT OR REPLACE INTO main.blocks SELECT * FROM other.blocks WHERE kind='checkpoint' AND start=X'000000037E11D600'",[]).unwrap(),1);
     let err = c.json(&["inspect", "test.rlab", "--at", "16ms"], 2);
     assert!(
         err["error"]
@@ -683,24 +683,24 @@ fn a_sweep_checks_all_destination_paths_then_publishes_separately_queryable_runs
 fn response_classes_and_transport_failures_are_distinct_and_documented() {
     let c = Case::new([
         "actors:
-  - type: service
+  - id: public
     name: public
     workers: 32
     routes:
-      - {endpoint_name: get, protocol: http1, local_work_ms: 0}
-      - {endpoint_name: moved, protocol: http1, local_work_ms: 1, response_class: 3xx}
-      - {endpoint_name: invalid, protocol: http1, local_work_ms: 1, response_class: 4xx}
-      - {endpoint_name: failed, protocol: http1, local_work_ms: 2, response_class: 5xx}
-      - {endpoint_name: slow, protocol: http1, local_work_ms: 3, response_class: 5xx}",
+      - {id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 0, p100: 0}}
+      - {id: moved, endpoint_name: moved, protocol: http1, latency_ms: {p0: 1, p100: 1}, response_class: 3xx}
+      - {id: invalid, endpoint_name: invalid, protocol: http1, latency_ms: {p0: 1, p100: 1}, response_class: 4xx}
+      - {id: failed, endpoint_name: failed, protocol: http1, latency_ms: {p0: 2, p100: 2}, response_class: 5xx}
+      - {id: slow, endpoint_name: slow, protocol: http1, latency_ms: {p0: 3, p100: 3}, response_class: 5xx}",
         "scenarios:
   - name: classes
     duration: 7ms
     workload:
-      - {journey: public.get, rps: 1000}
-      - {journey: public.moved, rps: 1000}
-      - {journey: public.invalid, rps: 1000}
-      - {journey: public.failed, rps: 1000}
-      - {journey: public.slow, rps: 1000, deadline_ms: 3}",
+      - {id: w0001, journey: public.get, rps: 1000}
+      - {id: w0002, journey: public.moved, rps: 1000}
+      - {id: w0003, journey: public.invalid, rps: 1000}
+      - {id: w0004, journey: public.failed, rps: 1000}
+      - {id: w0005, journey: public.slow, rps: 1000, timeout_ms: 3}",
         "invariants: []",
     ]);
     let r = c.json(&["run", "--record", "test.rlab"], 1);

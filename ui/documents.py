@@ -4,134 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 from typing import Any, ClassVar
 
 import yaml
 
-# These are wire types only. RLab still checks required fields, references,
-# ranges and combinations. Missing fields and empty text can survive an edit.
-POINTS = [{"percentile": str, "value": int}]
-MEASUREMENT = {
-    "boundary": str,
-    "points": POINTS,
-    "interpolation": str,
-    "histogram": [{"value": int, "count": int}],
-}
-TIMING = {
-    "local_work_ms": (int, {"points": POINTS, "interpolation": str}),
-    "latency_ms": (int, MEASUREMENT),
-}
-POOL = {
-    "size": int,
-    "min_size": int,
-    "idle_timeout_ms": int,
-    "max_lifetime_ms": int,
-    "idle_eviction": str,
-    "reuse": str,
-    "queue_capacity": int,
-    "discipline": str,
-    "acquire_timeout_ms": int,
-}
-RETRY = {
-    "max_attempts": int,
-    "backoff": str,
-    "initial_delay_ms": int,
-    "max_delay_ms": int,
-    "jitter": str,
-}
-LINK = {
-    "target": str,
-    "protocol": str,
-    "timeout_ms": int,
-    "pool": POOL,
-    "retry": RETRY,
-    "balance": str,
-    "network_ms": (int, {"points": POINTS}),
-    "dns_ttl_ms": int,
-    "propagate_deadline": bool,
-    "cancel_ms": int,
-}
-ACTOR = {
-    "type": str,
-    "name": str,
-    "replicas": (int, {"min": int, "max": int}),
-    "workers": int,
-    "queue": {"capacity": int, "discipline": str},
-    "max_connections": int,
-    "routes": [
-        {
-            "endpoint_name": str,
-            "protocol": str,
-            "response_class": str,
-            **TIMING,
-            "on_disconnect": str,
-        }
-    ],
-    "operations": [
-        {
-            "operation_name": str,
-            "protocol": str,
-            **TIMING,
-            "on_disconnect": str,
-        }
-    ],
-    "connections": [LINK],
-}
-CALL = {
-    "target": str,
-    "id": str,
-    "after": [str],
-    "count": int,
-    "probability_ppm": int,
-}
-STREAM = {
-    "journey": str,
-    "rps": (int, {"window": str, "points": POINTS}),
-    "deadline_ms": int,
-    "start": str,
-    "duration": str,
-}
-EVENT = {
-    "target": str,
-    "at": str,
-    "duration": str,
-    "unavailable_replicas": int,
-    "latency_multiplier": int,
-    "extra_ms": int,
-    "workers": int,
-}
-SCENARIO = {
-    "name": str,
-    "duration": str,
-    "seed": int,
-    "workload": [STREAM],
-    "journeys": [{"entry": str, "alias": str, "calls": [CALL]}],
-    "events": [EVENT],
-}
-RULE = {
-    "name": str,
-    "target": str,
-    "metric": str,
-    "window": str,
-    "min": str,
-    "max": str,
-    "percentile": int,
-    "min_samples": int,
-}
-SCHEMA = {
-    "scene": {"actors": [ACTOR]},
-    "scenarios": {
-        "calibration": {
-            "baseline": str,
-            "seeds": [int],
-            "lead_percent": [int],
-            "correlation": [str],
-        },
-        "scenarios": [SCENARIO],
-    },
-    "invariants": {"invariants": [RULE]},
-}
-DOCS = tuple(SCHEMA)
+# Scalar types and collection shapes come from system.schema.
+DOCS = ("scene", "scenarios", "invariants")
 # Count mapping keys as well as values and containers. At the 4,096-route
 # limit, 20 latency points per route alone use 409,600 nodes. The editor
 # also bounds depth and the engine's 4 MiB limit still applies per file.
@@ -198,60 +77,101 @@ for tag, pattern in {
         )
 
 
-def convert(value: Any, shape: Any, path: str, *, writing: bool) -> Any:
-    if isinstance(shape, tuple):
-        shape = shape[1] if isinstance(value, dict) else shape[0]
-    if isinstance(shape, list):
-        if not isinstance(value, list):
-            raise TypeError(f"{path} must be a list.")
-        return [
-            convert(item, shape[0], f"{path}[{i}]", writing=writing) for i, item in enumerate(value)
-        ]
-    if isinstance(shape, dict):
-        if not isinstance(value, dict):
-            raise TypeError(f"{path} must be a mapping.")
-        if shape is ACTOR and value.get("type") not in (
-            None,
-            "",
-            "service",
-            "postgres",
-        ):
-            raise ValueError(f"{path}.type must be service or postgres.")
-        result = {}
-        for key, item in value.items():
-            field = shape.get(key)
-            if shape is MEASUREMENT and re.fullmatch(r"p[0-9]{1,3}(?:\.[0-9]{1,4})?", key):
-                field = int
-            if field is None:
-                raise ValueError(f"Unknown field {path}.{key}.")
-            if shape is RULE and key == "max" and value.get("metric") in ("attempts", "failures"):
-                field = int
-            result[key] = convert(item, field, f"{path}.{key}", writing=writing)
-        return result
+def decimal_text(value: Decimal) -> str:
+    # Rust reads decimal millisecond lexemes. Decimal.__str__ switches to
+    # exponent notation below 0.000001. Bound expansion of untrusted exponents.
+    if not value.is_finite() or not -18 <= value.adjusted() <= 20:
+        raise ValueError("Decimal outside the supported range.")
+    text = format(value, "f")
+    return text if "." in text else text + ".0"
+
+
+Loader.add_constructor("tag:yaml.org,2002:float", lambda loader, node: Decimal(node.value))
+Dumper.add_representer(
+    Decimal,
+    lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:float", decimal_text(value)),
+)
+
+
+def convert(value, fields, group, path, *, writing):
+    if not isinstance(value, dict):
+        raise TypeError(f"{path} must be a mapping.")
+    result = {}
+    for key, item in value.items():
+        field = fields[group].get(key)
+        where = f"{path}.{key}"
+        if field is None:
+            raise ValueError(f"Unknown field {where}.")
+        kind = field["kind"]
+        if kind == "percentiles":
+            if not isinstance(item, dict):
+                raise TypeError(f"{where} must be a percentile map.")
+            result[key] = {
+                rank: scalar(duration, "decimal", f"{where}.{rank}", writing)
+                for rank, duration in item.items()
+            }
+        elif kind in ("list", "strings"):
+            if not isinstance(item, list):
+                raise TypeError(f"{where} must be a list.")
+            inner = {"scenarios": "scenario", "invariants": "objective"}.get(key, key)
+            result[key] = [
+                scalar(row, "text", where, writing)
+                if kind == "strings"
+                else convert(row, fields, inner, f"{where}[{i}]", writing=writing)
+                for i, row in enumerate(item)
+            ]
+        elif kind == "object" or (kind in ("range", "delay", "rate") and isinstance(item, dict)):
+            result[key] = convert(item, fields, key, where, writing=writing)
+        else:
+            if kind == "count_or_duration":
+                kind = "text" if value.get("metric") == "latency" else "integer"
+            result[key] = scalar(item, kind, where, writing)
+    return result
+
+
+def scalar(value, kind, path, writing):
     if value == "":
         return value
     if writing:
         if not isinstance(value, str):
             raise ValueError(f"{path} must be text in the editor.")
-        if shape is int and re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
+        if kind in ("integer", "range", "rate", "delay", "decimal") and re.fullmatch(
+            r"0|[1-9][0-9]{0,19}", value
+        ):
             value = int(value)
-        elif shape is bool and value in ("true", "false"):
+        elif kind in ("decimal", "delay") and re.fullmatch(
+            r"(?:0|[1-9][0-9]*)(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?", value
+        ):
+            value = Decimal(value)
+        elif kind == "boolean" and value in ("true", "false"):
             value = value == "true"
-    if type(value) is not shape or (shape is int and not 0 <= value < 2**64):
-        expected = {
-            str: "text",
-            int: "an unsigned 64-bit integer",
-            bool: "true or false",
-        }
-        raise ValueError(f"{path} must be {expected[shape]}.")
-    if shape is str:
-        # A YAML escape or JSON string can contain isolated UTF-16 surrogates.
-        # RLab requires UTF-8. Reject them before a browser can replace them.
+    valid = {
+        "text": type(value) is str,
+        "boolean": type(value) is bool,
+        "decimal": type(value) in (Decimal, int),
+        "delay": type(value) in (Decimal, int),
+    }.get(kind, type(value) is int and 0 <= value < 2**64)
+    if not valid or (isinstance(value, Decimal) and not value.is_finite()):
+        raise ValueError(f"{path} must be {kind}.")
+    if type(value) is str:
         value.encode("utf-8")
         return value
     if writing:
         return value
-    return str(value).lower()
+    return decimal_text(value) if isinstance(value, Decimal) else str(value).lower()
+
+
+def index(schema):
+    return {k: {f["key"]: f for f in descriptors} for k, descriptors in schema.items()}
+
+
+def compact_text(value):
+    # Avoid a binary float round trip of decimal milliseconds in JSON.
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + compact_text(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(compact_text, value)) + "]"
+    return decimal_text(value) if isinstance(value, Decimal) else json.dumps(value, allow_nan=False)
 
 
 def document(text: object, key: str) -> str:
@@ -261,7 +181,7 @@ def document(text: object, key: str) -> str:
 
 
 def check_documents(value: object) -> None:
-    if not isinstance(value, dict) or value.keys() != SCHEMA.keys():
+    if not isinstance(value, dict) or value.keys() != set(DOCS):
         raise ValueError("Provide the scene, scenarios and invariants documents.")
 
 
@@ -289,11 +209,16 @@ def _json_budget(value: Any, remaining: int = MAX_NODES, depth: int = 1) -> int:
     return remaining
 
 
-def _load(text: str) -> Any:
+def load(text: str) -> Any:
     if text.lstrip().startswith("{"):
         try:
             # Keep integers exact. Bare NaN and Infinity are plain names in YAML.
-            value = json.loads(text, object_pairs_hook=_unique_mapping, parse_constant=str)
+            value = json.loads(
+                text,
+                object_pairs_hook=_unique_mapping,
+                parse_constant=str,
+                parse_float=Decimal,
+            )
         except json.JSONDecodeError:
             pass  # Flow-style YAML can start with the same opening brace.
         except RecursionError as error:
@@ -304,27 +229,27 @@ def _load(text: str) -> Any:
     return yaml.load(text, Loader=Loader)
 
 
-def parse(docs: dict[str, str]) -> dict[str, Any]:
+def parse(docs: dict[str, str], schema) -> dict[str, Any]:
     check_documents(docs)
     result = {}
     for key in DOCS:
         try:
-            source = _load(document(docs[key], key))
-            result[key] = convert(source, SCHEMA[key], key, writing=False)
+            source = load(document(docs[key], key))
+            result[key] = convert(source, index(schema), key, key, writing=False)
         except (yaml.YAMLError, TypeError, ValueError) as error:
             raise ValueError(f"{key}.yaml: {error}") from error
     return result
 
 
-def write(tree: dict[str, Any], compact: bool = False) -> dict[str, str]:
+def write(tree: dict[str, Any], schema, compact: bool = False) -> dict[str, str]:
     """Use YAML for exports and compact JSON for the simulator's temporary files."""
     check_documents(tree)
     result = {}
     for key in DOCS:
-        source = convert(tree[key], SCHEMA[key], key, writing=True)
+        source = convert(tree[key], index(schema), key, key, writing=True)
         if compact:
             _json_budget(source)
-            text = json.dumps(source, separators=(",", ":"), allow_nan=False)
+            text = compact_text(source)
         else:
             text = yaml.dump(source, Dumper=Dumper, sort_keys=False)
         result[key] = document(text, key)

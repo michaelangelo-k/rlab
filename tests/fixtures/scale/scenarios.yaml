@@ -1,13 +1,23 @@
 scenarios:
-  - name: sale
-    duration: 1s
-    workload:
-      - { journey: browse, rps: 24000, duration: 100ms }
-      - { journey: price, rps: 1000, start: 30ms }
-    journeys:
-      - entry: search.find
-        alias: browse
-        calls: [{target: catalog.read}]
-      - entry: checkout.price
-        alias: price
-        calls: [{target: catalog.read}]
+- name: sale
+  duration: 1s
+  workload:
+  - id: w0001
+    journey: browse
+    rps: 24000
+    duration: 100ms
+  - id: w0002
+    journey: price
+    rps: 1000
+    start: 30ms
+  journeys:
+  - entry: search.find
+    alias: browse
+    calls:
+    - id: c0001
+      target: catalog.read
+  - entry: checkout.price
+    alias: price
+    calls:
+    - id: c0001
+      target: catalog.read

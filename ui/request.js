@@ -27,7 +27,7 @@ const outcomes = new Set([
 
 function record(hop, event) {
   const { kind, tick_ms: tick } = event;
-  if (!Number.isSafeInteger(tick) || tick < 0 || hop.route !== event.target)
+  if (!Number.isFinite(tick) || tick < 0 || hop.route !== event.target)
     throw Error("Inconsistent operation evidence.");
   if (kind === "start" || kind === "retry") {
     if (hop.start !== null) throw Error("Duplicate operation start.");

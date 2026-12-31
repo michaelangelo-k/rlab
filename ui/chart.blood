@@ -9,11 +9,11 @@ pub struct Track {
 
 @derive(std.Json)
 pub struct Chart {
-    start: u64
-    end: u64
-    step: u64
-    tick: u64
-    pin: Option<u64>
+    start_ps: u64
+    end_ps: u64
+    step_ps: u64
+    tick_ps: u64
+    pin_ps: Option<u64>
     tracks: Vec<Track>
     tall: bool
 }
@@ -54,8 +54,8 @@ priv fn coordinate(offset:u64, span:u64) -> u64 {
     (offset.to_f64() / span.to_f64() * 100000.0 + 0.5).to_u64()
 }
 
-priv fn marker(t:u64, start:u64, span:u64) -> u64 {
-    (((t-start).to_f64() + 0.5) / span.to_f64() * 100000.0 + 0.5).to_u64()
+priv fn marker(t:u64, start_ps:u64, span:u64) -> u64 {
+    (((t-start_ps).to_f64() + 0.5) / span.to_f64() * 100000.0 + 0.5).to_u64()
 }
 
 priv fn percent(x:u64) -> str {
@@ -68,14 +68,14 @@ priv fn ordinate(v:f64, peak:f64) -> u64 {
     89000 - (v / peak * 78000.0 + 0.5).to_u64()
 }
 
-priv fn waveform(series: Vec<Option<Reading>>, step:u64, span:u64, peak:f64) -> str {
+priv fn waveform(series: Vec<Option<Reading>>, step_ps:u64, span:u64, peak:f64) -> str {
     let path = ""
     let connected = false
     let pos = 0u64
     for sample in series {
         if pos >= span { break }
         let left = if pos == 0 { "-1000" } else { "${coordinate(pos,span)}" }
-        pos += std.num.min(span-pos, step)
+        pos += std.num.min(span-pos, step_ps)
         let right = if pos == span { 101000u64 } else { coordinate(pos,span) }
         if sample is .Some(v) {
             let y = ordinate(v.value, peak)
@@ -92,16 +92,16 @@ priv fn waveform(series: Vec<Option<Reading>>, step:u64, span:u64, peak:f64) -> 
 }
 
 pub fn chart(c: Chart) -> str {
-    if c.end <= c.start || c.step == 0 { return empty("No interval selected.") }
-    if c.tick < c.start || c.tick >= c.end { return empty("Selected time is outside this interval.") }
+    if c.end_ps <= c.start_ps || c.step_ps == 0 { return empty("No interval selected.") }
+    if c.tick_ps < c.start_ps || c.tick_ps >= c.end_ps { return empty("Selected time is outside this interval.") }
     let h = "<div class='tracks'>"
-    let span = c.end - c.start
-    let cursor = marker(c.tick, c.start, span)
-    let at = (c.tick - c.start) / c.step
+    let span = c.end_ps - c.start_ps
+    let cursor = marker(c.tick_ps, c.start_ps, span)
+    let at = (c.tick_ps - c.start_ps) / c.step_ps
     if c.tall {
-        let start_ms = c.start + at * c.step
-        let end_ms = start_ms + std.num.min(c.end - start_ms, c.step)
-        h.push("<div class='interval'><b>Selected interval</b><span>${num(start_ms)}–${num(end_ms)} ms · end exclusive</span></div>")
+        let start_ps = c.start_ps + at * c.step_ps
+        let end_ps = start_ps + std.num.min(c.end_ps - start_ps, c.step_ps)
+        h.push("<div class='interval'><b>Selected interval</b><span>${show_ms(start_ps)}–${show_ms(end_ps)} ms · end exclusive</span></div>")
     }
     let grid = "M0 11000H100000M0 89000H100000"
     let axis = "<svg class='axis' width='100%' height='18'>"
@@ -111,15 +111,15 @@ pub fn chart(c: Chart) -> str {
         let x = coordinate(offset, span)
         let anchor = if j == 0 { "start" } else if j == divisions { "end" } else { "middle" }
         grid.push("M$x 0V100000")
-        axis.push("<text x='${percent(x)}' y='14' text-anchor='$anchor'>${num(c.start+offset)} ms</text>")
+        axis.push("<text x='${percent(x)}' y='14' text-anchor='$anchor'>${show_ms(c.start_ps+offset)} ms</text>")
     }
     axis.push("</svg>")
     let markers = ""
-    if c.pin is .Some(t) {
-        if t >= c.start && t < c.end {
-            let pin = marker(t, c.start, span)
+    if c.pin_ps is .Some(t) {
+        if t >= c.start_ps && t < c.end_ps {
+            let pin = marker(t, c.start_ps, span)
             let overlap = if pin == cursor { " coincident" } else { "" }
-            markers.push("<path class='pin-line$overlap' d='M$pin 0V100000'><title>Pinned at ${num(t)} ms</title></path>")
+            markers.push("<path class='pin-line$overlap' d='M$pin 0V100000'><title>Pinned at ${show_ms(t)} ms</title></path>")
         }
     }
     markers.push("<path class='cursor' d='M$cursor 0V100000'/>")
@@ -139,7 +139,7 @@ pub fn chart(c: Chart) -> str {
         }
         let max = if peak is .Some(p) { p.value } else { 0.0 }
         let current: Option<Reading> = if at < samples.len() { samples[at] } else { .None }
-        let signal = waveform(samples,c.step,span,max)
+        let signal = waveform(samples,c.step_ps,span,max)
         let height = if c.tall { " tall" } else { "" }
         let value = esc(number(current))
         let unit = esc(track.unit)
@@ -147,11 +147,11 @@ pub fn chart(c: Chart) -> str {
             unit=unit[0..unit.len()-1].clone()
         }
         let separators=""
-        if (c.tall && track.name=="count") || (!c.tall && i==1 && c.step>1) {
+        if (c.tall && track.name=="count") || (!c.tall && i==1 && c.step_ps>1000000000) {
             for j in 1..samples.len() {
                 if samples[j] is .Some(v) {
                     if v.value>0.0 {
-                        let x=coordinate(j*c.step,span)
+                        let x=coordinate(j*c.step_ps,span)
                         let y=ordinate(v.value,max)
                         separators.push("M$x ${y}V89000")
                     }
@@ -185,25 +185,25 @@ test "empty observation differs from measured zero" {
 }
 test "null and the largest adjacent session counts have distinct readouts" {
     let c = std.json.decode<Chart>("""
-        {"start":21,"end":25,"step":1,"tick":23,"pin":null,"tall":false,"tracks":[{"name":"Sessions","unit":"last","values":[0,null,18446744073709551614,18446744073709551615]}]}
+        {"start_ps":21,"end_ps":25,"step_ps":1,"tick_ps":23,"pin_ps":null,"tall":false,"tracks":[{"name":"Sessions","unit":"last","values":[0,null,18446744073709551614,18446744073709551615]}]}
         """)?
     let h = chart(c)
     assert h.contains("18,446,744,073,709,551,614")
     assert h.contains("18,446,744,073,709,551,615")
-    c.tick = 22
+    c.tick_ps = 22
     assert chart(c).contains("—")
-    c.tick = 21
+    c.tick_ps = 21
     assert !chart(c).contains("—")
 }
 
 test "adjacent ticks stay distinct near the end of virtual time" {
     let c = Chart {
-        start:std.u64.MAX-4, end:std.u64.MAX, step:3, tick:std.u64.MAX-1,
-        pin:.Some(std.u64.MAX-2), tracks:[Track {name:"count", unit:"sessions", values:[]}], tall:true
+        start_ps:std.u64.MAX-4, end_ps:std.u64.MAX, step_ps:3, tick_ps:std.u64.MAX-1,
+        pin_ps:.Some(std.u64.MAX-2), tracks:[Track {name:"count", unit:"sessions", values:[]}], tall:true
     }
     let h = chart(c)
-    assert h.contains("18,446,744,073,709,551,614–18,446,744,073,709,551,615 ms")
-    assert h.contains("Pinned at 18,446,744,073,709,551,613 ms")
-    c.pin = .Some(c.end)
+    assert h.contains("18,446,744,073.709551614–18,446,744,073.709551615 ms")
+    assert h.contains("Pinned at 18,446,744,073.709551613 ms")
+    c.pin_ps = .Some(c.end_ps)
     assert !chart(c).contains("Pinned at")
 }

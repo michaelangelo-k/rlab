@@ -1,8 +1,12 @@
 scenarios:
-  - name: morning
-    duration: 2500ms
-    workload:
-      - { journey: checkout.submit, rps: 4000 }
-    journeys:
-      - entry: checkout.submit
-        calls: [{target: orders.insert}]
+- name: morning
+  duration: 2500ms
+  workload:
+  - id: w0001
+    journey: checkout.submit
+    rps: 4000
+  journeys:
+  - entry: checkout.submit
+    calls:
+    - id: c0001
+      target: orders.insert

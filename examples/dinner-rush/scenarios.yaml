@@ -1,325 +1,707 @@
 scenarios:
-  - name: dinner
-    seed: 42
-    duration: 3m
-    workload:
-      - {journey: edge.home, rps: 200, deadline_ms: 450}
-      - {journey: edge.home, rps: 1800, start: 60s, duration: 45s, deadline_ms: 450}
-      - {journey: edge.quote, rps: 1000, deadline_ms: 380}
-      - {journey: courier_gateway.directions, rps: 1000, deadline_ms: 200}
-      - {journey: edge.menu, rps: 400, deadline_ms: 380}
-      - {journey: edge.cart, rps: 200, deadline_ms: 380}
-      - {journey: edge.track, rps: 500, deadline_ms: 380}
-      - {journey: merchant_gateway.inbox, rps: 100, deadline_ms: 380}
-      - {journey: edge.menu, rps: 3600, start: 60s, duration: 45s, deadline_ms: 380}
-      - {journey: edge.cart, rps: 1800, start: 60s, duration: 45s, deadline_ms: 380}
-      - {journey: edge.track, rps: 4500, start: 60s, duration: 45s, deadline_ms: 380}
-      - {journey: merchant_gateway.inbox, rps: 900, start: 60s, duration: 45s, deadline_ms: 380}
-    events:
-      - {at: 70s, duration: 30s, target: speed_db, extra_ms: 12}
-    journeys:
-
-      # Public reverse proxy, mobile gateway and shared identity
-      - entry: edge.home
-        calls: [{target: mobile.home}]
-      - entry: mobile.home
-        calls:
-          - {target: sessions.verify, id: auth}
-          - {target: discovery.feed, after: [auth]}
-      - entry: edge.quote
-        calls: [{target: mobile.quote}]
-      - entry: mobile.quote
-        calls:
-          - {target: sessions.verify, id: auth}
-          - {target: checkout.preview, after: [auth]}
-      - entry: edge.menu
-        calls: [{target: mobile.menu}]
-      - entry: mobile.menu
-        calls:
-          - {target: sessions.verify, id: auth}
-          - {target: menu.display, after: [auth]}
-      - entry: edge.cart
-        calls: [{target: mobile.cart}]
-      - entry: mobile.cart
-        calls:
-          - {target: sessions.verify, id: auth}
-          - {target: cart.update, after: [auth]}
-      - entry: edge.track
-        calls: [{target: mobile.track}]
-      - entry: mobile.track
-        calls:
-          - {target: sessions.verify, id: auth}
-          - {target: tracking.status, after: [auth]}
-      - entry: sessions.verify
-        calls: [{target: accounts_db.session}]
-      - entry: identity.account
-        calls: [{target: accounts_db.account}, {target: consent.flags}]
-      - entry: consent.flags
-        calls: [{target: accounts_db.consent}]
-      - entry: address_book.default
-        calls:
-          - {target: accounts_db.address, id: addr}
-          - {target: geocoder.locate, after: [addr]}
-      - entry: geocoder.locate
-        calls: [{target: regions_db.zone}]
-      - entry: market.resolve
-        calls: [{target: zones.lookup}]
-      - entry: zones.lookup
-        calls: [{target: regions_db.zone}]
-
-      # Find eligible stores and rank a shelf. These lookups are batched.
-      - entry: discovery.feed
-        calls:
-          - {target: identity.account, id: user}
-          - {target: address_book.default, id: pin}
-          - {target: market.resolve, id: area, after: [pin]}
-          - {target: shelf.nearby, after: [user, area]}
-      - entry: shelf.nearby
-        calls:
-          - {target: candidates.fetch, id: list}
-          - {target: ranker.score, id: rank, after: [list]}
-          - {target: sponsored.auction, id: ad, after: [list]}
-          - target: cards.build
-            count: 9
-            after: [rank, ad]
-      - entry: candidates.fetch
-        calls:
-          - {target: geo_index.cells, id: local}
-          - {target: availability.batch, after: [local]}
-          - {target: delivery_area.contains, after: [local]}
-      - entry: availability.batch
-        calls: [{target: hours.open}, {target: store_status.active}]
-      - entry: hours.open
-        calls: [{target: merchants_db.schedule}]
-      - entry: store_status.active
-        calls: [{target: merchants_db.status}]
-      - entry: delivery_area.contains
-        calls: [{target: regions_db.area}]
-      - entry: ranker.score
-        calls:
-          - {target: preferences.taste, id: taste}
-          - {target: order_history.recent, id: history}
-          - {target: features.batch, id: stores}
-          - {target: affinity.predict, id: model, after: [taste, history, stores]}
-          - {target: explore.diversify, after: [model]}
-      - entry: preferences.taste
-        calls: [{target: ranking_db.taste}]
-      - entry: order_history.recent
-        calls: [{target: orders_db.recent}]
-      - entry: features.batch
-        calls: [{target: ranking_db.attributes}]
-      - entry: sponsored.auction
-        calls:
-          - {target: campaigns.eligible, id: ads}
-          - {target: budget.check, after: [ads]}
-          - {target: relevance.match, after: [ads]}
-      - entry: campaigns.eligible
-        calls: [{target: ads_db.audience}]
-      - entry: budget.check
-        calls: [{target: ads_db.spend}]
-
-      # Each visible restaurant gets its own card and delivery estimate.
-      - entry: cards.build
-        calls:
-          - target: storefront.summary
-          - target: offers.best
-          - target: fee_preview.amount
-          - target: favorites.saved
-          - target: promise.preview
-      - entry: storefront.summary
-        calls:
-          - target: merchant.profile
-          - target: images.sign
-          - target: ratings.summary
-          - target: badges.list
-          - target: cuisine.labels
-      - entry: storefront.details
-        calls:
-          - target: merchant.profile
-          - target: images.sign
-          - target: ratings.summary
-          - target: reviews.recent
-          - target: availability.batch
-      - entry: merchant.profile
-        calls: [{target: merchants_db.store}]
-      - entry: ratings.summary
-        calls: [{target: reviews_db.aggregate}]
-      - entry: reviews.recent
-        calls: [{target: reviews_db.text}]
-      - entry: offers.best
-        calls:
-          - {target: membership.tier, id: tier}
-          - {target: coupons.applicable, after: [tier]}
-      - entry: membership.tier
-        calls: [{target: loyalty_db.membership}]
-      - entry: coupons.applicable
-        calls: [{target: offers_db.discounts}]
-      - entry: fee_preview.amount
-        calls: [{target: tariffs.lookup}]
-      - entry: tariffs.lookup
-        calls: [{target: pricing_db.tariff}]
-      - entry: favorites.saved
-        calls: [{target: loyalty_db.saved}]
-
-      # Store previews, firm quotes and courier directions share the maps proxy.
-      - entry: promise.preview
-        calls: [{target: prep.predict}, {target: supply.nearby}, {target: eta.estimate}]
-      - entry: prep.predict
-        calls: [{target: kitchen.backlog}]
-      - entry: kitchen.backlog
-        calls: [{target: kitchen_db.queue}]
-      - entry: supply.nearby
-        calls: [{target: fleet.count}]
-      - entry: fleet.count
-        calls: [{target: drivers_db.supply}]
-      - entry: eta.estimate
-        calls: [{target: weather.local}, {target: travel.minutes}]
-      - entry: travel.minutes
-        calls: [{target: maps_proxy.route}]
-      - entry: dispatch.guarantee
-        calls: [{target: maps_proxy.route}]
-      - entry: navigation.instructions
-        calls: [{target: maps_proxy.route}]
-      - entry: maps_proxy.route
-        calls: [{target: router.path}]
-      - entry: router.path
-        calls: [{target: road_graph.tiles}, {target: closures.incidents}, {target: road_cost.weights}]
-      - entry: closures.incidents
-        calls: [{target: roads_db.closed}]
-      - entry: road_cost.weights
-        calls: [{target: speeds.current}]
-      - entry: speeds.current
-        calls: [{target: speed_db.read}]
-
-      # Checkout prepares the final quote. It does not charge a card.
-      - entry: checkout.preview
-        calls:
-          - {target: basket.read, id: bag}
-          - {target: address_book.default, id: pin}
-          - target: payment_options.list
-          - {target: validation.check, id: valid, after: [bag]}
-          - {target: delivery.slot, id: promise, after: [pin, valid]}
-          - {target: pricing.final, after: [promise, valid]}
-      - entry: basket.read
-        calls: [{target: carts_db.load}]
-      - entry: basket.add
-        calls: [{target: carts_db.update}]
-      - entry: validation.check
-        calls:
-          - target: stock.batch
-          - target: modifiers.validate
-          - target: restrictions.apply
-          - target: availability.batch
-      - entry: stock.batch
-        calls: [{target: menu_db.stock}]
-      - entry: modifiers.validate
-        calls: [{target: menu_db.modifiers}]
-      - entry: delivery.slot
-        calls:
-          - target: supply.nearby
-          - target: slots.available
-          - target: prep.predict
-          - target: dispatch.guarantee
-      - entry: slots.available
-        calls: [{target: slots_db.slots}]
-      - entry: pricing.final
-        calls:
-          - {target: subtotal.items, id: sub}
-          - {target: discounts.apply, id: deal, after: [sub]}
-          - {target: fees.final, id: fee}
-          - {target: tax.total, after: [fee, deal]}
-      - entry: subtotal.items
-        calls: [{target: catalog.prices}]
-      - entry: discounts.apply
-        calls: [{target: credits.balance}, {target: offers.best}]
-      - entry: credits.balance
-        calls: [{target: loyalty_db.credit}]
-      - entry: tax.total
-        calls:
-          - {target: jurisdiction.resolve, id: area}
-          - {target: pricing_db.tax, after: [area]}
-      - entry: jurisdiction.resolve
-        calls: [{target: zones.lookup}]
-      - entry: fees.final
-        calls: [{target: tariffs.lookup}, {target: membership.tier}]
-      - entry: payment_options.list
-        calls: [{target: wallet.instruments}, {target: risk.screen}]
-      - entry: wallet.instruments
-        calls: [{target: wallet_db.tokens}]
-      - entry: risk.screen
-        calls: [{target: device.trusted}, {target: identity.account}]
-      - entry: device.trusted
-        calls: [{target: accounts_db.device}]
-
-      # Menu views and basket edits also use the catalog.
-      - entry: menu.display
-        calls:
-          - target: storefront.details
-          - {target: catalog.sections, id: list}
-          - {target: dietary.labels, after: [list]}
-          - {target: upsell.pairs, after: [list]}
-          - target: offers.best
-      - entry: catalog.sections
-        calls: [{target: items.details}, {target: images.sign}, {target: stock.batch}]
-      - entry: catalog.prices
-        calls: [{target: menu_db.price}]
-      - entry: items.details
-        calls: [{target: menu_db.details}]
-      - entry: dietary.labels
-        calls: [{target: allergens.list}, {target: nutrition.facts}]
-      - entry: allergens.list
-        calls: [{target: diet_db.allergens}]
-      - entry: nutrition.facts
-        calls: [{target: diet_db.nutrition}]
-      - entry: cart.update
-        calls:
-          - {target: limits.check, id: limits}
-          - {target: stock.batch, id: stock}
-          - {target: modifiers.validate, id: mods}
-          - {target: substitutes.choices, after: [stock]}
-          - {target: basket.add, after: [limits, stock, mods]}
-
-      # Tracking, courier navigation and the restaurant order screen
-      - entry: tracking.status
-        calls:
-          - {target: orders.state, id: order}
-          - {target: assignment.courier, id: driver, after: [order]}
-          - {target: locations.latest, after: [driver]}
-          - {target: progress.stage, after: [order]}
-      - entry: orders.state
-        calls: [{target: orders_db.state}]
-      - entry: orders.pending
-        calls: [{target: orders_db.inbox}]
-      - entry: assignment.courier
-        calls: [{target: dispatch_db.assignment}]
-      - entry: locations.latest
-        calls: [{target: drivers_db.position}]
-      - entry: progress.stage
-        calls: [{target: handoff.pickup}]
-      - entry: handoff.pickup
-        calls: [{target: kitchen_db.pickup}]
-      - entry: courier_gateway.directions
-        calls:
-          - {target: driver_session.verify, id: driver}
-          - {target: itinerary.stops, id: stops, after: [driver]}
-          - {target: locations.latest, id: pin, after: [driver]}
-          - {target: navigation.instructions, after: [stops, pin]}
-      - entry: driver_session.verify
-        calls: [{target: drivers_db.driver}]
-      - entry: itinerary.stops
-        calls: [{target: dispatch_db.stops}, {target: dropoff.entrance}]
-      - entry: dropoff.entrance
-        calls: [{target: geocoder.locate}]
-      - entry: merchant_gateway.inbox
-        calls:
-          - {target: staff.authorize, id: auth}
-          - {target: tickets.open, after: [auth]}
-      - entry: staff.authorize
-        calls: [{target: identity.account}]
-      - entry: tickets.open
-        calls:
-          - {target: orders.pending, id: list}
-          - target: kitchen.backlog
-          - {target: station.group, after: [list]}
-      - entry: station.group
-        calls: [{target: kitchen_db.stations}]
+- name: dinner
+  duration: 3m
+  workload:
+  - id: w0001
+    journey: edge.home
+    rps: 200
+    timeout_ms: 450
+  - id: w0002
+    journey: edge.home
+    rps: 1800
+    start: 60s
+    duration: 45s
+    timeout_ms: 450
+  - id: w0003
+    journey: edge.quote
+    rps: 1000
+    timeout_ms: 380
+  - id: w0004
+    journey: courier_gateway.directions
+    rps: 1000
+    timeout_ms: 200
+  - id: w0005
+    journey: edge.menu
+    rps: 400
+    timeout_ms: 380
+  - id: w0006
+    journey: edge.cart
+    rps: 200
+    timeout_ms: 380
+  - id: w0007
+    journey: edge.track
+    rps: 500
+    timeout_ms: 380
+  - id: w0008
+    journey: merchant_gateway.inbox
+    rps: 100
+    timeout_ms: 380
+  - id: w0009
+    journey: edge.menu
+    rps: 3600
+    start: 60s
+    duration: 45s
+    timeout_ms: 380
+  - id: w0010
+    journey: edge.cart
+    rps: 1800
+    start: 60s
+    duration: 45s
+    timeout_ms: 380
+  - id: w0011
+    journey: edge.track
+    rps: 4500
+    start: 60s
+    duration: 45s
+    timeout_ms: 380
+  - id: w0012
+    journey: merchant_gateway.inbox
+    rps: 900
+    start: 60s
+    duration: 45s
+    timeout_ms: 380
+  events:
+  - at: 70s
+    duration: 30s
+    target: speed_db
+    extra_ms: 12
+  journeys:
+  - entry: edge.home
+    calls:
+    - id: c0001
+      target: mobile.home
+  - entry: mobile.home
+    calls:
+    - target: sessions.verify
+      id: auth
+    - id: c0002
+      target: discovery.feed
+      after:
+      - auth
+  - entry: edge.quote
+    calls:
+    - id: c0001
+      target: mobile.quote
+  - entry: mobile.quote
+    calls:
+    - target: sessions.verify
+      id: auth
+    - id: c0002
+      target: checkout.preview
+      after:
+      - auth
+  - entry: edge.menu
+    calls:
+    - id: c0001
+      target: mobile.menu
+  - entry: mobile.menu
+    calls:
+    - target: sessions.verify
+      id: auth
+    - id: c0002
+      target: menu.display
+      after:
+      - auth
+  - entry: edge.cart
+    calls:
+    - id: c0001
+      target: mobile.cart
+  - entry: mobile.cart
+    calls:
+    - target: sessions.verify
+      id: auth
+    - id: c0002
+      target: cart.update
+      after:
+      - auth
+  - entry: edge.track
+    calls:
+    - id: c0001
+      target: mobile.track
+  - entry: mobile.track
+    calls:
+    - target: sessions.verify
+      id: auth
+    - id: c0002
+      target: tracking.status
+      after:
+      - auth
+  - entry: sessions.verify
+    calls:
+    - id: c0001
+      target: accounts_db.session
+  - entry: identity.account
+    calls:
+    - id: c0001
+      target: accounts_db.account
+    - id: c0002
+      target: consent.flags
+  - entry: consent.flags
+    calls:
+    - id: c0001
+      target: accounts_db.consent
+  - entry: address_book.default
+    calls:
+    - target: accounts_db.address
+      id: addr
+    - id: c0002
+      target: geocoder.locate
+      after:
+      - addr
+  - entry: geocoder.locate
+    calls:
+    - id: c0001
+      target: regions_db.zone
+  - entry: market.resolve
+    calls:
+    - id: c0001
+      target: zones.lookup
+  - entry: zones.lookup
+    calls:
+    - id: c0001
+      target: regions_db.zone
+  - entry: discovery.feed
+    calls:
+    - target: identity.account
+      id: user
+    - target: address_book.default
+      id: pin
+    - target: market.resolve
+      id: area
+      after:
+      - pin
+    - id: c0004
+      target: shelf.nearby
+      after:
+      - user
+      - area
+  - entry: shelf.nearby
+    calls:
+    - target: candidates.fetch
+      id: list
+    - target: ranker.score
+      id: rank
+      after:
+      - list
+    - target: sponsored.auction
+      id: ad
+      after:
+      - list
+    - id: c0004
+      target: cards.build
+      count: 9
+      after:
+      - rank
+      - ad
+  - entry: candidates.fetch
+    calls:
+    - target: geo_index.cells
+      id: local
+    - id: c0002
+      target: availability.batch
+      after:
+      - local
+    - id: c0003
+      target: delivery_area.contains
+      after:
+      - local
+  - entry: availability.batch
+    calls:
+    - id: c0001
+      target: hours.open
+    - id: c0002
+      target: store_status.active
+  - entry: hours.open
+    calls:
+    - id: c0001
+      target: merchants_db.schedule
+  - entry: store_status.active
+    calls:
+    - id: c0001
+      target: merchants_db.status
+  - entry: delivery_area.contains
+    calls:
+    - id: c0001
+      target: regions_db.area
+  - entry: ranker.score
+    calls:
+    - target: preferences.taste
+      id: taste
+    - target: order_history.recent
+      id: history
+    - target: features.batch
+      id: stores
+    - target: affinity.predict
+      id: model
+      after:
+      - taste
+      - history
+      - stores
+    - id: c0005
+      target: explore.diversify
+      after:
+      - model
+  - entry: preferences.taste
+    calls:
+    - id: c0001
+      target: ranking_db.taste
+  - entry: order_history.recent
+    calls:
+    - id: c0001
+      target: orders_db.recent
+  - entry: features.batch
+    calls:
+    - id: c0001
+      target: ranking_db.attributes
+  - entry: sponsored.auction
+    calls:
+    - target: campaigns.eligible
+      id: ads
+    - id: c0002
+      target: budget.check
+      after:
+      - ads
+    - id: c0003
+      target: relevance.match
+      after:
+      - ads
+  - entry: campaigns.eligible
+    calls:
+    - id: c0001
+      target: ads_db.audience
+  - entry: budget.check
+    calls:
+    - id: c0001
+      target: ads_db.spend
+  - entry: cards.build
+    calls:
+    - id: c0001
+      target: storefront.summary
+    - id: c0002
+      target: offers.best
+    - id: c0003
+      target: fee_preview.amount
+    - id: c0004
+      target: favorites.saved
+    - id: c0005
+      target: promise.preview
+  - entry: storefront.summary
+    calls:
+    - id: c0001
+      target: merchant.profile
+    - id: c0002
+      target: images.sign
+    - id: c0003
+      target: ratings.summary
+    - id: c0004
+      target: badges.list
+    - id: c0005
+      target: cuisine.labels
+  - entry: storefront.details
+    calls:
+    - id: c0001
+      target: merchant.profile
+    - id: c0002
+      target: images.sign
+    - id: c0003
+      target: ratings.summary
+    - id: c0004
+      target: reviews.recent
+    - id: c0005
+      target: availability.batch
+  - entry: merchant.profile
+    calls:
+    - id: c0001
+      target: merchants_db.store
+  - entry: ratings.summary
+    calls:
+    - id: c0001
+      target: reviews_db.aggregate
+  - entry: reviews.recent
+    calls:
+    - id: c0001
+      target: reviews_db.text
+  - entry: offers.best
+    calls:
+    - target: membership.tier
+      id: tier
+    - id: c0002
+      target: coupons.applicable
+      after:
+      - tier
+  - entry: membership.tier
+    calls:
+    - id: c0001
+      target: loyalty_db.membership
+  - entry: coupons.applicable
+    calls:
+    - id: c0001
+      target: offers_db.discounts
+  - entry: fee_preview.amount
+    calls:
+    - id: c0001
+      target: tariffs.lookup
+  - entry: tariffs.lookup
+    calls:
+    - id: c0001
+      target: pricing_db.tariff
+  - entry: favorites.saved
+    calls:
+    - id: c0001
+      target: loyalty_db.saved
+  - entry: promise.preview
+    calls:
+    - id: c0001
+      target: prep.predict
+    - id: c0002
+      target: supply.nearby
+    - id: c0003
+      target: eta.estimate
+  - entry: prep.predict
+    calls:
+    - id: c0001
+      target: kitchen.backlog
+  - entry: kitchen.backlog
+    calls:
+    - id: c0001
+      target: kitchen_db.queue
+  - entry: supply.nearby
+    calls:
+    - id: c0001
+      target: fleet.count
+  - entry: fleet.count
+    calls:
+    - id: c0001
+      target: drivers_db.supply
+  - entry: eta.estimate
+    calls:
+    - id: c0001
+      target: weather.local
+    - id: c0002
+      target: travel.minutes
+  - entry: travel.minutes
+    calls:
+    - id: c0001
+      target: maps_proxy.route
+  - entry: dispatch.guarantee
+    calls:
+    - id: c0001
+      target: maps_proxy.route
+  - entry: navigation.instructions
+    calls:
+    - id: c0001
+      target: maps_proxy.route
+  - entry: maps_proxy.route
+    calls:
+    - id: c0001
+      target: router.path
+  - entry: router.path
+    calls:
+    - id: c0001
+      target: road_graph.tiles
+    - id: c0002
+      target: closures.incidents
+    - id: c0003
+      target: road_cost.weights
+  - entry: closures.incidents
+    calls:
+    - id: c0001
+      target: roads_db.closed
+  - entry: road_cost.weights
+    calls:
+    - id: c0001
+      target: speeds.current
+  - entry: speeds.current
+    calls:
+    - id: c0001
+      target: speed_db.read
+  - entry: checkout.preview
+    calls:
+    - target: basket.read
+      id: bag
+    - target: address_book.default
+      id: pin
+    - id: c0003
+      target: payment_options.list
+    - target: validation.check
+      id: valid
+      after:
+      - bag
+    - target: delivery.slot
+      id: promise
+      after:
+      - pin
+      - valid
+    - id: c0006
+      target: pricing.final
+      after:
+      - promise
+      - valid
+  - entry: basket.read
+    calls:
+    - id: c0001
+      target: carts_db.load
+  - entry: basket.add
+    calls:
+    - id: c0001
+      target: carts_db.update
+  - entry: validation.check
+    calls:
+    - id: c0001
+      target: stock.batch
+    - id: c0002
+      target: modifiers.validate
+    - id: c0003
+      target: restrictions.apply
+    - id: c0004
+      target: availability.batch
+  - entry: stock.batch
+    calls:
+    - id: c0001
+      target: menu_db.stock
+  - entry: modifiers.validate
+    calls:
+    - id: c0001
+      target: menu_db.modifiers
+  - entry: delivery.slot
+    calls:
+    - id: c0001
+      target: supply.nearby
+    - id: c0002
+      target: slots.available
+    - id: c0003
+      target: prep.predict
+    - id: c0004
+      target: dispatch.guarantee
+  - entry: slots.available
+    calls:
+    - id: c0001
+      target: slots_db.slots
+  - entry: pricing.final
+    calls:
+    - target: subtotal.items
+      id: sub
+    - target: discounts.apply
+      id: deal
+      after:
+      - sub
+    - target: fees.final
+      id: fee
+    - id: c0004
+      target: tax.total
+      after:
+      - fee
+      - deal
+  - entry: subtotal.items
+    calls:
+    - id: c0001
+      target: catalog.prices
+  - entry: discounts.apply
+    calls:
+    - id: c0001
+      target: credits.balance
+    - id: c0002
+      target: offers.best
+  - entry: credits.balance
+    calls:
+    - id: c0001
+      target: loyalty_db.credit
+  - entry: tax.total
+    calls:
+    - target: jurisdiction.resolve
+      id: area
+    - id: c0002
+      target: pricing_db.tax
+      after:
+      - area
+  - entry: jurisdiction.resolve
+    calls:
+    - id: c0001
+      target: zones.lookup
+  - entry: fees.final
+    calls:
+    - id: c0001
+      target: tariffs.lookup
+    - id: c0002
+      target: membership.tier
+  - entry: payment_options.list
+    calls:
+    - id: c0001
+      target: wallet.instruments
+    - id: c0002
+      target: risk.screen
+  - entry: wallet.instruments
+    calls:
+    - id: c0001
+      target: wallet_db.tokens
+  - entry: risk.screen
+    calls:
+    - id: c0001
+      target: device.trusted
+    - id: c0002
+      target: identity.account
+  - entry: device.trusted
+    calls:
+    - id: c0001
+      target: accounts_db.device
+  - entry: menu.display
+    calls:
+    - id: c0001
+      target: storefront.details
+    - target: catalog.sections
+      id: list
+    - id: c0003
+      target: dietary.labels
+      after:
+      - list
+    - id: c0004
+      target: upsell.pairs
+      after:
+      - list
+    - id: c0005
+      target: offers.best
+  - entry: catalog.sections
+    calls:
+    - id: c0001
+      target: items.details
+    - id: c0002
+      target: images.sign
+    - id: c0003
+      target: stock.batch
+  - entry: catalog.prices
+    calls:
+    - id: c0001
+      target: menu_db.price
+  - entry: items.details
+    calls:
+    - id: c0001
+      target: menu_db.details
+  - entry: dietary.labels
+    calls:
+    - id: c0001
+      target: allergens.list
+    - id: c0002
+      target: nutrition.facts
+  - entry: allergens.list
+    calls:
+    - id: c0001
+      target: diet_db.allergens
+  - entry: nutrition.facts
+    calls:
+    - id: c0001
+      target: diet_db.nutrition
+  - entry: cart.update
+    calls:
+    - target: limits.check
+      id: limits
+    - target: stock.batch
+      id: stock
+    - target: modifiers.validate
+      id: mods
+    - id: c0004
+      target: substitutes.choices
+      after:
+      - stock
+    - id: c0005
+      target: basket.add
+      after:
+      - limits
+      - stock
+      - mods
+  - entry: tracking.status
+    calls:
+    - target: orders.state
+      id: order
+    - target: assignment.courier
+      id: driver
+      after:
+      - order
+    - id: c0003
+      target: locations.latest
+      after:
+      - driver
+    - id: c0004
+      target: progress.stage
+      after:
+      - order
+  - entry: orders.state
+    calls:
+    - id: c0001
+      target: orders_db.state
+  - entry: orders.pending
+    calls:
+    - id: c0001
+      target: orders_db.inbox
+  - entry: assignment.courier
+    calls:
+    - id: c0001
+      target: dispatch_db.assignment
+  - entry: locations.latest
+    calls:
+    - id: c0001
+      target: drivers_db.position
+  - entry: progress.stage
+    calls:
+    - id: c0001
+      target: handoff.pickup
+  - entry: handoff.pickup
+    calls:
+    - id: c0001
+      target: kitchen_db.pickup
+  - entry: courier_gateway.directions
+    calls:
+    - target: driver_session.verify
+      id: driver
+    - target: itinerary.stops
+      id: stops
+      after:
+      - driver
+    - target: locations.latest
+      id: pin
+      after:
+      - driver
+    - id: c0004
+      target: navigation.instructions
+      after:
+      - stops
+      - pin
+  - entry: driver_session.verify
+    calls:
+    - id: c0001
+      target: drivers_db.driver
+  - entry: itinerary.stops
+    calls:
+    - id: c0001
+      target: dispatch_db.stops
+    - id: c0002
+      target: dropoff.entrance
+  - entry: dropoff.entrance
+    calls:
+    - id: c0001
+      target: geocoder.locate
+  - entry: merchant_gateway.inbox
+    calls:
+    - target: staff.authorize
+      id: auth
+    - id: c0002
+      target: tickets.open
+      after:
+      - auth
+  - entry: staff.authorize
+    calls:
+    - id: c0001
+      target: identity.account
+  - entry: tickets.open
+    calls:
+    - target: orders.pending
+      id: list
+    - id: c0002
+      target: kitchen.backlog
+    - id: c0003
+      target: station.group
+      after:
+      - list
+  - entry: station.group
+    calls:
+    - id: c0001
+      target: kitchen_db.stations

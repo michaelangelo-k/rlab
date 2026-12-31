@@ -1,31 +1,31 @@
 invariants:
-  - name: homepage_slo
-    target: home.page
-    metric: latency
-    percentile: 99
-    window: 10s
-    max: 100ms
-  - name: offers_slo
-    target: offers.get
-    metric: latency
-    percentile: 99
-    window: 10s
-    max: 100ms
-  - name: stock_slo
-    target: stock.get
-    metric: latency
-    percentile: 99
-    window: 10s
-    max: 100ms
-  - name: reviews_slo
-    target: reviews.get
-    metric: latency
-    percentile: 99
-    window: 10s
-    max: 100ms
-  - name: profile_slo
-    target: profile.get
-    metric: latency
-    percentile: 99
-    window: 10s
-    max: 100ms
+- name: homepage_slo
+  target: home.page
+  metric: latency
+  percentile: 99
+  window: 10s
+  max: 100ms
+- name: offers_slo
+  target: offers.get
+  metric: latency
+  percentile: 99
+  window: 10s
+  max: 100ms
+- name: stock_slo
+  target: stock.get
+  metric: latency
+  percentile: 99
+  window: 10s
+  max: 100ms
+- name: reviews_slo
+  target: reviews.get
+  metric: latency
+  percentile: 99
+  window: 10s
+  max: 100ms
+- name: profile_slo
+  target: profile.get
+  metric: latency
+  percentile: 99
+  window: 10s
+  max: 100ms

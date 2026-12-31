@@ -3,36 +3,36 @@ use support::invoke;
 
 const SCENE: &str = "
 actors:
-  - type: service
+  - id: batch
     name: batch
     workers: 4
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 0}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 3, p100: 3}}]
     connections:
       - target: data
         protocol: postgres_simple
         timeout_ms: 20
         pool: {size: 4}
-  - type: service
+  - id: web
     name: web
     workers: 4
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 0}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 3, p100: 3}}]
     connections:
       - target: data
         protocol: postgres_simple
         timeout_ms: 20
         pool: {size: 8}
-  - type: postgres
+  - id: data
     name: data
     workers: 4
     max_connections: 2
-    operations: [{operation_name: read, protocol: postgres_simple, local_work_ms: 3}]";
+    operations: [{id: read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 3, p100: 3}}]";
 
 const WEB: &str = "
 scenarios:
   - name: demo
     duration: 10ms
-    workload: [{journey: web.get, rps: 1000, duration: 1ms}]
-    journeys: [{entry: web.get, calls: [{target: data.read}]}]";
+    workload: [{id: w0001, journey: web.get, rps: 1000, duration: 1ms}]
+    journeys: [{entry: web.get, calls: [{id: c0001, target: data.read}]}]";
 
 const EMPTY: &str = "invariants: []";
 
@@ -76,7 +76,7 @@ fn unused_pool_can_consume_all_database_connections_before_the_first_request() {
 }
 
 #[test]
-fn idle_eviction_releases_capacity_at_the_exact_tick_other_pools_need_it() {
+fn idle_eviction_releases_capacity_at_the_exact_instant_other_pools_need_it() {
     // At 0 ms the batch takes both sessions. Queries return at 3 ms.
     // The web request at 5 ms finds two idle sessions unless one has expired.
     let traffic = "
@@ -84,11 +84,11 @@ scenarios:
   - name: demo
     duration: 10ms
     workload:
-      - {journey: batch.get, rps: 2000, duration: 1ms}
-      - {journey: web.get, rps: 1000, start: 5ms, duration: 1ms}
+      - {id: w0001, journey: batch.get, rps: 2000, duration: 1ms}
+      - {id: w0002, journey: web.get, rps: 1000, start: 5ms, duration: 1ms}
     journeys:
-      - {entry: batch.get, calls: [{target: data.read}]}
-      - {entry: web.get, calls: [{target: data.read}]}";
+      - {entry: batch.get, calls: [{id: c0001, target: data.read}]}
+      - {entry: web.get, calls: [{id: c0001, target: data.read}]}";
     for (idle, failures) in [(2, 0), (3, 1)] {
         let scene = batch(&format!("min_size: 1, idle_timeout_ms: {idle}"));
         let r = invoke(&scene, traffic, EMPTY, &["run"], 1); // occupancy reached 2/2
@@ -128,11 +128,19 @@ scenarios:
   - name: demo
     duration: 10ms
     workload:
-      - {journey: batch.get, rps: 1000, duration: 1ms}
-      - {journey: batch.get, rps: 1000, start: 4ms, duration: 1ms}
-    journeys: [{entry: batch.get, calls: [{target: data.read}]}]";
+      - {id: w0001, journey: batch.get, rps: 1000, duration: 1ms}
+      - {id: w0002, journey: batch.get, rps: 1000, start: 4ms, duration: 1ms}
+    journeys: [{entry: batch.get, calls: [{id: c0001, target: data.read}]}]";
     let scene = batch("max_lifetime_ms: 5").replace("max_connections: 2", "max_connections: 12");
-    let r = invoke(&scene, traffic, EMPTY, &["run"], 0);
+    // The selected steady run has two calls. A random run can have none.
+    let r = invoke(&scene, traffic, EMPTY, &["run"], 3);
+    assert_eq!(r["requests"], 2);
+    assert!(
+        r["insufficient"][0]
+            .as_str()
+            .unwrap()
+            .contains("no requests")
+    );
     assert_eq!(r["failed_requests"], 0);
     let at_age = actors(&scene, traffic, "5ms");
     assert_eq!(at_age["data-0"]["busy"], 1);

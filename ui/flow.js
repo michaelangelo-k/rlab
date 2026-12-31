@@ -21,6 +21,7 @@ function description(r, i) {
   );
 }
 function poolDescription(r, i) {
+  if (r.pools) return r.pools.map((p) => p.protocol + " · " + poolDescription(p, i)).join("\n");
   return (
     fmt(r.grants[i]) +
     " lease grants · " +
@@ -169,11 +170,13 @@ export function flows(page, cubic) {
         const at = cubic(line, 0.45);
         note(
           at,
-          fmt(e.busy[i]) +
-            "/" +
-            fmt(e.limit) +
-            " leases" +
-            (e.waiting[i] ? " · " + fmt(e.waiting[i]) + " waiting" : ""),
+          e.pools
+            ? poolDescription(e, i)
+            : fmt(e.busy[i]) +
+                "/" +
+                fmt(e.limit) +
+                " leases" +
+                (e.waiting[i] ? " · " + fmt(e.waiting[i]) + " waiting" : ""),
           "#802aa0",
         );
       }

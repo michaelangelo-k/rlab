@@ -1,12 +1,13 @@
 //! Application entry points. Both front doors dispatch here. Paths are local
 //! to the rlab process. An object in place of an input path is an inline file.
 use crate::{
+    calibration::Scope,
     capability::CATALOG,
     experiment, input,
     invariant::{self, Rules},
     observation::Observer,
     presentation, query,
-    recording::{self, Inputs, Mode, Reader, Writer},
+    recording::{self, Inputs, Reader, Writer},
     world,
 };
 use serde::de::DeserializeOwned;
@@ -15,7 +16,7 @@ use std::{
     io::Read,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use world::fanout::{self, Executor};
+use world::fanout;
 
 #[derive(Default)]
 pub struct Control {
@@ -31,7 +32,7 @@ impl Control {
         if self.cancel.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        self.tick_ms.store(t, Ordering::Relaxed);
+        self.tick_ms.store(t / input::MS, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -41,6 +42,51 @@ pub struct Reply {
 }
 fn ok(data: Value) -> Result<Reply, String> {
     Ok(Reply { code: 0, data })
+}
+pub(crate) fn recording_scope(r: &Reader) -> Result<Option<Scope>, String> {
+    // Only partial recordings require looking up the selected run in the
+    // full study. A route without any configured traffic can lack a fit.
+    let s = r.scenario();
+    if s.timing
+        .as_ref()
+        .is_some_and(|fit| s.workload.iter().any(|w| !fit.covers(w.entry)))
+    {
+        let report = r.report()?;
+        let scope = report.calibration.as_ref().and_then(|e| e.scope(&r.model));
+        if scope.is_none() {
+            return Err("missing traffic scope for a partial recording".into());
+        }
+        return Ok(scope);
+    }
+    Ok(None)
+}
+
+pub(crate) fn scoped(mut value: Value, scope: Option<Scope>) -> Value {
+    if let Some(scope) = scope {
+        if let Some(routes) = value.get_mut("routes") {
+            for name in &scope.omitted_names {
+                if let Some(row) = routes.get_mut(name) {
+                    row["omitted"] = json!(true);
+                }
+            }
+        }
+        value["scope"] = json!(scope);
+    }
+    value
+}
+
+fn final_report(report: &world::Report, model: &input::Model) -> Value {
+    scoped(
+        json!(report),
+        report.calibration.as_ref().and_then(|e| e.scope(model)),
+    )
+}
+
+fn snapshot(mut report: world::Report, model: &input::Model, scope: Option<Scope>) -> Value {
+    if let Some(scope) = &scope {
+        scope.qualify_snapshot(model, &mut report);
+    }
+    scoped(json!(report), scope)
 }
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| e.to_string())
@@ -84,9 +130,161 @@ fn document(v: &mut Value, key: &str) -> Result<String, String> {
 pub struct Session {
     opened: Option<Reader>,
 }
+/// Only the wire projection uses display units. Checkpoints, fits and the
+/// comparison loop keep the original integer timestamps.
+pub fn display_time(t: u64) -> Value {
+    display_duration(u128::from(t))
+}
+fn display_duration(t: u128) -> Value {
+    let unit = u128::from(input::MS);
+    if t.is_multiple_of(unit) {
+        return json!(t / unit);
+    }
+    Value::Number(input::ms(t).parse().expect("decimal timestamp"))
+}
+// Only schema fields carry units. Never rewrite a user-supplied label.
+fn clock_field(key: &str) -> bool {
+    matches!(
+        key,
+        "acquire_timeout_ps"
+            | "at_capacity_ps"
+            | "budget_before_ps"
+            | "bucket_ps"
+            | "burst_gap_ps"
+            | "caller_done_ps"
+            | "cancel_at_ps"
+            | "cancel_ps"
+            | "checkpoint_ps"
+            | "delay_ps"
+            | "detached_ps"
+            | "dns_ttl_ps"
+            | "dns_until_ps"
+            | "duration_ps"
+            | "elapsed_ps"
+            | "end_ps"
+            | "expires_at_ps"
+            | "extra_ps"
+            | "first_at_capacity_ps"
+            | "first_peak_ps"
+            | "first_ps"
+            | "first_touch_ps"
+            | "floor_ps"
+            | "from_ps"
+            | "idle_timeout_ps"
+            | "initial_delay_ps"
+            | "last_ps"
+            | "latency_ps"
+            | "max_delay_ps"
+            | "max_lifetime_ps"
+            | "maximum_hold_ps"
+            | "measured_ps"
+            | "network_ps"
+            | "occupancy_ps"
+            | "operation_ps"
+            | "p99_ps"
+            | "receiver_expires_at_ps"
+            | "required_floor_ps"
+            | "start_ps"
+            | "tick_ps"
+            | "timeout_ps"
+            | "to_ps"
+            | "upper_ps"
+            | "window_end_ps"
+            | "window_ps"
+    )
+}
+fn project_time(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(project_time),
+        Value::Object(map) => {
+            let mut replace = vec![];
+            for (k, v) in map.iter_mut() {
+                if clock_field(k)
+                    && let Some(name) = k.strip_suffix("_ps")
+                    && (v.is_number()
+                        || v.is_null()
+                        || (k == "p99_ps" && v.get("before").is_some()))
+                {
+                    fn convert(t: &mut Value) {
+                        if let Value::Number(n) = t
+                            && let Some(ps) = n.as_u128()
+                        {
+                            *t = display_duration(ps);
+                        } else if let Some(ps) = t.as_f64() {
+                            *t = json!(ps / input::MS as f64);
+                        }
+                    }
+                    if let Some(o) = v.as_object_mut() {
+                        o.values_mut().for_each(convert)
+                    } else {
+                        convert(v);
+                    }
+                    replace.push((k.clone(), format!("{name}_ms")));
+                } else if !matches!(
+                    k.as_str(),
+                    "peak_connections"
+                        | "pinned"
+                        | "blocked_calls"
+                        | "idle_by_replica"
+                        | "outstanding_by_replica"
+                        | "reasons"
+                        | "replicas"
+                        | "counts"
+                        | "unknown_runs"
+                        | "by_invariant"
+                        | "histogram"
+                ) || !v
+                    .as_object()
+                    .is_some_and(|o| o.values().all(|v| v.is_number() || v.is_string()))
+                {
+                    project_time(v);
+                }
+            }
+            for (old, new) in replace {
+                let t = map.remove(&old).unwrap();
+                map.insert(new, t);
+            }
+        }
+        _ => {}
+    }
+}
+fn time(p: &mut Value, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = take::<Value>(p, key)? else {
+        return Ok(None);
+    };
+    let ps = match value {
+        Value::Number(n) => input::timing::decimal(&n.to_string(), input::MS),
+        Value::String(t) => input::duration_ps(&t),
+        _ => Err("expected a duration".into()),
+    }
+    .map_err(|e| format!("{key}: {e}"))?;
+    Ok(Some(ps))
+}
+fn filter(mut p: Value) -> Result<Value, String> {
+    for prefix in ["from", "to", "bucket"] {
+        let ps = format!("{prefix}_ps");
+        if p.get(&ps).is_some() {
+            return Err(format!("unknown option {ps}"));
+        }
+        if let Some(t) = time(&mut p, &format!("{prefix}_ms"))? {
+            p[ps] = json!(t);
+        }
+    }
+    Ok(p)
+}
+
 impl Session {
-    pub fn execute(&mut self, method: &str, mut p: Value, c: &Control) -> Result<Reply, String> {
+    pub fn execute(&mut self, method: &str, p: Value, c: &Control) -> Result<Reply, String> {
+        let mut result = self.raw(method, p, c)?;
+        project_time(&mut result.data);
+        Ok(result)
+    }
+    pub fn raw(&mut self, method: &str, mut p: Value, c: &Control) -> Result<Reply, String> {
         match method {
+            "system.schema" => {
+                done(&p)?;
+                ok(json!(crate::capability::schema()))
+            }
             "system.version" => {
                 done(&p)?;
                 ok(json!({"engine": recording::ENGINE}))
@@ -169,11 +367,15 @@ impl Session {
                     }
                     "recording.inputs" => {
                         done(&p)?;
-                        ok(json!(r.inputs))
+                        // Frozen schedules are private replay state. The original
+                        // documents and run identity are the portable inputs.
+                        let mut inputs = json!(r.inputs);
+                        inputs.as_object_mut().unwrap().remove("timing");
+                        ok(inputs)
                     }
                     "recording.report" => {
                         done(&p)?;
-                        ok(json!([r.report()?]))
+                        ok(Value::Array(vec![final_report(&r.report()?, &r.model)]))
                     }
                     "recording.describe" => {
                         let journey = take::<String>(&mut p, "journey")?;
@@ -191,9 +393,12 @@ impl Session {
                             pools,
                         )?)
                     }
-                    "metrics.query" => ok(query::series(r, &decode(p)?)?),
-                    "events.query" => ok(query::events(r, &decode(p)?)?),
-                    "request.inspect" => ok(query::inspect_request(r, decode(p)?, |t| c.tick(t))?),
+                    "metrics.query" => ok(query::series(r, &decode(filter(p)?)?)?),
+                    "events.query" => ok(query::events(r, &decode(filter(p)?)?)?),
+                    "request.inspect" => ok(scoped(
+                        query::inspect_request(r, decode(p)?, |t| c.tick(t))?,
+                        recording_scope(r)?,
+                    )),
                     "invariants.results" => {
                         done(&p)?;
                         ok(json!(r.report()?.findings))
@@ -204,7 +409,7 @@ impl Session {
                         ok(query::compare(r, &Reader::open(&other)?)?)
                     }
                     "simulation.inspect" => {
-                        let at = required(&mut p, "at_ms")?;
+                        let at = time(&mut p, "at_ms")?.ok_or("at_ms required")?;
                         done(&p)?;
                         let state = r.checkpoint(at)?;
                         c.resume.store(state.now, Ordering::Relaxed);
@@ -220,7 +425,11 @@ impl Session {
                                 c.tick(k.now)
                             },
                         )?;
-                        ok(json!([report]))
+                        ok(Value::Array(vec![snapshot(
+                            report,
+                            &r.model,
+                            recording_scope(r)?,
+                        )]))
                     }
                     _ => unreachable!(),
                 }
@@ -232,50 +441,30 @@ impl Session {
 
 struct Recording {
     path: String,
-    mode: Mode,
     width: u64,
     period: u64,
 }
 impl Recording {
     fn parse(p: &mut Value) -> Result<Option<Self>, String> {
         let path = take(p, "record")?;
-        let mode = take::<Mode>(p, "mode")?.unwrap_or(if path.is_none() {
-            Mode::Off
-        } else {
-            Mode::Replay
-        });
-        match (mode, path) {
-            (Mode::Off, None) => Ok(None),
-            (Mode::Off, _) => Err("--record conflicts with --mode off".into()),
-            (_, None) => Err("recording mode needs --record".into()),
-            (_, Some(path)) => {
-                let width = take(p, "bucket_ms")?.unwrap_or(1000);
-                let period = if mode == Mode::Metrics {
-                    1000
-                } else {
-                    take(p, "checkpoint_ms")?.unwrap_or(1000)
-                };
-                if width == 0 || period == 0 {
-                    return Err(
-                        "positive checkpoint and bucket intervals with recording enabled required"
-                            .into(),
-                    );
-                }
-                Ok(Some(Self {
-                    path,
-                    mode,
-                    width,
-                    period,
-                }))
-            }
+        let Some(path) = path else { return Ok(None) };
+        let width = time(p, "bucket_ms")?.unwrap_or(input::SECOND);
+        let period = time(p, "checkpoint_ms")?.unwrap_or(input::SECOND);
+        if width == 0 || period == 0 {
+            return Err("positive checkpoint and bucket intervals required".into());
         }
+        Ok(Some(Self {
+            path,
+            width,
+            period,
+        }))
     }
 }
 struct Study {
     baseline_scene: Option<String>,
-    trial: Option<usize>,
-    calibration: std::cell::OnceCell<crate::calibration::Study>,
-    executor: Executor,
+    run_id: Option<String>,
+    calibration: Option<crate::calibration::Study>,
+    work: crate::calibration::Work,
     explain: bool,
     scene: String,
     scenarios: String,
@@ -295,26 +484,53 @@ impl Study {
         }
         Ok((m, rules))
     }
-    fn prepare(&self, m: &input::Model, validate: bool, c: &Control) -> Result<(), String> {
-        if self.calibration.get().is_some() {
-            return Ok(());
-        }
-        if !m.routes.iter().any(|r| r.measurement.is_some()) {
-            if self.baseline_scene.is_some() {
-                return Err("baseline_scene requires latency_ms".into());
-            }
-            return Ok(());
-        }
-        let scene = experiment::lower_corner(self.baseline_scene.as_ref().unwrap_or(&self.scene))?;
-        let base = input::compile(&scene, &self.scenarios, true)?;
+    fn baseline(&self, m: &input::Model) -> Result<(input::Model, Rules), String> {
+        let base = if let Some(scene) = &self.baseline_scene {
+            let fixed =
+                experiment::resolve(scene, &[]).map_err(|e| format!("baseline_scene: {e}"))?;
+            input::compile_baseline(&fixed, &self.scenarios, m, false)?
+        } else {
+            m.clone()
+        };
         let rules = Rules::parse(&base, &self.invariants)
             .map_err(|e| format!("baseline invariants: {e}"))?;
-        let study = crate::calibration::Study::prepare(base, rules, m, validate, |t| c.tick(t))?;
-        let _ = self.calibration.set(study);
-        Ok(())
+        Ok((base, rules))
+    }
+    fn record(
+        &self,
+        rec: &Recording,
+        resolved: &str,
+        m: &input::Model,
+        rules: &Rules,
+        selected: &crate::calibration::Selection,
+        c: &Control,
+    ) -> Result<(), String> {
+        let s = selected.scenario.as_ref().ok_or("no selected simulation")?;
+        let inputs = Inputs {
+            pattern: s.pattern,
+            seed: s.seed,
+            burst_gap_ps: s.burst_gap_ps,
+            baseline_scene: self.baseline_scene.clone(),
+            timing: s.timing.clone(),
+            scene: self.scene.clone(),
+            resolved: resolved.into(),
+            scenarios: self.scenarios.clone(),
+            invariants: self.invariants.clone(),
+            scenario: s.name.clone(),
+        };
+        let mut w = Writer::create(&rec.path, &inputs, s, rec.width, rec.period)?;
+        let mut o = Observer::new(m, 0, rec.width, true, true)?;
+        o.checkpoint_ps = Some(rec.period);
+        let replayed = world::execute(m, s, rules, None, None, Some(&mut o), |k, o| {
+            c.tick(k.now)?;
+            w.before(m, k, o.unwrap())
+        })?;
+        c.tick(replayed.tick_ps)?;
+        selected.verify(&replayed)?;
+        w.finish(m, &mut o, &selected.report)
     }
     fn evaluate(
-        &self,
+        &mut self,
         resolved: &str,
         validate: bool,
         at: Option<u64>,
@@ -331,16 +547,18 @@ impl Study {
         if let Some(record) = rec {
             recording::check_target(std::path::Path::new(&record.path))?;
         }
-        let measured = m.routes.iter().any(|r| r.measurement.is_some());
-        if measured && self.executor == Executor::Fanout {
-            return Err(
-                "fanout is ineligible: calibrated execution needs the reference scheduler".into(),
-            );
+        // Reuse an explicit original across a sweep. A range alone supplies
+        // no reference measurements for the other deployments.
+        if self.calibration.is_none() || self.baseline_scene.is_none() {
+            let (base, base_rules) = self.baseline(&m)?;
+            if !validate {
+                self.calibration = Some(crate::calibration::Study::new(
+                    base,
+                    base_rules,
+                    self.baseline_scene.is_some(),
+                ));
+            }
         }
-        if self.trial.is_some() && !measured {
-            return Err("trial requires a calibrated simulation".into());
-        }
-        self.prepare(&m, validate, c)?;
         for s in &m.scenarios {
             if self.scenario.as_ref().is_some_and(|name| name != &s.name) {
                 continue;
@@ -353,86 +571,63 @@ impl Study {
                 }
                 let mut row = json!({"scenario":s.name,"configuration":f});
                 if self.explain {
-                    row["execution"] = match fanout::compile(&m, s, &rules) {
-                        Ok(_) => json!({"summary":"fanout","recording":"reference"}),
-                        Err(why) => {
-                            json!({"summary":"reference","recording":"reference","reason":why})
-                        }
-                    };
+                    row["execution"] =
+                        match crate::calibration::Study::preflight(&m, s).and_then(|planned| {
+                            fanout::compile(&m, &planned, &rules)
+                                .map(|_| ())
+                                .map_err(str::to_owned)
+                        }) {
+                            Ok(_) => json!({"summary":"fanout","recording":"reference"}),
+                            Err(why) => {
+                                json!({"summary":"reference","recording":"reference","reason":why})
+                            }
+                        };
                 }
                 rows.push(row);
                 continue;
             }
-            let selected;
-            let s = if let Some(study) = self.calibration.get() {
-                match study.select(&m, s, &rules, self.trial, |t| c.tick(t))? {
-                    crate::calibration::Selection::Run(s) => {
-                        selected = s;
-                        &selected
-                    }
-                    crate::calibration::Selection::Unfit(report) => {
-                        if at.is_some() {
-                            return Err(report.findings.insufficient.join(". "));
-                        }
-                        if !report.findings.violations.is_empty() {
-                            code = 1;
-                        } else if code == 0 {
-                            code = 3;
-                        }
-                        rows.push(json!(report));
-                        continue;
-                    }
-                }
-            } else {
-                s
-            };
-            let plan = if rec.is_some() || at.is_some() || self.executor == Executor::Reference {
-                if self.executor == Executor::Fanout {
-                    return Err("fanout requires a summary run without recording".into());
-                }
-                None
-            } else {
-                match fanout::compile(&m, s, &rules) {
-                    Ok(plan) => Some(plan),
-                    Err(reason) if self.executor == Executor::Fanout => {
-                        return Err(format!("fanout is ineligible: {reason}"));
-                    }
-                    Err(_) => None,
-                }
-            };
-            let report = if let Some(plan) = plan {
-                plan.run(|t| c.tick(t))?
-            } else if let Some(rec) = rec {
-                let inputs = Inputs {
-                    baseline_scene: self.baseline_scene.clone(),
-                    timing: s.timing.clone(),
-                    scene: self.scene.clone(),
-                    resolved: resolved.into(),
-                    scenarios: self.scenarios.clone(),
-                    invariants: self.invariants.clone(),
-                    scenario: s.name.clone(),
-                };
-                let mut w = Writer::create(&rec.path, &inputs, s, rec.mode, rec.width, rec.period)?;
-                let mut o = Observer::new(&m, 0, rec.width, rec.mode == Mode::Detailed, true)?;
-                let report = world::execute(&m, s, &rules, None, None, Some(&mut o), |k, o| {
-                    c.tick(k.now)?;
-                    w.before(&m, k, o.unwrap())
+            let selected = self.calibration.as_mut().unwrap().select(
+                &m,
+                s,
+                &rules,
+                self.run_id.as_deref(),
+                &mut self.work,
+                |t| c.tick(t),
+            )?;
+            if let Some(at) = at {
+                let replay = selected
+                    .scenario
+                    .as_ref()
+                    .ok_or_else(|| selected.report.findings.insufficient.join(". "))?;
+                let report = world::execute(&m, replay, &rules, Some(at), None, None, |k, _| {
+                    c.tick(k.now)
                 })?;
-                c.tick(report.tick_ms)?;
-                w.finish(&m, &mut o, &report)?;
-                report
-            } else {
-                world::execute(&m, s, &rules, at, None, None, |k, _| c.tick(k.now))?
-            };
-            keys = report.findings.check_limit(keys)?;
-            if at.is_none() {
-                if !report.findings.violations.is_empty() {
-                    code = 1;
-                } else if code == 0 && !report.findings.insufficient.is_empty() {
-                    code = 3;
-                }
+                let scope = selected
+                    .report
+                    .calibration
+                    .as_ref()
+                    .and_then(|e| e.scope(&m));
+                rows.push(snapshot(report, &m, scope));
+                continue;
             }
-            rows.push(json!(report));
+            if let Some(rec) = rec
+                && selected.scenario.is_some()
+            {
+                self.record(rec, resolved, &m, &rules, &selected, c)?;
+            }
+            let report = selected.report;
+            keys = report.findings.check_limit(keys)?;
+            if !report.findings.violations.is_empty()
+                || report
+                    .calibration
+                    .as_ref()
+                    .is_some_and(|e| e.violations_observed)
+            {
+                code = 1;
+            } else if code == 0 && !report.findings.insufficient.is_empty() {
+                code = 3;
+            }
+            rows.push(final_report(&report, &m));
         }
         Ok(Reply {
             code,
@@ -441,9 +636,9 @@ impl Study {
     }
 }
 fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, String> {
-    let study = Study {
-        trial: if method == "simulation.replay" {
-            take(&mut p, "trial")?
+    let mut study = Study {
+        run_id: if matches!(method, "simulation.replay" | "experiment.run") {
+            take(&mut p, "run_id")?
         } else {
             None
         },
@@ -453,11 +648,7 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
             None
         },
         calibration: Default::default(),
-        executor: if method == "experiment.run" {
-            take(&mut p, "executor")?.unwrap_or_default()
-        } else {
-            Executor::Auto
-        },
+        work: Default::default(),
         explain: method == "model.validate" && take(&mut p, "explain")?.unwrap_or(false),
         scene: document(&mut p, "scene")?,
         scenarios: document(&mut p, "scenarios")?,
@@ -479,7 +670,7 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
         )?;
         let (m, _) = study.model(&plan.validation_scene()?)?;
         if method == "experiment.plan" {
-            study.prepare(&m, true, c)?;
+            study.baseline(&m)?;
             return ok(plan.summary());
         }
         if rec.is_some() && study.scenario.is_none() && m.scenarios.len() > 1 {
@@ -498,7 +689,6 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
             c.tick(0)?;
             let target = rec.as_ref().map(|r| Recording {
                 path: format!("{}.{index}.rlab", r.path),
-                mode: r.mode,
                 width: r.width,
                 period: r.period,
             });
@@ -523,9 +713,7 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
         if let Some(rec) = rec {
             for row in result["configurations"].as_array_mut().unwrap() {
                 if row.get("error").is_none()
-                    && row["reports"][0]["calibration"]["models"]
-                        .as_array()
-                        .is_none_or(|a| !a.is_empty())
+                    && row["reports"][0]["calibration"]["selected_run"].is_number()
                 {
                     row["recording"] = json!(format!("{}.{}.rlab", rec.path, row["index"]));
                 }
@@ -544,7 +732,7 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
         if study.scenario.is_none() {
             return Err("replay needs --scenario and --at".into());
         }
-        Some(required(&mut p, "at_ms")?)
+        Some(time(&mut p, "at_ms")?.ok_or("at_ms required")?)
     } else {
         None
     };
@@ -553,4 +741,12 @@ fn experiment_request(method: &str, mut p: Value, c: &Control) -> Result<Reply, 
     let response = study.evaluate(&scene, method == "model.validate", at, rec.as_ref(), c)?;
     c.completed.store(1, Ordering::Relaxed);
     Ok(response)
+}
+
+/// JSON flow style is a subset of YAML 1.2. Emit exact numeric lexemes
+/// without exposing serde_json's private arbitrary-precision encoding.
+pub(crate) fn yaml(data: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(data)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| e.to_string())
 }

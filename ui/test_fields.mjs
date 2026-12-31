@@ -1,3 +1,4 @@
+import "./schema_for_test.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { add, blank, change, describe, label } from "./fields.js";
@@ -32,9 +33,6 @@ test("start empty and build a connected pair without entering identifiers", () =
   assert.equal(service.connections[0].target, "db");
   assert.equal(service.connections[0].protocol, "postgres_simple");
   assert.equal(database.operations[0].protocol, "postgres_simple");
-  assert.equal(service.routes[0].local_work_ms, "2");
-  assert.equal(database.operations[0].local_work_ms, "5");
-  assert.ok(!("latency_ms" in service.routes[0] || "latency_ms" in database.operations[0]));
   const [load] = tree.scenarios.scenarios;
   assert.equal(load.workload[0].journey, "api.get");
   assert.equal(load.journeys[0].entry, "api.get");
@@ -72,115 +70,33 @@ test("switches preserve bounds, precision and the distinct distribution shapes",
   const route = [...api, "routes", 0],
     stream = [...scenario, "workload", 0];
   const [service] = tree.scene.actors;
-  change(tree, scenario, "seed", "18446744073709551615");
   change(tree, api, "$replicas", "range");
   assert.deepEqual(service.replicas, { min: "1", max: "2" });
   change(tree, [...api, "replicas"], "min", "2");
   change(tree, api, "$replicas", "fixed");
   assert.equal(service.replicas, "2");
-  change(tree, route, "$local_work_ms", "linear");
-  const profile = service.routes[0].local_work_ms;
-  assert.equal(profile.interpolation, "linear");
-  assert.deepEqual(
-    profile.points.map((p) => p.percentile),
-    ["p0", "p100"],
-  );
-  change(tree, [...route, "local_work_ms", "points", 1], "value", "12");
-  add(tree, [...route, "local_work_ms", "points"]);
-  change(tree, route, "$local_work_ms", "discrete");
-  assert.deepEqual(service.routes[0].local_work_ms, {
-    points: [
-      { percentile: "p100", value: "12" },
-      { percentile: "p50", value: "12" },
-    ],
-  });
   change(tree, link, "$network_ms", "discrete");
   change(tree, stream, "$rps", "discrete");
   assert.equal("window" in service.connections[0].network_ms, false);
   assert.equal(tree.scenarios.scenarios[0].workload[0].rps.window, "1s");
-  assert.equal(tree.scenarios.scenarios[0].seed, "18446744073709551615");
   assert.ok(!JSON.stringify(tree).includes("$"));
 });
 
-test("timing input changes never relabel local work as an observation or invent measurements", () => {
+test("accept a sparse set of user supplied percentiles, including fractional ranks", () => {
   const tree = linked();
-  for (const [path, row] of [
-    [[...api, "routes", 0], tree.scene.actors[0].routes[0]],
-    [[...db, "operations", 0], tree.scene.actors[1].operations[0]],
+  const measure = [...api, "routes", 0, "latency_ms"];
+  for (const [rank, duration] of [
+    ["p89", "52.009"],
+    ["p99.99", "119"],
   ]) {
-    const timing = () => describe(tree, path).fields.find((f) => f.key === "$timing");
-    assert.equal(timing().value, "local_work");
-    change(tree, path, "$timing", "measured_response");
-    assert.equal(timing().value, "measured_response");
-    assert.equal(row.latency_ms, "");
-    assert.ok(!("local_work_ms" in row));
-    change(tree, path, "latency_ms", "23");
-    assert.equal(row.latency_ms, "23");
-    change(tree, path, "$latency_ms", "histogram");
-    assert.deepEqual(row.latency_ms, { histogram: [] });
-    const measure = [...path, "latency_ms"];
-    change(tree, measure, "boundary", "handler");
-    const bin = add(tree, [...measure, "histogram"]);
-    change(tree, bin, "value", "25");
-    change(tree, bin, "count", "18446744073709551615");
-    assert.deepEqual(row.latency_ms, {
-      boundary: "handler",
-      histogram: [{ value: "25", count: "18446744073709551615" }],
-    });
-    assert.ok(!describe(tree, measure).fields.some((f) => f.key === "interpolation"));
-    change(tree, path, "$latency_ms", "percentiles");
-    assert.deepEqual(row.latency_ms, { boundary: "handler", points: [] });
-    const point = add(tree, [...measure, "points"]);
-    change(tree, point, "percentile", "p99");
-    change(tree, point, "value", "17");
-    change(tree, measure, "interpolation", "power");
-    assert.deepEqual(row.latency_ms, {
-      boundary: "handler",
-      interpolation: "power",
-      points: [{ percentile: "p99", value: "17" }],
-    });
-    change(tree, path, "$timing", "local_work");
-    assert.ok(!("latency_ms" in row));
-    assert.equal(row.local_work_ms, "");
+    change(tree, measure, "$percentile", rank);
+    change(tree, measure, rank, duration);
+    assert.equal(describe(tree, measure).fields.find((f) => f.key === rank).value, duration);
   }
-});
-
-test("the calibration baseline follows scenario renames without changing trials or sparse measurements", () => {
-  const tree = linked();
-  const route = [...api, "routes", 0];
-  const [service] = tree.scene.actors;
-  change(tree, route, "$timing", "measured_response");
-  service.routes[0].latency_ms = { p50: "10", p99: "50", boundary: "client" };
-  tree.scenarios.calibration = {
-    baseline: "load",
-    seeds: ["18446744073709551615"],
-    lead_percent: ["0", "50"],
-  };
-  const before = structuredClone(tree);
-  const fields = describe(tree, [...route, "latency_ms"]).fields;
-  assert.equal(fields.find((f) => f.key === "p99").value, "50");
-  assert.equal(fields.find((f) => f.key === "boundary").value, "client");
-  assert.deepEqual(tree, before);
-  change(tree, scenario, "name", "steady");
-  assert.deepEqual(tree.scenarios.calibration, { ...before.scenarios.calibration, baseline: "steady" });
-  add(tree, ["scenarios", "scenarios"]);
-  change(tree, scenario, "$baseline", "load");
-  assert.deepEqual(tree.scenarios.calibration, before.scenarios.calibration);
-  change(tree, scenario, "$baseline", "");
-  assert.deepEqual(tree.scenarios.calibration, {
-    seeds: ["18446744073709551615"],
-    lead_percent: ["0", "50"],
-  });
-  change(tree, scenario, "$seeds", "21, 18446744073709551615");
-  assert.deepEqual(tree.scenarios.calibration.seeds, ["21", "18446744073709551615"]);
-  const stream = [...scenario, "workload", 0];
-  const deadline = () => describe(tree, stream).fields.find((f) => f.key === "deadline_ms");
-  assert.ok(!deadline().optional);
-  change(tree, journey, "alias", "page");
-  change(tree, stream, "journey", "page");
-  assert.ok(!deadline().optional);
-  change(tree, route, "$timing", "local_work");
-  assert.ok(deadline().optional);
+  assert.deepEqual(tree.scene.actors[0].routes[0].latency_ms, { p89: "52.009", "p99.99": "119" });
+  assert.throws(() => change(tree, measure, "$percentile", "p89"));
+  change(tree, measure, "p89", "");
+  assert.deepEqual(tree.scene.actors[0].routes[0].latency_ms, { "p99.99": "119" });
 });
 
 test("invariant and event alternatives drop incompatible threshold and effect keys", () => {
@@ -281,4 +197,51 @@ test("connections choose the receiving protocol, calls only list connected actio
   change(tree, link, "target", "db");
   assert.deepEqual(target().options, ["db.read"]);
   assert.equal(tree.scene.actors[0].connections[0].protocol, "postgres_simple");
+});
+
+test("every new entity gets a durable ID unique to its own scope", () => {
+  const tree = linked();
+  const routes = [...api, "routes"];
+  const operations = [...db, "operations"];
+  const streams = [...scenario, "workload"];
+  const lists = [actors, routes, operations, calls, streams];
+  const ids = () => lists.map((path) => path.reduce((v, k) => v[k], tree).map((v) => v.id));
+  const initial = ids();
+  for (const id of initial.flat()) assert.match(id, /^[A-Za-z0-9_-]+$/);
+  for (const path of lists) {
+    add(tree, path);
+    const field = describe(tree, [...path, 0]).fields.find((f) => f.key === "id");
+    assert.ok(field && !field.optional);
+    assert.throws(() => change(tree, [...path, 0], "id", ""), /ID/);
+  }
+  for (const pair of ids()) assert.equal(new Set(pair).size, pair.length);
+  const old = ids();
+  change(tree, api, "name", "storefront");
+  change(tree, [...routes, 0], "endpoint_name", "get_item");
+  change(tree, [...operations, 0], "operation_name", "read_item");
+  assert.deepEqual(ids(), old);
+});
+
+test("a second protocol can reach the same peer without inventing response measurements", () => {
+  const tree = blank(),
+    actors = ["scene", "actors"];
+  const api = add(tree, actors),
+    mixed = add(tree, actors);
+  add(tree, [...mixed, "operations"]);
+  const link = [...api, "connections"];
+  add(tree, link, "api2");
+  add(tree, link, "api2");
+  const [a, b] = tree.scene.actors;
+  assert.ok(!("type" in b));
+  assert.deepEqual(b.routes[0].latency_ms, {});
+  assert.deepEqual(b.operations[0].latency_ms, {});
+  assert.deepEqual(
+    a.connections.map((c) => c.protocol),
+    ["http1", "postgres_simple"],
+  );
+  assert.ok(
+    describe(tree, [...link, 0])
+      .fields.find((f) => f.key === "balance")
+      .options.includes("least_outstanding_requests"),
+  );
 });

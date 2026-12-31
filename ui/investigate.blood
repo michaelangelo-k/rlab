@@ -3,7 +3,6 @@ namespace studio
 @derive(std.Json)
 pub struct FailureWindow {
     interval: str
-    grouped: bool
     route: str
     routes: Vec<Item>
     kind: str
@@ -19,7 +18,7 @@ pub fn failure_window(s:FailureWindow) -> str {
     <h2>Failures</h2><p>${esc(s.interval)}</p></div>
     <div class='loss-search'><select aria-label='Failure route' id='loss-route'>${options(s.routes,s.route)}</select>
     <select aria-label='Failure type' id='loss-kind'>${options(s.kinds,s.kind)}</select></div>"
-    let caption=if s.grouped { "Each row groups failures at one tick. Follow the first request in a group." } else { "Select a failed operation to follow its request." }
+    let caption="Select a failed operation to follow its request."
     h.push("<p class='loss-hint'>$caption</p><div id='loss-list'>")
     for it in s.rows {
         let cls=if it.bad { " bad" } else { "" }
@@ -83,7 +82,7 @@ pub fn request_controls(s:RequestControls) -> str {
 
 test "failure controls preserve operation names as text" {
     let r=Item{id:"0",label:"<edge>",note:"x",value:"1",bad:true}
-    let list=failure_window(FailureWindow{interval:"0–1s",grouped:true,route:"",routes:[],kind:"",kinds:[],rows:[r],result:"",prev:false,next:true})
+    let list=failure_window(FailureWindow{interval:"0–1s",route:"",routes:[],kind:"",kinds:[],rows:[r],result:"",prev:false,next:true})
     assert list.contains("&lt;edge&gt;")
     assert list.contains("id='loss-more'")
     assert !list.contains("id='loss-back'")

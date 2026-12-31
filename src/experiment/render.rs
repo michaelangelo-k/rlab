@@ -37,13 +37,19 @@ pub fn render(result: &Value) -> Result<String, String> {
         .ok_or("plan missing capacity")?
     {
         let worst = &db["worst_case"];
-        writeln!(text, "\n{name}  |  most clients, fewest database replicas").unwrap();
-        writeln!(
-            text,
-            "  {} minimum sessions   {} pool ceiling   {} database limit",
-            worst["minimum_sessions"], worst["pool_ceiling"], worst["session_limit"]
-        )
-        .unwrap();
+        let warm = &db["worst_case_minimums"];
+        writeln!(text, "\n{name}  |  lowest headroom by pool demand").unwrap();
+        for (label, point, demand) in [
+            ("Full pools", worst, "pool_ceiling"),
+            ("Warm minimums", warm, "minimum_sessions"),
+        ] {
+            writeln!(
+                text,
+                "  {label}   {} sessions   {} slots   database replicas {}",
+                point[demand], point["session_limit"], point["replicas"]
+            )
+            .unwrap();
+        }
         if worst["headroom"] == 0 {
             text.push_str("  Full pools would leave zero spare sessions.\n");
         }

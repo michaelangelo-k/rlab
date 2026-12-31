@@ -1,14 +1,5 @@
 namespace studio
 
-test "a different workload or rule set limits what a comparison tells us" {
-    assert qualification(true,true,true,true,true,false) == "Same workload inputs, seed and rules."
-    assert qualification(false,true,true,true,true,false).contains("Workload changed.")
-    assert qualification(true,false,true,true,true,false).contains("Rules changed.")
-    assert qualification(true,true,false,true,true,false).contains("Seed changed.")
-    assert qualification(true,true,true,true,false,false).contains("Timing fit")
-    assert qualification(false,true,true,true,true,true).contains("Only scheduled events changed.")
-}
-
 @derive(std.Json, Copy)
 pub struct Totals {
     before: u64
@@ -38,7 +29,7 @@ pub struct Schedule {
 pub struct Calls {
     failures: u64
     attempts: u64
-    p99_ms: Option<u64>
+    p99_ps: Option<u64>
 }
 
 @derive(std.Json)
@@ -79,16 +70,15 @@ pub struct Comparison {
     baselines: Vec<Item>
     before: str
     selected: str
-    same_workload: bool
-    same_rules: bool
-    same_seed: bool
-    same_engine: bool
-    same_fit: bool
-    events_only: bool
+    matched: bool
+    qualification: str
     schedule: Option<Schedule>
     events: Vec<Setting>
     requests: Totals
     failures: Totals
+    new_failures: Option<u64>
+    recoveries: Option<u64>
+    windows: Vec<Item>
     violations: Totals
     setting_count: u64
     features: Vec<Setting>
@@ -105,21 +95,6 @@ pub struct Comparison {
     insufficient: u64
 }
 
-priv fn qualification(workload: bool, rules: bool, seed: bool, engine: bool, fit: bool, events_only: bool) -> str {
-    if rules && seed && engine && fit {
-        if workload { return "Same workload inputs, seed and rules." }
-        if events_only { return "Only scheduled events changed. Traffic, journeys, seed and rules match." }
-    }
-    let h = ""
-    if !workload { h.push("Workload changed. ") }
-    if !rules { h.push("Rules changed. ") }
-    if !seed { h.push("Seed changed. ") }
-    if !engine { h.push("Engine versions differ or are unavailable. ") }
-    if !fit { h.push("Timing fits differ or are unavailable. ") }
-    h.push("These runs cannot isolate the effect of a setting.")
-    h
-}
-
 priv fn compared(label: str, a: str, b: str) -> str {
     "<div class='contrast'><div>$label</div><div>$a</div><div>$b</div></div>"
 }
@@ -132,7 +107,7 @@ priv fn call_count(v: Option<Calls>, full: bool) -> str {
     let .Some(c) = v else { return "—" }
     let h = "${failed(c.failures)} <span>of ${num(c.attempts)}</span>"
     if full {
-        let p = if c.p99_ms is .Some(ms) { "${num(ms)} ms" } else { "—" }
+        let p = if c.p99_ps is .Some(ms) { "${show_ms(ms)} ms" } else { "—" }
         h.push("<span class='p99'>p99 $p</span>")
     }
     h
@@ -161,7 +136,7 @@ priv fn setting_row(s: Setting) -> str {
 
 priv fn schedule_value(value: str, note: str, delay: bool) -> str {
     if note.is_empty() { return "<span>${esc(value)}</span>" }
-    let metric = if delay { " <span>local work</span>" } else { "" }
+    let metric = if delay { " <span>delay</span>" } else { "" }
     "<strong>${esc(value)}</strong>$metric<br><span>${esc(note)}</span>"
 }
 
@@ -180,7 +155,7 @@ priv fn route_row(r: RoutePair, full: bool) -> str {
     let change = if r.delta is .Some(n) {
         if n>0 { "+${num(n.to_u64())} failed" }
         else if n<0 { "−${num((-n).to_u64())} failed" }
-        else { "No change in failures" }
+        else { "No net change" }
     } else if r.left is .None { "Added route" } else { "Removed route" }
     let description = if full { change } else { "Failed attempts" }
     compared("$name<span>$description</span>",call_count(r.left,full),call_count(r.right,full))
@@ -193,7 +168,8 @@ priv fn compared_check(v: Item) -> str {
 
 priv fn comparison_list(c: Comparison, p: ComparePage) -> str {
     let title = esc(p.title)
-    let h = "<details class='more' data-list='${esc(p.key)}'><summary>$title <span>· ${num(p.total)}</span></summary>"
+    let expanded = if p.key=="windows" { " open" } else { "" }
+    let h = "<details class='more' data-list='${esc(p.key)}'$expanded><summary>$title <span>· ${num(p.total)}</span></summary>"
     if p.key=="routes" {
         h.push("<p>Each row shows failed attempts out of total attempts and p99 latency for successful calls. A single request can fail at several steps. A dash means no observation.</p>")
     }
@@ -216,6 +192,7 @@ priv fn comparison_list(c: Comparison, p: ComparePage) -> str {
             h.push(compared("","Baseline","Selected"))
         }
         match p.key {
+            "windows" => { for window in c.windows { h.push(row(window,"")) } }
             "events" => { for event in c.events { h.push(setting_row(event)) } }
             "settings" => { for s in c.settings { h.push(setting_row(s)) } }
             "peaks" => { for peak in c.peaks { h.push(peak_row(peak)) } }
@@ -230,10 +207,29 @@ priv fn comparison_list(c: Comparison, p: ComparePage) -> str {
     h
 }
 
+priv fn paired_counts(added:Option<u64>, recovered:Option<u64>, totals:Totals) -> str {
+    if added is .Some(a) {
+        if recovered is .Some(r) {
+            let losses = if a == 1 { "1 new failure" } else { "${num(a)} new failures" }
+            let gains = if r == 1 { "1 recovery" } else { "${num(r)} recoveries" }
+            return "<p><b>$losses · $gains</b> in these recordings</p>"
+        }
+    }
+    if totals.before == totals.after { return "<p>No net change</p>" }
+    ""
+}
+
+test "equal totals do not conceal different requests failing" {
+    let totals = Totals {before:5, after:5}
+    assert paired_counts(.Some(3), .Some(3), totals).contains("3 new failures · 3 recoveries")
+    assert paired_counts(.None, .None, totals).contains("No net change")
+}
+
 pub fn comparison_view(c: Comparison) -> str {
     let h = "<article class='comparison'><h1>${failed(c.failures.before)} → ${failed(c.failures.after)} failed requests</h1>"
-    let note = qualification(c.same_workload,c.same_rules,c.same_seed,c.same_engine,c.same_fit,c.events_only)
-    let matched = (c.same_workload || c.events_only) && c.same_rules && c.same_seed && c.same_engine && c.same_fit
+    h.push(paired_counts(c.new_failures,c.recoveries,c.failures))
+    let note = esc(c.qualification)
+    let matched = c.matched
     let tint = if matched && c.requests.before==c.requests.after && c.setting_count<=1 { "" } else { "gold" }
     if matched && c.setting_count>1 {
         note.push(" ${num(c.setting_count)} scene settings changed together.")
@@ -243,8 +239,7 @@ pub fn comparison_view(c: Comparison) -> str {
     }
     let totals = if c.requests.before==c.requests.after { "${num(c.requests.after)} requests per run." }
     else { "${num(c.requests.before)} → ${num(c.requests.after)} requests." }
-    let scope = if c.events_only { " title='RLab includes scheduled events in the workload.'" } else { "" }
-    h.push("<p class='$tint'$scope>$note $totals</p><div class='compared'>")
+    h.push("<p class='$tint'>$note $totals</p><div class='compared'>")
     h.push("<div class='contrast choices'><div></div><div><div><small>Baseline</small><button class='ghost' data-replay='baseline' aria-label='Replay baseline'>Replay ↗</button></div><select aria-label='Baseline'>${options(c.baselines,c.before)}</select></div>
         <div><div><small>Selected</small><button class='ghost' data-replay='selected' aria-label='Replay selected'>Replay ↗</button></div><b>${esc(c.selected)}</b></div></div>")
     if c.schedule is .Some(s) { h.push(schedule_row(s)) }
@@ -278,7 +273,7 @@ test "equal peaks stay visible and missing peaks stay distinct from zero" {
 }
 
 test "route links use the full selected route and omit removed routes" {
-    let calls = Calls {failures:1,attempts:60,p99_ms:.Some(7)}
+    let calls = Calls {failures:1,attempts:60,p99_ps:.Some(7)}
     let r = RoutePair {name:"nyc_mobile.reserve",operation:"nyc_mobile.reserve",service:"",left:.None,right:.Some(calls),delta:.None}
     assert route_row(r,false).contains("data-do='route' data-value='nyc_mobile.reserve'")
     assert route_row(r,true).contains("data-do='route' data-value='nyc_mobile.reserve'")
@@ -286,4 +281,52 @@ test "route links use the full selected route and omit removed routes" {
     r.right = .None
     assert !route_row(r,true).contains("data-do")
     assert route_row(r,true).contains("Removed route")
+}
+
+@derive(std.Json)
+pub struct PairedBar {
+    name: str
+    caption: str
+    value: f64
+}
+
+@derive(std.Json)
+pub struct PairedCheck {
+    verdict: str
+    target: str
+    summary: str
+    metric: str
+    bars: Vec<PairedBar>
+    facts: Vec<Setting>
+    inspect: bool
+}
+
+pub fn paired_view(check: PairedCheck) -> str {
+    let h = "<h1>${esc(check.verdict)}</h1><h2>${esc(check.target)}</h2><p>${esc(check.summary)}</p>"
+    if !check.bars.is_empty() {
+        let scale = 0.0
+        for b in check.bars { if b.value > scale { scale = b.value } }
+        h.push("<h3>${esc(check.metric)}</h3>")
+        for b in check.bars {
+            let width = if scale > 0.0 { (b.value / scale * 1000.0).to_u64() } else { 0u64 }
+            h.push("<div class='paired-bar'><span>${esc(b.name)}</span><b>${esc(b.caption)}</b><svg aria-hidden='true' viewBox='0 0 1000 8' preserveAspectRatio='none'><rect width='$width' height='8'/></svg></div>")
+        }
+    }
+    for fact in check.facts { h.push(pair(fact.label,fact.right)) }
+    if check.inspect { h.push("<button class='primary' id='inspect-pair'>Inspect recorded example</button>") }
+    h
+}
+
+test "paired example renders both counts on one scale and links only to its own recording" {
+    let result = PairedCheck {
+        verdict:"Regression",target:"checkout",summary:"0–5 ms",metric:"Failed requests",
+        bars:[PairedBar{name:"Base",caption:"2 of 9",value:2.0},PairedBar{name:"New",caption:"5 of 9",value:5.0}],
+        facts:[],inspect:true,
+    }
+    let html = paired_view(result)
+    assert html.contains("width='400'")
+    assert html.contains("width='1000'")
+    assert html.contains("Inspect recorded example")
+    result.inspect = false
+    assert !paired_view(result).contains("Inspect recorded example")
 }

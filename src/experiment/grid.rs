@@ -22,6 +22,7 @@ pub(super) struct Axis {
 
 pub(crate) struct Grid {
     scene: Value,
+    original: String,
     axes: BTreeMap<String, (usize, Range)>,
     pub(super) selected: Counts,
 }
@@ -30,7 +31,8 @@ impl Grid {
     pub fn read(scene: &str, selections: &[String]) -> Result<Self, String> {
         // Decode before substitution so duplicate keys, tags and nulls fail
         // exactly as they do for a scalar scene.
-        let scene: Value = input::decode(scene).map_err(|e| format!("scene: {e}"))?;
+        let original = scene.to_string();
+        let mut scene: Value = input::decode(scene).map_err(|e| format!("scene: {e}"))?;
         let mut axes = BTreeMap::new();
         let actors = scene["actors"]
             .as_sequence()
@@ -56,6 +58,9 @@ impl Grid {
                 axes.insert(name.to_string(), (i, range));
             }
         }
+        if !axes.is_empty() {
+            input::decimals::preserve(&original, &mut scene)?;
+        }
         let mut selected = Counts::new();
         for pair in selections {
             let (name, value) = pair
@@ -75,6 +80,7 @@ impl Grid {
             }
         }
         Ok(Self {
+            original,
             scene,
             axes,
             selected,
@@ -100,6 +106,9 @@ impl Grid {
     }
 
     pub fn concrete(&self, counts: &Counts) -> Result<String, String> {
+        if self.axes.is_empty() {
+            return Ok(self.original.clone());
+        }
         let mut scene = self.scene.clone();
         for (name, (index, range)) in &self.axes {
             let n = match counts.get(name) {
@@ -137,10 +146,13 @@ impl Grid {
             .map(|(k, (_, r))| (k.clone(), *r))
             .collect();
         if vary.is_empty() {
-            return Ok(free
+            let mut axes: Vec<_> = free
                 .into_iter()
                 .map(|(name, range)| Axis { name, range })
-                .collect());
+                .collect();
+            // Renaming a label must not change the deployment at a sampled rank.
+            axes.sort_by_key(|axis| self.scene["actors"][self.axes[&axis.name].0]["id"].as_str());
+            return Ok(axes);
         }
         let mut axes = Vec::new();
         for key in vary {
@@ -205,7 +217,7 @@ pub(super) fn decode_rank(
 // Floyd's subset algorithm uses O(budget) space even for a sparse sample
 // from billions of configurations. SplitMix64 is private to grid selection.
 pub(super) fn sample(total: u64, options: &Options) -> BTreeSet<u64> {
-    let mut state = options.seed;
+    let mut state = 0_u64;
     let mut selected = BTreeSet::new();
     for j in total.saturating_sub(options.budget as u64)..total {
         let n = j + 1;
@@ -230,6 +242,26 @@ pub(super) fn sample(total: u64, options: &Options) -> BTreeSet<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_axis_order_survives_actor_rename_and_respects_explicit_vary() {
+        let scene = r#"
+actors:
+  - {id: storage, name: a, replicas: {min: 1, max: 4}}
+  - {id: api, name: b, replicas: {min: 2, max: 6}}
+"#;
+        for label in ["a", "z"] {
+            let grid =
+                Grid::read(&scene.replace("name: a", &format!("name: {label}")), &[]).unwrap();
+            let default = grid.dimensions(&[]).unwrap();
+            let points = decode_rank(1, &default, &Counts::new(), Strategy::Sampled);
+            assert_eq!((points["b"], points[label]), (2, 2));
+            let explicit = grid
+                .dimensions(&[format!("{label}.replicas"), "b.replicas".into()])
+                .unwrap();
+            assert_eq!(explicit[0].name, label);
+        }
+    }
+
     #[test]
     fn small_products_cover_every_integer_tuple_once_and_all_corners() {
         for a in 1..=4 {
@@ -272,11 +304,10 @@ mod tests {
     #[test]
     fn sampling_neither_enumerates_nor_repeats() {
         for total in [1, 2, 3, 7, 128, u64::MAX] {
-            for seed in 0..32 {
+            {
                 for budget in [1, 2, 7, 64, 256] {
                     let opts = Options {
                         budget,
-                        seed,
                         ..Options::default()
                     };
                     let ranks = sample(total, &opts);

@@ -10,20 +10,17 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from decimal import Decimal
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from backpressure import backpressure
-from broadcast import broadcast
-from cascade import cascade
-from documents import DOCS, document, parse, write
-from exchange import exchange
-from grandstand import streaming, tickets
+from adapters.study import Study, source
+from documents import DOCS, compact_text, document, load, parse, write
 from motion import motion
-from series import series
-from study import Study, source
+from series import bucket_count, series
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
@@ -36,63 +33,20 @@ def bounded(value: object, maximum: int) -> int:
     return value
 
 
+def instant(value: object, end: float, *, inclusive=False) -> float:
+    if type(value) not in (int, float) or not 0 <= value <= end or (value == end and not inclusive):
+        raise ValueError(f"Expected a time within the recording ending at {end} ms")
+    if round(value, 9) != value:
+        raise ValueError("Time must be a whole number of picoseconds")
+    return value
+
+
 def event_id(value: object) -> int:
     # DOM data attributes carry decimal strings. Don't coerce floats,
     # booleans, signs or exponent notation to a different request ID.
     if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
         value = int(value)
     return bounded(value, 2**64 - 1)
-
-
-def forecast(graph: Object, durations: dict[str, int]) -> Object:
-    """Fixed-rate carry belongs to a stream. Bound variable rates without predicting a draw."""
-    totals = {name: [0, 0, 0] for name in graph["scenarios"]}
-    for stream in graph["workload"]:
-        row = totals[stream["scenario"]]
-        span = stream["end_ms"] - stream["start_ms"]
-        row[0] += span * stream["min_rps"] // 1000
-        row[1] += span * stream["max_rps"] // 1000
-        row[2] += 1
-    return {
-        name: {
-            "duration_ms": durations.get(name),
-            "requests": low if low == high else None,
-            "streams": count,
-            "large": high >= 10_000_000,
-            "minimum": low,
-            # Two or more individual event rows per root are impractical
-            # within the engine's 4 GiB recording limit at this scale.
-            "grouped": low >= 1_000_000_000,
-        }
-        for name, (low, high, count) in totals.items()
-    }
-
-
-def durations(docs: Object) -> dict[str, int]:
-    # model.describe already validated durations. Its workload bounds may
-    # cover only part of the scenario, so never use them as a progress target.
-    try:
-        cases = parse(docs)["scenarios"]["scenarios"]
-    except (ValueError, TypeError):
-        return {}
-    result = {}
-    for case in cases:
-        for unit, factor in (("ms", 1), ("s", 1000), ("m", 60000)):
-            text = case["duration"]
-            if text.endswith(unit):
-                result[case["name"]] = int(text.removesuffix(unit)) * factor
-                break
-    return result
-
-
-def events_for_studio(page: Object, mode: str) -> Object:
-    # Keep aggregate views anonymous. Only losses exposes the representative
-    # for explicit, checkpoint-verified inspection of that one request.
-    if mode != "detailed":
-        for event in page["events"]:
-            event.pop("root", None)
-            event.pop("operation", None)
-    return page
 
 
 def overview_track(spec: Object) -> bool:
@@ -104,6 +58,35 @@ def overview_track(spec: Object) -> bool:
         and isinstance(spec["service"], str)
         and bool(spec["service"])
     )
+
+
+def witness_failure(
+    events: list[Object], check: Object, new_root: str | None, follow: Callable[[Object], Object]
+) -> Object | None:
+    """Match the exact start of this attempt, including retries in the same trace."""
+    window = check["after"]
+
+    def newly_failed(event):
+        return (
+            new_root is not None
+            and event["logical_root"] == new_root
+            and event["root"] == event["operation"]
+        )
+
+    for event in sorted(events, key=newly_failed, reverse=True):
+        # If both runs had failures, only identify a root known to have
+        # switched from success to failure. A failed child alone cannot tell us.
+        if check["before"]["failures"] and not newly_failed(event):
+            continue
+        for start in follow(event)["events"]:
+            if (
+                start["kind"] in ("start", "retry")
+                and start["target"] == event["target"]
+                and start["logical_operation"] == event["logical_operation"]
+                and window["start_ms"] <= start["tick_ms"] < window["end_ms"]
+            ):
+                return event
+    return None
 
 
 class Workspace:
@@ -125,8 +108,9 @@ class Workspace:
         self.version = self.call("system.version")
         self.metrics = self.call("metrics.list")
         self.capabilities = self.call("system.capabilities")
+        self.schema = self.call("system.schema")
 
-    def exchange(self, *queries: tuple[str, Object]) -> list[Object]:
+    def exchange(self, *queries: tuple[str, Object], exact=False) -> list[Object]:
         # A fresh child bounds the lifetime of a job and isolates file selection.
         data = "".join(
             json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
@@ -141,7 +125,8 @@ class Workspace:
                 timeout=120,
                 check=True,
             )
-        replies = [json.loads(row) for row in output.stdout.splitlines()]
+        number = Decimal if exact else float
+        replies = [json.loads(row, parse_float=number) for row in output.stdout.splitlines()]
         if len(replies) != len(queries):
             raise ValueError("Incomplete RLab reply")
         for i, reply in enumerate(replies):
@@ -151,71 +136,54 @@ class Workspace:
                 raise ValueError("Out-of-order RLab reply")
         return [r["result"] for r in replies]
 
-    def call(self, method: str, **params):
-        return self.exchange((method, params))[0]["data"]
+    def call(self, method: str, *, exact=False, **params):
+        return self.exchange((method, params), exact=exact)[0]["data"]
 
-    def follow(self, run: Object, data: Object) -> Object:
-        mode = run["meta"]["mode"]
-        if mode == "metrics":
-            raise ValueError("Metrics recordings have no request checkpoints.")
-        anchor = {
-            "root": event_id(data["root"]),
-            "operation": event_id(data["operation"]),
-            "tick_ms": bounded(data["tick_ms"], run["meta"]["end_ms"] - 1),
-            "target": data["target"],
-            "kind": data["kind"],
-        }
-        try:
-            result = self.call("request.inspect", path=run["path"], **anchor)
-            return {**result, "incomplete": False}
-        except ValueError as error:
-            # Only a detailed archive stores the individual events. Verify
-            # the entire selected row, even when the root ID is valid.
-            if mode != "detailed":
-                raise
-            # This also runs against older engines without request.inspect.
-            # Let the engine classify failures, independent of error wording.
-            failures = self.call(
-                "events.query",
-                path=run["path"],
-                root=anchor["root"],
-                from_ms=anchor["tick_ms"],
-                to_ms=anchor["tick_ms"] + 1,
-                failures_only=True,
-                limit=10000,
-            )
-            if not any(all(e.get(k) == v for k, v in anchor.items()) for e in failures["events"]):
-                raise ValueError("Invalid failure anchor.") from error
-            page = self.call("events.query", path=run["path"], root=anchor["root"], limit=10000)
-            events = page["events"]
-            if page["next_offset"] is not None:
-                raise ValueError(
-                    "This request exceeds the 10,000-event inspection limit."
-                ) from error
-            return {
-                "events": events,
-                "requests": [],
-                "group_count": 1,
-                "from_ms": events[0]["tick_ms"],
-                "to_ms": events[-1]["tick_ms"] + 1,
-                "incomplete": True,
-                "warning": f"Recorded events only. Caller links unavailable. {error}",
-            }
+    def follow(self, run: Object, data: Object, *, exact=False) -> Object:
+        return self.call(
+            "request.inspect",
+            exact=exact,
+            path=run["path"],
+            logical_operation=data["logical_operation"],
+            kind=data["kind"],
+        )
+
+    def paired_failure(self, run: Object, name: str) -> Object | None:
+        # Neither the displayed window nor the browser's clock can retain
+        # single-picosecond differences after hours. Read both sides of the
+        # membership test directly from the recording as decimal milliseconds.
+        report = self.call("recording.report", path=run["path"], exact=True)[0]
+        pair = report["paired"]
+        check = next((c for c in pair["checks"] if c["name"] == name), None)
+        if not check or not check["witness"] or check["witness"] != pair["selected"]:
+            return None
+        route = report["objectives"][name]["route_id"]
+        graph = self.contents(run["id"])["graph"]
+        node = next(n for n in graph["nodes"] if route in n["route_ids"])
+        target = node["routes"][node["route_ids"].index(route)]
+        # Failures are indexed by completion. Let Rust use the recording's
+        # exact end so attempts that finish after the window remain eligible.
+        page = self.call(
+            "events.query",
+            path=run["path"],
+            from_ms=f"{Decimal(check['after']['start_ms']):f}ms",
+            target=target,
+            failures_only=True,
+            limit=50,
+        )
+        calibration = report["calibration"]
+        selected = calibration["runs"][calibration["selected_run"]]
+        return witness_failure(
+            page["events"],
+            check,
+            selected["first_new_failure"],
+            lambda event: self.follow(run, event, exact=True),
+        )
 
     def docs(self, name: str) -> Object:
-        if name == "grandstand-tickets":
-            return tickets()
-        if name == "grandstand-streaming":
-            return streaming()
-        if name == "broadcast":
-            return broadcast()
-        if name == "backpressure":
-            return backpressure()
-        if name == "cascade":
-            return cascade()
-        if name == "exchange":
-            return exchange()
-        return {key: (self.examples[name] / f"{key}.yaml").read_text() for key in DOCS}
+        directory = self.examples[name]
+        extension = "yaml" if (directory / "scene.yaml").exists() else "json"
+        return {key: (directory / f"{key}.{extension}").read_text() for key in DOCS}
 
     def record(self, params: Object, ticket: str, limit: int) -> Object:
         """Only this request owns the child. Other requests can read status or signal it."""
@@ -281,9 +249,9 @@ class Workspace:
             if data.get("describe"):
                 return {
                     "scenarios": graph["scenarios"],
-                    "workload": forecast(graph, durations(data["docs"])),
+                    "workload": graph["scenario_info"],
                     "axes": [
-                        dict(name=n["id"], **n["replicas"])
+                        dict(name=n["id"], actor_id=n["actor_id"], **n["replicas"])
                         for n in graph["nodes"]
                         if isinstance(n["replicas"], dict)
                     ],
@@ -299,32 +267,21 @@ class Workspace:
             checks = self.call("model.validate", **params)
             if data.get("validate"):
                 return checks[0]["configuration"]
-            profile = forecast(graph, {})[scenario]
-            if profile["minimum"] >= 2_000_000_000:
-                raise ValueError(
-                    "Incoming traffic alone reaches RLab’s two-billion-operation limit. Reduce rate or duration."
-                )
-            if profile["grouped"] and data.get("details"):
-                raise ValueError("Use grouped events for a billion requests or more.")
-            large = profile["large"]
+            if data.get("run_id") is not None:
+                params["run_id"] = data["run_id"]
             if not self.writer.acquire(blocking=False):
                 raise ValueError("Another simulation is running. Your edits have been kept.")
             try:
-                if len(self.runs) >= 20:
-                    raise ValueError(
-                        "This session has 20 recordings. Restart to open a fresh workspace."
-                    )
                 path = Path(temp, "result.rlab")
                 result = self.record(
                     dict(
                         **params,
                         record=str(path),
-                        mode="detailed" if data.get("details") else "replay",
-                        bucket_ms=1000 if large else 50,
-                        checkpoint_ms=200 if large else 100,
+                        bucket_ms=50,
+                        checkpoint_ms=100,
                     ),
                     data.get("ticket", ""),
-                    1800 if large else 120,
+                    1800,
                 )
                 # Calibration can finish with findings but no compatible run.
                 if not path.is_file():
@@ -365,22 +322,19 @@ class Workspace:
             "graph": graph,
             "report": report[0],
             "docs": {k: inputs[k] for k in DOCS},
-            "resolved": json.loads(inputs["resolved"]),
-            "first": events_for_studio(events, run["meta"]["mode"])["events"],
+            "resolved": json.loads(compact_text(load(inputs["resolved"]))),
+            "first": events["events"],
             "raw": self.editable({k: inputs[k] for k in DOCS}),
-            "seed": str(run["meta"]["seed"]),
         }
-        if inputs.get("timing") is not None:
-            # The engine uses the original scene's minimum replica settings
-            # when no separate baseline was supplied. Keep that scene fixed
-            # across edits, including edits to the replica range itself.
-            contents["baseline_scene"] = inputs.get("baseline_scene", inputs["scene"])
+        evidence = report[0]["calibration"]
+        self.runs[key]["run_id"] = evidence["runs"][evidence["selected_run"]]["id"]
+        if inputs.get("baseline_scene") is not None:
+            contents["baseline_scene"] = inputs["baseline_scene"]
         return contents
 
-    @staticmethod
-    def editable(inputs: Object):
+    def editable(self, inputs: Object):
         try:
-            return parse(inputs)
+            return parse(inputs, self.schema)
         except (ValueError, TypeError):
             return None
 
@@ -397,18 +351,22 @@ class Workspace:
             return {"running": True, "tick": active["tick"], "cancelling": active["cancel"]}
         if action == "library":
             return {
-                "runs": [{k: v for k, v in run.items() if k != "path"} for run in self.runs],
-                "system": True,
-                "sample": self.study.scenario if self.study else None,
-                "examples": [
-                    "grandstand-tickets",
-                    "grandstand-streaming",
-                    "broadcast",
-                    "exchange",
-                    "cascade",
-                    "backpressure",
-                    *self.examples,
+                "runs": [
+                    {
+                        "id": run["id"],
+                        "name": run["name"],
+                        "code": run["code"],
+                        "meta": {
+                            k: run["meta"][k]
+                            for k in ("duration_ms", "end_ms", "bucket_ms", "scenario", "pattern")
+                        },
+                    }
+                    for run in self.runs
                 ],
+                "system": True,
+                "sample": self.study.info if self.study else None,
+                "examples": list(self.examples),
+                "schema": self.schema,
                 "version": self.version,
                 "metrics": self.metrics,
                 "capabilities": self.capabilities,
@@ -416,12 +374,70 @@ class Workspace:
         if action == "example":
             return self.docs(data["name"])
         if action == "parse":
-            return {"tree": parse(data["docs"])}
+            return {"tree": parse(data["docs"], self.schema)}
         if action == "write":
-            return {"docs": write(data["tree"], compact=data.get("compact") is True)}
+            return {"docs": write(data["tree"], self.schema, compact=data.get("compact") is True)}
+        if action == "pin":
+            docs = data["docs"]
+            tree = parse(docs, self.schema)
+            changed = False
+            for actor in tree["scene"]["actors"]:
+                bounds = actor.get("replicas")
+                if isinstance(bounds, dict):
+                    value = data["axes"].get(actor["id"], bounds["min"])
+                    if not int(bounds["min"]) <= int(value) <= int(bounds["max"]):
+                        raise ValueError(f"Check the replica count for {actor['name']}.")
+                    actor["replicas"] = value
+                    changed = True
+            return {
+                "scene": write(tree, self.schema, compact=True)["scene"]
+                if changed
+                else docs["scene"]
+            }
         if action == "model":
             return self.model(data)
         key = bounded(data["id"], len(self.runs) - 1)
+        if action == "replay":
+            # Use only the original recording's inputs. Replay IDs do not
+            # select paths and cannot replace a scene or change a predicate.
+            origin = self.runs[key].get("origin", key)
+            previous = self.contents(origin)
+            report = previous["report"]
+            selected = next(
+                (r for r in report["calibration"]["runs"] if r["id"] == data["run_id"]), None
+            )
+            if selected is None:
+                raise ValueError("Select an executed run.")
+            existing = next(
+                (
+                    r
+                    for r in self.runs
+                    if r.get("origin", r["id"]) == origin and r.get("run_id") == selected["id"]
+                ),
+                None,
+            )
+            if existing:
+                return {"id": existing["id"]}
+            scene = previous["resolved"]
+            model = {
+                "name": self.runs[origin]["name"]
+                + " · "
+                + selected["pattern"]
+                + " "
+                + str(selected["repetition"] + 1),
+                "docs": previous["docs"],
+                "scenario": report["scenario"],
+                "run_id": selected["id"],
+                "ticket": data["ticket"],
+            }
+            if "baseline_scene" in previous:
+                model["baseline_scene"] = previous["baseline_scene"]
+            axes = self.model({**model, "describe": True})["axes"]
+            sizes = {a["id"]: a.get("replicas", 1) for a in scene["actors"]}
+            model["replicas"] = [a["name"] + "=" + str(sizes[a["actor_id"]]) for a in axes]
+            replay = self.model(model)
+            self.runs[replay["id"]].update(origin=origin, run_id=selected["id"])
+            return replay
         if action == "motion":
             # Share a completed projection across tabs without starting duplicate scans.
             with self.playback_lock:
@@ -430,8 +446,8 @@ class Workspace:
             return self.signals(key)
         if self.study and self.runs[key]["meta"]["scenario"] == self.study.scenario:
             if action in ("network", "link", "witnesses"):
-                start = bounded(data["from"], 180000)
-                end = bounded(data["to"], 180000)
+                start = bounded(data["from"], self.study.info["duration"])
+                end = bounded(data["to"], self.study.info["duration"])
                 if action == "network":
                     return self.study.network(start, end)
                 if action == "witnesses":
@@ -449,12 +465,14 @@ class Workspace:
             if action == "sample":
                 return self.study.overview
             if action == "origin":
-                return self.study.entry_source(data["entry"])
+                return self.study.entry_source(data["route_id"])
             if action == "spans":
                 return self.study.trace(data["trace"])
             if action == "detail":
                 return self.study.detail(
-                    data["actor"], bounded(data["from"], 180000), bounded(data["to"], 180000)
+                    data["actor"],
+                    bounded(data["from"], self.study.info["duration"]),
+                    bounded(data["to"], self.study.info["duration"]),
                 )
         if action == "open":
             return self.contents(key)
@@ -466,14 +484,15 @@ class Workspace:
             return self.call("experiments.compare", path=other["path"], other=path)
         if action == "follow":
             return self.follow(run, data)
+        if action == "paired_failure":
+            return {"event": self.paired_failure(run, data["name"])}
         if action == "trace":
             root = event_id(data["root"])
             offset = bounded(data.get("offset", 0), 2**64 - 1)
             return self.call("events.query", path=path, root=root, limit=10000, offset=offset)
         if action == "losses":
-            start = bounded(data["from"], end - 1)
-            stop = bounded(data["to"], end)
-            mode = run["meta"]["mode"]
+            start = instant(data["from"], end)
+            stop = instant(data["to"], end, inclusive=True)
             page = self.call(
                 "events.query",
                 path=path,
@@ -486,25 +505,22 @@ class Workspace:
                 offset=bounded(data.get("offset", 0), 2**64 - 1),
                 limit=50,
             )
-            # This list alone can follow the recorded representative of
-            # a group. The inspector must verify it against the checkpoint.
-            if mode == "metrics":
-                events_for_studio(page, mode)
-            return {**page, "mode": mode, "from": start, "to": stop}
+            return {**page, "from": start, "to": stop}
         if action == "events":
             params = {k: data[k] for k in ("kind", "target", "offset") if k in data}
             page = self.call("events.query", path=path, limit=50, failures_only=True, **params)
-            return events_for_studio(page, run["meta"]["mode"])
+            return page
         if action == "frame":
-            tick = bounded(data["tick"], end - 1)
+            tick = instant(data["tick"], end)
             return self.frame(key, tick, data["service"])
         if action == "series":
-            start = bounded(data["from"], end - 1)
-            stop = bounded(data["to"], end)
-            width = max(1, math.ceil((stop - start) / 180))
-            if run["meta"]["mode"] == "metrics" or (start == 0 and stop == end and width > 1):
-                bucket = run["meta"]["bucket_ms"]
-                width = math.ceil(width / bucket) * bucket
+            start = instant(data["from"], end)
+            stop = instant(data["to"], end, inclusive=True)
+            bucket = run["meta"]["bucket_ms"]
+            unit = bucket if start == 0 and stop == end and end > 180 else min(1, bucket)
+            width = round(
+                unit * max(1, math.ceil(bucket_count(round(stop - start, 9), unit) / 180)), 9
+            )
             specs = data["tracks"]
             if (
                 not isinstance(specs, list)
@@ -521,18 +537,23 @@ class Workspace:
             return self._series(key, start, stop, width, specs)
         raise ValueError("Unknown workspace action")
 
-    def _overview(self, key: int, width: int, tracks: tuple[tuple[str, str | None], ...]) -> Object:
+    def _overview(
+        self, key: int, width: float, tracks: tuple[tuple[str, str | None], ...]
+    ) -> Object:
         specs = [
             {"metric": name, "service": service} if service else {"metric": name}
             for name, service in tracks
         ]
         return self._series(key, 0, self.runs[key]["meta"]["end_ms"], width, specs)
 
-    def _series(self, key: int, start: int, stop: int, width: int, specs: list[Object]) -> Object:
+    def _series(
+        self, key: int, start: float, stop: float, width: float, specs: list[Object]
+    ) -> Object:
         path = self.runs[key]["path"]
+        stop = min(stop, self.runs[key]["meta"]["end_ms"])
         queries = []
         for spec in specs:
-            allowed = {"metric", "route", "service", "replica", "destination", "status"}
+            allowed = {"metric", "route", "service", "replica", "destination", "protocol", "status"}
             params = {k: spec[k] for k in allowed if k in spec}
             queries.append(
                 (
@@ -546,21 +567,24 @@ class Workspace:
             ]
         }
 
-    def _frame(self, key: int, tick: int, service: str) -> Object:
+    def _frame(self, key: int, tick: float, service: str) -> Object:
         path = self.runs[key]["path"]
         graph = self.contents(key)["graph"]
         nodes = {n["id"]: n for n in graph["nodes"]}
         node = nodes[service]
+        # Only report failures at this instant. Including later events makes
+        # the inspector attribute them to the wrong worker state.
+        stop = f"{Decimal(str(tick)) + Decimal('0.000000001'):f}ms"
         # Decode this recording once for all reads of the same instant.
         reads = [
             ("recording.open", {"path": path}),
             ("simulation.inspect", {"at_ms": tick}),
             (
                 "events.query",
-                {"from_ms": tick, "to_ms": tick + 1, "failures_only": True, "limit": 10000},
+                {"from_ms": tick, "to_ms": stop, "failures_only": True, "limit": 10000},
             ),
         ]
-        if node["kind"] == "database":
+        if node.get("max_connections") is not None:
             reads.append(
                 (
                     "metrics.query",
@@ -568,7 +592,7 @@ class Workspace:
                         "service": service,
                         "metric": "database.refused",
                         "from_ms": tick,
-                        "to_ms": tick + 1,
+                        "to_ms": stop,
                         "bucket_ms": 1,
                     },
                 )
@@ -580,16 +604,23 @@ class Workspace:
         def replicas(n):
             return [actors[f"{n['id']}-{i}"] for i in range(n["replicas"])]
 
-        rows = replicas(node)
+        rows = [{**r, "open": r["postgres_sessions"]} for r in replicas(node)]
         clients = []
         for edge in graph["edges"]:
             if edge["target"] != service:
                 continue
             src = nodes[edge["source"]]
-            pools = [r["pools"][service] for r in replicas(src)]
+            pools = []
+            for replica in replicas(src):
+                by_peer = replica["pools"]
+                key_name = service if service in by_peer else service + "#" + edge["protocol"]
+                pools.append(by_peer[key_name])
             clients.append(
                 {
                     "name": src["id"],
+                    "protocol": edge["protocol"],
+                    "outstanding": [p["outstanding_by_replica"] for p in pools],
+                    "active": sum(sum(p["outstanding_by_replica"].values()) for p in pools),
                     "replicas": len(pools),
                     "minimum": edge["pool"]["min_size"],
                     "busy": sum(p["busy"] for p in pools),
@@ -599,9 +630,8 @@ class Workspace:
         clients.sort(key=lambda c: (-c["minimum"] * c["replicas"], c["name"]))
         requests = [r for r in snap["requests"] if r["route"] in node["routes"]]
         refused = 0
-        if node["kind"] == "database":
-            # The counter also includes refused warm-up opens. Grouped route
-            # events alone cannot tell us this number.
+        if node.get("max_connections") is not None:
+            # Include refused warm-up opens that have no request events.
             points = metrics[0]["data"]["points"]
             refused = sum(p["count"] for p in points)
         return dict(
@@ -610,7 +640,7 @@ class Workspace:
             clients=clients,
             refused=refused,
             limit=(node["max_connections"] or 0) * len(rows),
-            events=events_for_studio(events["data"], self.runs[key]["meta"]["mode"])["events"],
+            events=events["data"]["events"],
             more=events["data"]["next_offset"] is not None,
             replicas=[{k: r[k] for k in ("busy", "workers", "queued", "open")} for r in rows],
             requests=[
@@ -656,7 +686,10 @@ class Handler(BaseHTTPRequestHandler):
             "build.js",
             "build.css",
             "layout.js",
+            "timing.js",
             "instrument.js",
+            "evidence.js",
+            "patterns.js",
             "catalog.js",
             "impact.js",
             "system.js",
@@ -708,66 +741,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=PROJECT / "target/release/rlab")
     parser.add_argument("--examples", type=Path, default=PROJECT / "examples")
-    parser.add_argument(
-        "--study", type=Path, help="Local filtered S_78126003 CSV alongside recordings"
-    )
+    parser.add_argument("--study", type=Path, help="Local filtered trace CSV alongside recordings")
     parser.add_argument("--port", type=int, default=49175)
     parser.add_argument("recordings", type=Path, nargs="*")
-    parser.add_argument(
-        "--broadcast",
-        action="store_true",
-        help="Simulate three billion-request runs before opening Studio.",
-    )
     args = parser.parse_args()
     if args.study and not args.recordings:
         parser.error("--study needs its matching RLab recordings.")
-    if args.broadcast and args.recordings:
-        parser.error("Choose --broadcast or existing recordings.")
     with (
         tempfile.TemporaryDirectory(prefix="rlab-ui-") as folder,
         ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server,
     ):
         ws = Workspace(args.binary.resolve(), Path(folder), args.examples)
         server.workspace = ws
-        if args.broadcast:
-            for cap in (80, 96, 64):
-                print(f"Simulating Broadcast with {cap} database sessions…", flush=True)
-                ws.model(
-                    {
-                        "name": f"Final · {cap} sessions",
-                        "docs": broadcast(cap),
-                        "scenario": "live_final",
-                        "replicas": [],
-                    }
-                )
-        elif args.recordings:
+        if args.recordings:
             for path in args.recordings:
                 ws.add(path.resolve(), path.stem)
             if args.study:
                 ws.study = Study(source(args.study))
                 if not any(r["meta"]["scenario"] == ws.study.scenario for r in ws.runs):
-                    parser.error("--study needs a matching S_78126003 recording.")
-        else:
-            for size in (12, 15):
-                ws.model(
-                    {
-                        "name": f"Black Friday · Search × {size}",
-                        "docs": ws.docs("black-friday"),
-                        "scenario": "sale",
-                        "replicas": [f"search={size}"],
-                    }
-                )
-            for size in (2, 3):
-                ws.model(
-                    {
-                        "name": f"Exchange · Lookup × {size}",
-                        "docs": exchange(),
-                        "scenario": "market_open",
-                        "details": True,
-                        "replicas": [f"nyc_lookup={size}"],
-                    }
-                )
-        ws.contents(len(ws.runs) - 1)
+                    parser.error("--study needs a matching recording.")
+            ws.contents(len(ws.runs) - 1)
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)
         server.serve_forever()
 

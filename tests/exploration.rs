@@ -7,46 +7,46 @@ use std::{
 
 const SCENE: &str = "
 actors:
-  - type: service
+  - id: search
     name: search
     replicas: {min: 1, max: 3}
     workers: 4
     routes:
-      - {endpoint_name: find, protocol: http1, local_work_ms: 1}
+      - {id: find, endpoint_name: find, protocol: http1, latency_ms: {p0: 1, p100: 1}}
     connections:
       - {target: catalog, protocol: postgres_simple, timeout_ms: 10, pool: {size: 5, min_size: 2}}
-  - type: service
+  - id: cart
     name: cart
     workers: 4
     routes:
-      - {endpoint_name: submit, protocol: http1, local_work_ms: 1}
+      - {id: submit, endpoint_name: submit, protocol: http1, latency_ms: {p0: 1, p100: 1}}
     connections:
       - {target: price, protocol: http1, timeout_ms: 20, pool: {size: 4}}
-  - type: service
+  - id: price
     name: price
     workers: 4
     routes:
-      - {endpoint_name: quote, protocol: http1, local_work_ms: 1}
+      - {id: quote, endpoint_name: quote, protocol: http1, latency_ms: {p0: 1, p100: 1}}
     connections:
       - {target: catalog, protocol: postgres_simple, timeout_ms: 10, pool: {size: 5}}
-  - type: postgres
+  - id: catalog
     name: catalog
     max_connections: 6
     workers: 6
     operations:
-      - {operation_name: read, protocol: postgres_simple, local_work_ms: 1}
+      - {id: read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 1, p100: 1}}
 ";
 const SCENARIOS: &str = "
 scenarios:
   - name: sale
     duration: 100ms
     workload:
-      - {journey: buy, rps: 100}
+      - {id: w0001, journey: buy, rps: 100}
     journeys:
       - alias: buy
         entry: cart.submit
-        calls: [{target: price.quote}]
-      - {entry: price.quote, calls: [{target: catalog.read}]}
+        calls: [{id: c0001, target: price.quote}]
+      - {entry: price.quote, calls: [{id: c0001, target: catalog.read}]}
 ";
 const RULES: &str = "
 invariants:
@@ -129,7 +129,12 @@ fn overcommitted_pool_ceiling_is_distinct_from_observed_refusals() {
             5 * (i + 2)
         );
         assert_eq!(row["replicas"], json!({"search":i+1}));
-        assert_eq!(row["reports"], direct);
+        // Accounting covers the sweep up to this point.
+        let mut point = row["reports"].clone();
+        point[0]["calibration"]["work"] = Value::Null;
+        let mut single = direct;
+        single[0]["calibration"]["work"] = Value::Null;
+        assert_eq!(point, single);
     }
 }
 
@@ -255,24 +260,16 @@ fn sampled_and_boundary_sweeps_report_partial_evidence() {
     {
         assert_eq!(row["replicas"], json!({"cart":cart,"search":search}));
     }
-    let sample = |seed: &str| {
+    let sample = || {
         cli(
             &scene,
-            &[
-                "explore",
-                "--strategy",
-                "sampled",
-                "--budget",
-                "5",
-                "--seed",
-                seed,
-            ],
+            &["explore", "--strategy", "sampled", "--budget", "5"],
             3,
         )
     };
-    let subset = sample("19");
-    assert_eq!(subset, sample("19"));
-    assert_ne!(subset["configurations"], sample("20")["configurations"]);
+    let subset = sample();
+    assert_eq!(subset, sample());
+
     assert_eq!(subset["executed"], 5);
     assert_eq!(subset["unexplored"], 7);
     let all = cli(&scene, &["explore"], 0);
@@ -284,7 +281,12 @@ fn sampled_and_boundary_sweeps_report_partial_evidence() {
             .iter()
             .find(|other| other["replicas"] == row["replicas"])
             .unwrap();
-        assert_eq!(row["reports"], found["reports"]);
+        let strip_work = |v: &Value| {
+            let mut reports = v["reports"].clone();
+            reports[0]["calibration"]["work"] = Value::Null;
+            reports
+        };
+        assert_eq!(strip_work(row), strip_work(found));
     }
     let matrix = output(
         &scene,
@@ -414,30 +416,29 @@ fn graph_filter_preserves_actual_calls_and_idle_edges_are_distinct() {
 fn scaling_an_unrelated_idle_service_cannot_reseed_a_random_balancer() {
     let scene="
 actors:
-  - type: service
+  - id: a
     name: a
     replicas: {min: 1, max: 2}
     workers: 1
-    routes: [{endpoint_name: idle, protocol: http1, local_work_ms: 0}]
-  - type: service
+    routes: [{id: idle, endpoint_name: idle, protocol: http1, latency_ms: {p0: 0, p100: 0}}]
+  - id: b
     name: b
     workers: 5
-    routes: [{endpoint_name: page, protocol: http1, local_work_ms: 1}]
+    routes: [{id: page, endpoint_name: page, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
     connections:
       - {target: db, balance: random, protocol: postgres_simple, timeout_ms: 100, pool: {size: 10, min_size: 4}}
-  - type: postgres
+  - id: db
     name: db
     workers: 4
     replicas: 2
     max_connections: 10
-    operations: [{operation_name: get, protocol: postgres_simple, local_work_ms: 1}]
+    operations: [{id: get, operation_name: get, protocol: postgres_simple, latency_ms: {p0: 1, p100: 1}}]
 ";
     let scenarios = "
 scenarios:
   - name: test
-    seed: 6
     duration: 10ms
-    workload: [{rps: 1000, journey: b.page}]
+    workload: [{id: w0001, rps: 1000, journey: b.page}]
 ";
     let output = invoke(
         scene,

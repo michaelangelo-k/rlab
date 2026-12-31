@@ -1,95 +1,179 @@
 scenarios:
-  - name: sale
-    duration: 6s
-    seed: 42
-    # Extra traffic overlaps the background load from t=1s to t=4s.
-    workload:
-      - {journey: browse, rps: 6000, deadline_ms: 180}
-      - {journey: browse, rps: 18000, deadline_ms: 180, start: 1s, duration: 3s}
-      - {journey: buy, rps: 2000, deadline_ms: 180}
-      - {journey: buy, rps: 4000, deadline_ms: 180, start: 1s, duration: 3s}
-      - {journey: product, rps: 3000, deadline_ms: 180}
-      - {journey: cart, rps: 2000, deadline_ms: 180}
-      - {journey: delivery, rps: 1000, deadline_ms: 180}
-      - {journey: signin, rps: 1000, deadline_ms: 180}
-      - {journey: history, rps: 1000, deadline_ms: 180}
-      - {journey: suggest, rps: 2000, deadline_ms: 180}
-    journeys:
-      - entry: storefront.results
-        alias: browse
-        calls:
-          - target: search.find
-          - target: facets.build
-          - target: promotions.list
-          - target: ads.offer
-          - target: recommendations.suggest
-      - entry: checkout.quote
-        alias: buy
-        calls:
-          - target: catalog.price
-          - target: basket.read
-          - target: fraud.assess
-          - target: tax.estimate
-          - target: shipping.cost
-      - entry: search.find
-        calls:
-          - target: catalog.find
-          - target: synonyms.expand
-          - target: index.lookup
-          - target: visibility.filter
-      - entry: details.show
-        alias: product
-        calls:
-          - target: inventory.available
-          - target: variants.list
-          - target: reviews.latest
-          - target: media.images
-          - target: descriptions.copy
-          - target: sizechart.lookup
-          - target: promotions.list
-          - target: recommendations.suggest
-      - entry: cart.add
-        alias: cart
-        calls:
-          - target: basket.write
-          - target: reservations.hold
-          - target: inventory.available
-          - target: limits.check
-          - target: loyalty.balance
-          - target: coupons.check
-      - entry: dispatch.track
-        alias: delivery
-        calls:
-          - target: carrier.status
-          - target: parcels.locate
-          - target: shipments.read
-          - target: addresses.resolve
-          - target: deliverytime.estimate
-          - target: proof.lookup
-      - entry: account.open
-        alias: signin
-        calls:
-          - target: identity.verify
-          - target: tokens.create
-          - target: sessions.load
-          - target: profiles.load
-          - target: preferences.read
-          - target: consent.read
-      - entry: orders.list
-        alias: history
-        calls:
-          - target: receipts.fetch
-          - target: returns.status
-          - target: invoices.list
-          - target: refunds.pending
-          - target: payments.history
-          - target: shipments.read
-      - entry: suggestions.type
-        alias: suggest
-        calls:
-          - target: spelling.correct
-          - target: trending.terms
-          - target: completions.lookup
-          - target: categories.list
-          - target: brands.list
-          - target: synonyms.expand
+- name: sale
+  duration: 6s
+  workload:
+  - id: w0001
+    journey: browse
+    rps: 6000
+    timeout_ms: 180
+  - id: w0002
+    journey: browse
+    rps: 18000
+    timeout_ms: 180
+    start: 1s
+    duration: 3s
+  - id: w0003
+    journey: buy
+    rps: 2000
+    timeout_ms: 180
+  - id: w0004
+    journey: buy
+    rps: 4000
+    timeout_ms: 180
+    start: 1s
+    duration: 3s
+  - id: w0005
+    journey: product
+    rps: 3000
+    timeout_ms: 180
+  - id: w0006
+    journey: cart
+    rps: 2000
+    timeout_ms: 180
+  - id: w0007
+    journey: delivery
+    rps: 1000
+    timeout_ms: 180
+  - id: w0008
+    journey: signin
+    rps: 1000
+    timeout_ms: 180
+  - id: w0009
+    journey: history
+    rps: 1000
+    timeout_ms: 180
+  - id: w0010
+    journey: suggest
+    rps: 2000
+    timeout_ms: 180
+  journeys:
+  - entry: storefront.results
+    alias: browse
+    calls:
+    - id: c0001
+      target: search.find
+    - id: c0002
+      target: facets.build
+    - id: c0003
+      target: promotions.list
+    - id: c0004
+      target: ads.offer
+    - id: c0005
+      target: recommendations.suggest
+  - entry: checkout.quote
+    alias: buy
+    calls:
+    - id: c0001
+      target: catalog.price
+    - id: c0002
+      target: basket.read
+    - id: c0003
+      target: fraud.assess
+    - id: c0004
+      target: tax.estimate
+    - id: c0005
+      target: shipping.cost
+  - entry: search.find
+    calls:
+    - id: c0001
+      target: catalog.find
+    - id: c0002
+      target: synonyms.expand
+    - id: c0003
+      target: index.lookup
+    - id: c0004
+      target: visibility.filter
+  - entry: details.show
+    alias: product
+    calls:
+    - id: c0001
+      target: inventory.available
+    - id: c0002
+      target: variants.list
+    - id: c0003
+      target: reviews.latest
+    - id: c0004
+      target: media.images
+    - id: c0005
+      target: descriptions.copy
+    - id: c0006
+      target: sizechart.lookup
+    - id: c0007
+      target: promotions.list
+    - id: c0008
+      target: recommendations.suggest
+  - entry: cart.add
+    alias: cart
+    calls:
+    - id: c0001
+      target: basket.write
+    - id: c0002
+      target: reservations.hold
+    - id: c0003
+      target: inventory.available
+    - id: c0004
+      target: limits.check
+    - id: c0005
+      target: loyalty.balance
+    - id: c0006
+      target: coupons.check
+  - entry: dispatch.track
+    alias: delivery
+    calls:
+    - id: c0001
+      target: carrier.status
+    - id: c0002
+      target: parcels.locate
+    - id: c0003
+      target: shipments.read
+    - id: c0004
+      target: addresses.resolve
+    - id: c0005
+      target: deliverytime.estimate
+    - id: c0006
+      target: proof.lookup
+  - entry: account.open
+    alias: signin
+    calls:
+    - id: c0001
+      target: identity.verify
+    - id: c0002
+      target: tokens.create
+    - id: c0003
+      target: sessions.load
+    - id: c0004
+      target: profiles.load
+    - id: c0005
+      target: preferences.read
+    - id: c0006
+      target: consent.read
+  - entry: orders.list
+    alias: history
+    calls:
+    - id: c0001
+      target: receipts.fetch
+    - id: c0002
+      target: returns.status
+    - id: c0003
+      target: invoices.list
+    - id: c0004
+      target: refunds.pending
+    - id: c0005
+      target: payments.history
+    - id: c0006
+      target: shipments.read
+  - entry: suggestions.type
+    alias: suggest
+    calls:
+    - id: c0001
+      target: spelling.correct
+    - id: c0002
+      target: trending.terms
+    - id: c0003
+      target: completions.lookup
+    - id: c0004
+      target: categories.list
+    - id: c0005
+      target: brands.list
+    - id: c0006
+      target: synonyms.expand

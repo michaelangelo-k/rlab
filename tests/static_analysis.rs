@@ -7,32 +7,32 @@ const EMPTY: &str = "invariants: []";
 const DB_KEY: &str = "database_pools_fit_capacity store";
 const DB: &str = "
 actors:
-  - type: service
+  - id: api
     name: api
     replicas: 3
     workers: 4
-    routes: [{endpoint_name: page, protocol: http1, local_work_ms: 0}]
+    routes: [{id: page, endpoint_name: page, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
     connections:
       - {target: store, protocol: postgres_simple, timeout_ms: 20, pool: {size: 30}}
-  - type: service
+  - id: reporting
     name: reporting
     replicas: 2
     workers: 4
-    routes: [{endpoint_name: report, protocol: http1, local_work_ms: 0}]
+    routes: [{id: report, endpoint_name: report, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
     connections:
       - {target: store, protocol: postgres_simple, timeout_ms: 20, pool: {size: 5}}
-  - type: postgres
+  - id: store
     name: store
     workers: 100
     max_connections: 100
-    operations: [{operation_name: read, protocol: postgres_simple, local_work_ms: 1}]
+    operations: [{id: read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 1, p100: 1}}]
 ";
 const TRAFFIC: &str = "
 scenarios:
   - name: one
-    duration: 1ms
-    workload: [{journey: api.page, rps: 1000}]
-    journeys: [{entry: api.page, calls: [{target: store.read, count: 2}]}]";
+    duration: 100ms
+    workload: [{id: w0001, journey: api.page, rps: 100}]
+    journeys: [{entry: api.page, calls: [{id: c0001, target: store.read, count: 2}]}]";
 
 #[test]
 fn shared_pools_count_once_and_idle_clients_still_own_their_capacity() {
@@ -52,7 +52,7 @@ fn shared_pools_count_once_and_idle_clients_still_own_their_capacity() {
         assert_eq!(db["unsatisfiable_minimums"], false);
         assert_eq!(run["database_capacity"], valid["database_capacity"]);
         assert_eq!(run["failed_requests"], 0);
-        assert_eq!(run["peak_connections"]["store-0"], 2);
+        assert_eq!(run["peak_connections"]["store-0"], 6);
         assert_eq!(run["violations"], valid["violations"]);
         if code == 1 {
             let f = &valid["violations"][DB_KEY];
@@ -75,10 +75,10 @@ fn an_impossible_minimum_fails_even_before_the_first_arrival() {
         .replace("size: 30", "size: 30, min_size: 30")
         .replace("size: 5", "size: 5, min_size: 5")
         .replace("max_connections: 100", "max_connections: 99");
-    let empty = TRAFFIC.replace("rps: 1000", "rps: 1");
+    let empty = TRAFFIC.replace("rps: 100", "rps: 1");
     let valid = &invoke(&full, &empty, EMPTY, &["run", "--validate-only"], 1)["configuration"];
     let run = invoke(&full, &empty, EMPTY, &["run"], 1);
-    assert_eq!(run["requests"], 0);
+    assert_eq!(run["requests"], 1);
     assert_eq!(valid["violations"][DB_KEY], run["violations"][DB_KEY]);
     assert_eq!(valid["database_capacity"]["store"]["minimum_sessions"], 100);
     assert_eq!(
@@ -96,30 +96,30 @@ fn an_impossible_minimum_fails_even_before_the_first_arrival() {
 
 const CHAIN: &str = "
 actors:
-  - type: service
+  - id: a
     name: a
     workers: 8
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 1}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 2500, p100: 2500}}]
     connections:
       - {target: b, protocol: http1, timeout_ms: 5000, propagate_deadline: true, pool: {size: 8}}
-  - type: service
+  - id: b
     name: b
     workers: 8
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 1, on_disconnect: continue}]
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 2500, p100: 2500}, on_disconnect: continue}]
     connections:
       - {target: c, protocol: http1, timeout_ms: 3000, propagate_deadline: true, retry: {max_attempts: 2}, pool: {size: 8}}
-  - type: service
+  - id: c
     name: c
     workers: 8
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 2500}]";
+    routes: [{id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 2500, p100: 2500}}]";
 const JOURNEY: &str = "
 scenarios:
   - name: one
     duration: 1ms
-    workload: [{journey: a.get, rps: 1000}]
+    workload: [{id: w0001, journey: a.get, rps: 1000}]
     journeys:
-      - {entry: a.get, calls: [{target: b.get}]}
-      - {entry: b.get, calls: [{target: c.get}]}";
+      - {entry: a.get, calls: [{id: c0001, target: b.get}]}
+      - {entry: b.get, calls: [{id: c0001, target: c.get}]}";
 const RETRY: &str = "retry_budget_fits_deadline a.get -> b.get -> c.get";
 
 #[test]
@@ -158,7 +158,7 @@ fn forwarding_limits_detached_work_but_cannot_rescue_the_callers_deadline() {
 }
 
 #[test]
-fn conditional_paths_expose_budgets_even_if_this_seed_never_takes_them() {
+fn conditional_paths_expose_budgets_even_when_inactive() {
     for branch in ["b", "c"] {
         let optional = JOURNEY.replace(
             &format!("target: {branch}.get"),
@@ -215,8 +215,8 @@ fn duplicate_edges_with_shared_prerequisites_reserve_the_longest_chain_once() {
     // Two 1000ms prerequisites run concurrently after the first call.
     // Copies of the terminal call each wait for both. The longest path
     // includes three timers and no repeated segments.
-    let steps = "{target: c.get, id: first}, {target: c.get, id: left, after: [first]}, {target: c.get, id: right, after: [first]}, {target: c.get, count: 3, after: [left, right]}, {target: c.get, after: [left, right]}";
-    let journey = JOURNEY.replace("{target: c.get}", steps);
+    let steps = "{target: c.get, id: first}, {target: c.get, id: left, after: [first]}, {target: c.get, id: right, after: [first]}, {id: c0004, target: c.get, count: 3, after: [left, right]}, {id: c0005, target: c.get, after: [left, right]}";
+    let journey = JOURNEY.replace("{id: c0001, target: c.get}", steps);
     for deadline in [2999, 3000] {
         let scene = CHAIN
             .replace("max_attempts: 2", "max_attempts: 1")
@@ -244,7 +244,7 @@ fn duplicate_edges_with_shared_prerequisites_reserve_the_longest_chain_once() {
 #[test]
 fn a_plan_filters_scenarios_before_projecting_checks() {
     let journeys = format!(
-        "{JOURNEY}\n  - name: idle\n    duration: 1ms\n    workload: [{{journey: a.get, rps: 1000}}]"
+        "{JOURNEY}\n  - name: idle\n    duration: 1ms\n    workload: [{{id: w0001, journey: a.get, rps: 1000}}]"
     );
     let all = invoke_all(CHAIN, &journeys, EMPTY, &["plan"], 0);
     let some = invoke_all(CHAIN, &journeys, EMPTY, &["plan", "--scenario", "idle"], 0);
@@ -264,11 +264,11 @@ fn placement_can_exhaust_a_single_database_even_when_the_fleet_fits() {
         .replace("max_connections: 100", "replicas: 2\n    max_connections: 6")
         .replace("    connections:\n      - {target: store, protocol: postgres_simple, timeout_ms: 20, pool: {size: 5}}\n","");
     let work = TRAFFIC
-        .replace("duration: 1ms", "duration: 2ms")
-        .replace("rps: 1000", "rps: 9000")
+        .replace("duration: 100ms", "duration: 2ms")
+        .replace("rps: 100", "rps: 9000")
         .replace("count: 2", "count: 1");
     let mut previous = None;
-    for (balance, refused, x, y) in [("round_robin", 3, 6, 3), ("least_loaded", 0, 5, 4)] {
+    for balance in ["round_robin", "least_outstanding_requests"] {
         let config = scene.replace(
             "target: store,",
             &format!("target: store, balance: {balance},"),
@@ -286,10 +286,19 @@ fn placement_can_exhaust_a_single_database_even_when_the_fleet_fits() {
         let sweep = invoke_all(&config, &work, EMPTY, &["explore"], 1);
         let row = &sweep["configurations"][0];
         let r = &row["reports"][0];
-        assert_eq!(row["capacity"]["store"]["refusals"], refused);
+        let refused = row["capacity"]["store"]["refusals"].as_u64().unwrap();
+        let x = r["peak_connections"]["store-0"].as_u64().unwrap();
+        let y = r["peak_connections"]["store-1"].as_u64().unwrap();
+        if balance == "round_robin" {
+            assert_eq!((refused, x, y), (3, 6, 3));
+        }
+        // With client-local tie breaking, each side can admit at most six.
+        // Each refused first attempt corresponds to a full server.
+        assert!(x <= 6 && y <= 6 && x + y <= 9);
+        if refused > 0 {
+            assert_eq!(x.max(y), 6);
+        }
         assert_eq!(r["failed_requests"], refused);
-        assert_eq!(r["peak_connections"]["store-0"], x);
-        assert_eq!(r["peak_connections"]["store-1"], y);
         assert_eq!(r["database_capacity"], valid["database_capacity"]);
         assert!(r["violations"][DB_KEY].is_null());
         assert_eq!(
@@ -340,7 +349,7 @@ fn optional_and_repeated_calls_do_not_mask_a_larger_required_reservation() {
     // required span, once, regardless of which declaration appears first.
     // The first step reserves 6s, its successor reserves 12s in
     // total and the optional third call would need 18s.
-    let optional = "{target: c.get, probability_ppm: 100, after: [last]}";
+    let optional = "{id: c0001, target: c.get, probability_ppm: 100, after: [last]}";
     let first = "{target: c.get, id: first}";
     let last = "{target: c.get, id: last, after: [first]}";
     for order in [
@@ -348,7 +357,7 @@ fn optional_and_repeated_calls_do_not_mask_a_larger_required_reservation() {
         [first, last, optional],
         [last, optional, first],
     ] {
-        let work = JOURNEY.replace("{target: c.get}", &order.join(", "));
+        let work = JOURNEY.replace("{id: c0001, target: c.get}", &order.join(", "));
         let valid = &invoke(CHAIN, &work, EMPTY, &["run", "--validate-only"], 1)["configuration"];
         assert_eq!(valid["occurrences"], 1);
         let why = valid["violations"][RETRY]["evidence"].as_str().unwrap();
@@ -363,8 +372,8 @@ fn an_optional_call_can_be_the_only_path_that_exceeds_the_budget() {
     let mandatory = invoke(&scene, JOURNEY, EMPTY, &["run", "--validate-only"], 0);
     assert_eq!(mandatory["configuration"]["occurrences"], 0);
     let work = JOURNEY.replace(
-        "{target: c.get}",
-        "{target: c.get, id: first}, {target: c.get, probability_ppm: 1, after: [first]}",
+        "{id: c0001, target: c.get}",
+        "{target: c.get, id: first}, {id: c0002, target: c.get, probability_ppm: 1, after: [first]}",
     );
     let v = invoke(&scene, &work, EMPTY, &["run", "--validate-only"], 1);
     let why = v["configuration"]["violations"][RETRY]["evidence"]
@@ -426,5 +435,92 @@ fn receiver_cancellation_delay_matters_only_without_a_visible_deadline() {
             r["routes"]["b.get"]["detached_ms"],
             if visible { 0 } else { 250 }
         );
+    }
+}
+
+#[test]
+fn self_pool_can_maximize_full_and_minimum_excess_at_different_replica_counts() {
+    let scene = "
+actors:
+  - id: api
+    name: api
+    workers: 4
+    replicas: {min: 1, max: 2}
+    routes: [{id: page, endpoint_name: page, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
+    connections:
+      - {target: store, protocol: postgres_simple, timeout_ms: 20, pool: {size: 5, min_size: 5}}
+  - id: store
+    name: store
+    workers: 10
+    replicas: {min: 1, max: 2}
+    max_connections: 10
+    operations: [{id: read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 1, p100: 1}}]
+    connections:
+      - {target: store, protocol: postgres_simple, timeout_ms: 20, pool: {size: 11, min_size: 1}}
+";
+    let plan = invoke_all(scene, TRAFFIC, EMPTY, &["plan"], 0);
+    let bounds = &plan["capacity"]["store"];
+    // Full excess = 5a + d. Warm excess = 5a - 9d.
+    for (name, replicas, demand, limit) in [
+        ("worst_case", "store=2", 12, 20),
+        ("worst_case_minimums", "store=1", 11, 10),
+    ] {
+        let c = invoke(
+            scene,
+            TRAFFIC,
+            EMPTY,
+            &[
+                "run",
+                "--validate-only",
+                "--replicas",
+                "api=2",
+                "--replicas",
+                replicas,
+            ],
+            1,
+        );
+        let point = &c["configuration"]["database_capacity"]["store"];
+        assert_eq!(point["minimum_sessions"], demand);
+        assert_eq!(point["session_limit"], limit);
+        assert_eq!(point["unsatisfiable_minimums"], demand > limit);
+        assert_eq!(&bounds[name], point);
+        if demand > limit {
+            assert_eq!(
+                plan["worst_case_configuration"]["one"]["violations"][DB_KEY],
+                c["configuration"]["violations"][DB_KEY]
+            );
+        }
+    }
+    let pinned = invoke_all(scene, TRAFFIC, EMPTY, &["plan", "--replicas", "store=2"], 0);
+    assert_eq!(
+        pinned["capacity"]["store"]["worst_case_minimums"]["unsatisfiable_minimums"],
+        false
+    );
+    assert!(
+        pinned["worst_case_configuration"]["one"]["violations"][DB_KEY]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("Full pools")
+    );
+}
+
+#[test]
+fn configuration_evidence_preserves_a_picosecond_beyond_three_hours() {
+    for (wait, code) in [("10800000", 0), ("10800000.000000001", 1)] {
+        let scene = DB.replace(
+            "timeout_ms: 20, pool: {size: 30}",
+            &format!("timeout_ms: 10800000, pool: {{size: 30, queue_capacity: 1, acquire_timeout_ms: {wait}}}"),
+        );
+        let report = invoke(&scene, TRAFFIC, EMPTY, &["run", "--validate-only"], code);
+        let failures = report["configuration"]["violations"].as_object().unwrap();
+        if code == 1 {
+            assert_eq!(failures.len(), 1);
+            assert_eq!(
+                failures.values().next().unwrap()["evidence"],
+                "Pool wait 10800000.000000001ms exceeds the 10800000ms timeout"
+            );
+        } else {
+            assert!(failures.is_empty());
+        }
     }
 }

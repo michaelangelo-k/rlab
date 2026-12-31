@@ -1,4 +1,4 @@
-import { cityName, roleName, serviceName, operationName, routeName } from "./display.js";
+import { operationName } from "./display.js";
 
 const sans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif';
 
@@ -37,10 +37,10 @@ const ink = "#1e293b",
   red = "#c33b33",
   teal = "#087d73";
 const successful = new Set(["2xx", "3xx", "ok"]);
-const demoOutcomes = { downstream: "Propagated", acquire_timeout: "No connection" };
+const outcomes = { downstream: "Propagated", acquire_timeout: "No connection" };
 const cap = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 
-function stateAt({ hop: h, named }, time) {
+function stateAt({ hop: h }, time) {
   if (time != null && h.start != null && time < h.start)
     return { text: "Pending", color: muted, pending: true };
   if (h.end == null) return { text: "No outcome", color: muted };
@@ -54,7 +54,7 @@ function stateAt({ hop: h, named }, time) {
     return { text: "Detached", color: "#925800", end: h.end };
   const kind = h.outcome;
   const text =
-    (named && demoOutcomes[kind]) ||
+    outcomes[kind] ||
     (kind === "ok" ? "OK" : kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()));
   const color =
     kind === "cancelled" ? muted : successful.has(kind) ? teal : kind === "downstream" ? indigo : red;
@@ -76,18 +76,6 @@ function html(parent, tag, style) {
 
 export function callTree(container, trace, select) {
   const { nodes, byId, rows, cols } = layout(trace);
-  const firstCity = cityName(trace.hops[0]?.service ?? "");
-  const city = firstCity && nodes.every((n) => cityName(n.hop.service ?? "") === firstCity) ? firstCity : "";
-  const header =
-    city &&
-    html(container, "div", {
-      position: "absolute",
-      left: "18px",
-      top: "13px",
-      font: "600 14px " + sans,
-      color: ink,
-    });
-  if (header) header.textContent = city;
   // Measure labels once. Keep the same column width throughout scrubbing,
   // even when an attempt first becomes visible in a long scrollable trace.
   const measured = new Set();
@@ -96,13 +84,7 @@ export function callTree(container, trace, select) {
     actionWidth = 0;
   for (const n of nodes) {
     const { service, route } = n.hop;
-    n.named = !!(city || cityName(service ?? ""));
-    if (!n.named) {
-      n.name = service ?? route;
-      n.action = service ? route.slice(service.length + 1) : "";
-      continue;
-    }
-    n.name = city ? roleName(service) : serviceName(service);
+    n.name = service ?? route;
     n.action = operationName(route);
     if (measured.has(route)) continue;
     measured.add(route);
@@ -112,12 +94,11 @@ export function callTree(container, trace, select) {
     pen.font = "14px " + sans;
     actionWidth = Math.max(actionWidth, pen.measureText(n.action).width);
   }
-  const demo = measured.size > 0;
   const minimum = Math.max((nameWidth * 13) / 16, (actionWidth * 12) / 14);
-  const column = demo ? Math.max(112, Math.ceil(minimum) + 18) : 134;
+  const column = Math.max(112, Math.ceil(minimum) + 18);
   const viewport = html(container, "div", {
     position: "absolute",
-    inset: city ? "34px 0 0" : "0",
+    inset: "0",
     overflow: "auto",
     overscrollBehavior: "contain",
     userSelect: "none",
@@ -167,7 +148,7 @@ export function callTree(container, trace, select) {
   fit.style.font = "12px Menlo,monospace";
   button("Zoom into call tree", "+", () => zoomBy(1.25));
 
-  const cardHeight = demo ? 190 : 166,
+  const cardHeight = 190,
     stepY = cardHeight + 12;
   let stepX,
     cardWidth,
@@ -191,13 +172,12 @@ export function callTree(container, trace, select) {
     if (!width || !height) return;
     // Fit an integral number of stations when the state inspector opens.
     // Only the operation stepper or a manual pan changes the first column.
-    columns = demo ? cap(Math.floor((width - 12) / column), 1, cols) : cols;
-    stepX = cap((width - (demo ? 12 : 28)) / columns, column, 296);
-    cardWidth = Math.min(stepX - (demo ? 8 : 16), 210);
+    columns = cap(Math.floor((width - 12) / column), 1, cols);
+    stepX = cap((width - 12) / columns, column, 296);
+    cardWidth = Math.min(stepX - 8, 210);
     nameSize = Math.min(16, Math.floor((16 * (cardWidth - 8)) / nameWidth));
     actionSize = Math.min(14, Math.floor((14 * (cardWidth - 8)) / actionWidth));
-    if (auto)
-      zoom = demo ? 1 : cap(Math.min((width - 12) / (stepX * cols), (height - 42) / (stepY * rows)), 0.76, 1);
+    if (auto) zoom = 1;
     const w = Math.ceil(Math.max(width, stepX * cols * zoom + 12));
     const h = Math.ceil(Math.max(height, stepY * rows * zoom + 42));
     left = (w - (cols - 1) * stepX * zoom) / 2;
@@ -220,7 +200,7 @@ export function callTree(container, trace, select) {
       y = top + selected.row * stepY * zoom;
     const dx = Math.min(width / 2, (stepX * zoom) / 2),
       dy = Math.min((height - 34) / 2, (stepY * zoom) / 2);
-    if (auto && demo && columns < cols) {
+    if (auto && columns < cols) {
       const first = cap(Math.round(viewport.scrollLeft / stepX), selected.col - columns + 1, selected.col);
       viewport.scrollLeft = Math.round(first * stepX);
     } else viewport.scrollLeft = cap(viewport.scrollLeft, x + dx - width, x - dx);
@@ -293,12 +273,12 @@ export function callTree(container, trace, select) {
     const h = n.hop,
       active = n === selected,
       { color, end, text: outcome, pending, final } = n.state;
-    const elapsed = end != null && h.start != null ? end - h.start + " ms" : "—";
+    const elapsed = end != null && h.start != null ? (end - h.start).toLocaleString("en-US") + " ms" : "—";
     const label =
       "#" +
       h.id +
       " · " +
-      (n.named ? routeName(h.route) : h.route) +
+      h.route +
       " · " +
       outcome +
       " · " +
@@ -315,7 +295,7 @@ export function callTree(container, trace, select) {
       cursor: "pointer",
       transform: "translate(" + n.col * stepX + " " + n.row * stepY + ")",
     });
-    const exact = [n.named && h.route, final && h.outcome].filter(Boolean).join(" · ");
+    const exact = [h.route, final && h.outcome].filter(Boolean).join(" · ");
     svg(g, "title", {}, exact ? label + "\n" + exact : label);
     svg(g, "rect", {
       x: -cardWidth / 2,
@@ -325,7 +305,7 @@ export function callTree(container, trace, select) {
       fill: "transparent",
     });
     const text = (s, y, size, fill, weight = 450, numeric = false) => {
-      if (n.named && !numeric) {
+      if (!numeric) {
         svg(g, "text", { y, "font-family": sans, "font-size": size, fill, "font-weight": weight }, s);
         return;
       }
@@ -338,24 +318,19 @@ export function callTree(container, trace, select) {
         s.length > max ? s.slice(0, max - 1) + "…" : s,
       );
     };
-    text("#" + h.id, n.named ? -74 : -62, n.named ? 12 : 11, muted, 450, true);
-    text(n.name, n.named ? -51 : -44, n.named ? nameSize : 12, pending ? muted : ink, 600);
-    text(n.action, n.named ? -31 : -28, n.named ? actionSize : 11, muted);
+    text("#" + h.id, -74, 12, muted, 450, true);
+    text(n.name, -51, nameSize, pending ? muted : ink, 600);
+    text(n.action, -31, actionSize, muted);
     if (active) svg(g, "circle", { r: 19, fill: "#fff", stroke: color, "stroke-width": 1.5 });
     svg(g, "circle", { r: 15, fill: active ? color : "white", stroke: color, "stroke-width": 2 });
     const number = String(n.index + 1);
     const size = Math.min(12, 40 / number.length);
     text(number, size * 0.35, size, active ? "white" : color, 600, true);
-    text(outcome, n.named ? 39 : 35, n.named ? (cardWidth >= 122 ? 14 : 13) : 12, color, 550);
-    text(
-      elapsed + (h.retry ? " · retry " + (h.attempt ?? "") : ""),
-      n.named ? 59 : 53,
-      n.named ? 13 : 11,
-      ink,
-    );
+    text(outcome, 39, cardWidth >= 122 ? 14 : 13, color, 550);
+    text(elapsed + (h.retry ? " · retry " + (h.attempt ?? "") : ""), 59, 13, ink);
     const span = trace.end - trace.start,
       track = cardWidth - 24,
-      baseline = n.named ? 76 : 68;
+      baseline = 76;
     const at = (t) => (span ? track * ((t - trace.start) / span - 0.5) : 0);
     svg(g, "rect", { x: -track / 2, y: baseline - 2, width: track, height: 4, rx: 2, fill: "#e2e8f0" });
     if (h.start != null && end != null)
@@ -440,7 +415,6 @@ export function callTree(container, trace, select) {
     stop() {
       observer.disconnect();
       cancelAnimationFrame(frame);
-      if (header) header.remove();
       viewport.remove();
       tools.remove();
     },

@@ -16,7 +16,6 @@ pub struct SystemView {
 pub struct Strip {
     id: str
     label: str
-    city: str
     calls: Vec<u64>
     alerts: Vec<u64>
     volume: u64
@@ -61,9 +60,8 @@ pub fn strips(s:Strips) -> str {
     let h=""
     for r in s.rows {
         let active=if r.selected { "true" } else { "false" }
-        let city=if r.city.is_empty() { "" } else { "<small>${esc(r.city)}</small>" }
         h.push("<button type='button' class='signal' aria-pressed='$active' data-row='${esc(r.id)}'>
-        <b>${esc(r.label)}$city</b><span class='partners'>${num(r.peers)}</span><div class='pulse'>${stripe(r.calls,r.alerts,s.heat)}</div>
+        <b>${esc(r.label)}</b><span class='partners'>${num(r.peers)}</span><div class='pulse'>${stripe(r.calls,r.alerts,s.heat)}</div>
         <span>${num(r.volume)}</span><span>${esc(r.metric)}</span></button>")
     }
     h
@@ -81,7 +79,7 @@ pub fn system_view(s:SystemView) -> str {
         }
         h.push("</select><button id='sim-loss' title='Jump to the next onset of failed requests, wrapping to the first'>Next failure</button>")
         if s.events { h.push("<button id='sim-trace' aria-label='Trace failures' title='Show failures in this interval'>Trace failures</button>") }
-        h.push("<button id='inspect-state' title='Inspect the selected millisecond'>Inspect state</button>")
+        h.push("<button id='inspect-state' title='Inspect the selected instant'>Inspect state</button>")
         h.push("</div>")
     }
     h.push("<span class='rollup'>${esc(s.total)} · ${esc(s.loss)}</span>
@@ -101,7 +99,7 @@ pub fn system_view(s:SystemView) -> str {
     h.push("<div id='activity'>
       <div class='strip-head'><button data-order='name'>Service</button><button data-order='peers'>Peers</button>
       <div class='activity-options'><button id='track-total' aria-pressed='false'>Full run</button><button id='affected' aria-pressed='false'>")
-    h.push(if s.observed { "≥100 ms" } else { "Failures" })
+    h.push(if s.observed { "Slow" } else { "Failures" })
     h.push("</button><button id='density' aria-pressed='false'>Heatmap</button><span id='matched'></span></div><button data-order='volume'>")
     h.push(if s.observed { "Calls" } else { "Outcomes" })
     h.push("</button><button data-order='metric'>Failed</button></div>
@@ -126,11 +124,9 @@ test "activity bars preserve gaps and one-off failures" {
     assert ink.contains("M20 100V97")
 }
 
-test "a city label and role keep the service key intact" {
-    let s=Strip{id:"Toronto-Seat-Database",label:"Seat Database",city:"Toronto",calls:[1],alerts:[0],volume:1,metric:"0",peers:1,selected:true}
+test "the activity list preserves actor names" {
+    let s=Strip{id:"api-01",label:"api-01",calls:[1],alerts:[0],volume:1,metric:"0",peers:1,selected:true}
     let h=strips(Strips{rows:[s],heat:false})
-    assert h.contains("data-row='Toronto-Seat-Database'")
-    assert h.contains("Seat Database<small>Toronto</small>")
-    let raw=Strip{id:"api",label:"api",city:"",calls:[1],alerts:[0],volume:1,metric:"0",peers:1,selected:false}
-    assert !strips(Strips{rows:[raw],heat:false}).contains("<small>")
+    assert h.contains("data-row='api-01'")
+    assert h.contains("api-01</b>")
 }

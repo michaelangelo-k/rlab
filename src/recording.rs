@@ -18,25 +18,19 @@ use std::{
 };
 
 pub const ENGINE: &str = env!("CARGO_PKG_VERSION");
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"RLAB");
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"RLP4");
 const MAX_BLOCK: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     format!("recording: {e}")
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Off,
-    Metrics,
-    #[default]
-    Replay,
-    Detailed,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Inputs {
+    pub pattern: crate::traffic::Pattern,
+    #[serde(rename = "repetition")]
+    pub seed: u64,
+    pub burst_gap_ps: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_scene: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +44,10 @@ pub struct Inputs {
 impl Inputs {
     pub fn fingerprint(&self) -> String {
         let mut h = Sha256::new();
+        h.update(
+            serde_json::to_vec(&(self.pattern, self.seed, self.burst_gap_ps))
+                .expect("serializable traffic pattern"),
+        );
         for v in [
             &self.scene,
             &self.resolved,
@@ -75,13 +73,14 @@ pub struct Metadata {
     pub engine: String,
     pub fingerprint: String,
     pub scenario: String,
+    pub pattern: crate::traffic::Pattern,
+    #[serde(rename = "repetition")]
     pub seed: u64,
-    pub mode: Mode,
-    pub bucket_ms: u64,
-    pub checkpoint_ms: Option<u64>,
+    pub bucket_ps: u64,
+    pub checkpoint_ps: u64,
     pub checkpoints: u64,
-    pub duration_ms: u64,
-    pub end_ms: u64,
+    pub duration_ps: u64,
+    pub end_ps: u64,
     pub event_rows: u64,
     pub event_blocks: u64,
 }
@@ -122,14 +121,13 @@ impl Writer {
         path: &str,
         inputs: &Inputs,
         s: &Scenario,
-        mode: Mode,
         width: u64,
         interval: u64,
     ) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = Path::new(path);
         check_target(path)?;
-        if interval == 0 || width == 0 || mode == Mode::Off {
+        if interval == 0 || width == 0 {
             return Err(
                 "positive checkpoint and bucket intervals with recording enabled required".into(),
             );
@@ -152,20 +150,20 @@ impl Writer {
             Connection::open_with_flags(&temp.0, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
         conn.execute_batch("PRAGMA journal_mode=DELETE;
         BEGIN IMMEDIATE;
-        CREATE TABLE blocks(kind TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, checksum BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(kind,start)) WITHOUT ROWID;").map_err(err)?;
+        CREATE TABLE blocks(kind TEXT NOT NULL, start BLOB NOT NULL, end BLOB NOT NULL, checksum BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(kind,start)) WITHOUT ROWID;").map_err(err)?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .map_err(err)?;
         let meta = Metadata {
             engine: ENGINE.into(),
             fingerprint: inputs.fingerprint(),
             scenario: s.name.clone(),
+            pattern: s.pattern,
             seed: s.seed,
-            mode,
-            bucket_ms: width,
-            checkpoint_ms: (mode != Mode::Metrics).then_some(interval),
+            bucket_ps: width,
+            checkpoint_ps: interval,
             checkpoints: 0,
-            duration_ms: s.duration_ms,
-            end_ms: 0,
+            duration_ps: s.duration_ps,
+            end_ps: 0,
             event_rows: 0,
             event_blocks: 0,
         };
@@ -199,8 +197,8 @@ impl Writer {
                 "INSERT INTO blocks VALUES(?,?,?,?,?)",
                 params![
                     kind,
-                    start,
-                    end,
+                    start.to_be_bytes(),
+                    end.to_be_bytes(),
                     digest(&self.meta.fingerprint, kind, start, end, &bytes),
                     bytes
                 ],
@@ -210,7 +208,7 @@ impl Writer {
     }
     fn events(&mut self, o: &mut Observer) -> Result<()> {
         if let (Some(first), Some(last)) = (o.events.first(), o.events.last()) {
-            self.block("events", first.tick_ms, last.tick_ms + 1, &o.events)?;
+            self.block("events", first.tick_ps, last.tick_ps + 1, &o.events)?;
             self.meta.event_blocks += 1;
             self.meta.event_rows += o.events.len() as u64;
             o.events.clear();
@@ -229,11 +227,7 @@ impl Writer {
         if o.events.len() >= 8192 {
             self.events(o)?;
         }
-        if self
-            .meta
-            .checkpoint_ms
-            .is_some_and(|ms| k.now.is_multiple_of(ms))
-        {
+        if k.now.is_multiple_of(self.meta.checkpoint_ps) {
             self.block("checkpoint", k.now, k.now + 1, k)?;
             self.meta.checkpoints += 1;
         }
@@ -241,16 +235,18 @@ impl Writer {
     }
     pub fn finish(mut self, m: &Model, o: &mut Observer, r: &Report) -> Result<()> {
         self.flush(m, o)?;
-        self.meta.end_ms = r.tick_ms + 1;
+        self.meta.end_ps = r.tick_ps + 1;
         let config: u64 = r
             .findings
             .violations
             .values()
-            .filter(|v| v.first_ms.is_none())
+            .filter(|v| v.first_ps.is_none())
             .map(|v| v.occurrences)
             .sum();
         *o.decisions.entry(0).or_default() += config;
         self.block("decisions", 0, 1, &o.decisions)?;
+        o.failed_roots.sort_unstable();
+        self.block("failed_roots", 0, 1, &o.failed_roots)?;
         self.block("report", 0, 1, r)?;
         self.block(
             "metadata",
@@ -274,12 +270,12 @@ pub struct Reader {
     scenario: usize,
 }
 fn decode<T: DeserializeOwned>(identity: &str, kind: &str, row: &rusqlite::Row<'_>) -> Result<T> {
-    let start: u64 = row.get(0).map_err(err)?;
-    let end: u64 = row.get(1).map_err(err)?;
+    let start = u64::from_be_bytes(row.get(0).map_err(err)?);
+    let end = u64::from_be_bytes(row.get(1).map_err(err)?);
     let checksum: Vec<u8> = row.get(2).map_err(err)?;
     let bytes: Vec<u8> = row.get(3).map_err(err)?;
     if digest(identity, kind, start, end, &bytes) != checksum {
-        return Err(format!("damaged {kind} block at {start}ms"));
+        return Err(format!("damaged {kind} block at {start}ps"));
     }
     let mut raw = vec![];
     ZlibDecoder::new(bytes.as_slice())
@@ -295,13 +291,13 @@ fn get<T: DeserializeOwned>(conn: &Connection, identity: &str, kind: &str, t: u6
     let mut q = conn
         .prepare_cached("SELECT start,end,checksum,payload FROM blocks WHERE kind=? AND start=?")
         .map_err(err)?;
-    let mut rows = q.query(params![kind, t]).map_err(err)?;
+    let mut rows = q.query(params![kind, t.to_be_bytes()]).map_err(err)?;
     decode(
         identity,
         kind,
         rows.next()
             .map_err(err)?
-            .ok_or_else(|| format!("missing {kind} at {t}ms"))?,
+            .ok_or_else(|| format!("missing {kind} at {t}ps"))?,
     )
 }
 impl Reader {
@@ -314,14 +310,15 @@ impl Reader {
             .query_row("PRAGMA application_id", [], |r| r.get(0))
             .map_err(err)?;
         if application != APPLICATION_ID {
-            return Err("unsupported recording format".into());
+            return Err(
+                "incompatible recording format, generate a recording with this engine".into(),
+            );
         }
         let meta: Metadata = get(&conn, "", "metadata", 0)?;
         if meta.engine != ENGINE
-            || meta.bucket_ms == 0
-            || meta.checkpoint_ms == Some(0)
-            || meta.end_ms == 0
-            || meta.end_ms > 172_800_001
+            || meta.bucket_ps == 0
+            || meta.checkpoint_ps == 0
+            || meta.end_ps == 0
         {
             return Err("incompatible recording engine or metadata".into());
         }
@@ -336,15 +333,19 @@ impl Reader {
             .iter()
             .position(|s| s.name == meta.scenario && s.name == inputs.scenario)
             .ok_or("missing scenario in recording")?;
-        if let Some(mut timing) = inputs.timing.clone() {
-            timing.restore(&model)?;
-            model.scenarios[scenario].timing = Some(timing);
-            model.scenarios[scenario].seed = meta.seed;
-        } else if model.routes.iter().any(|r| r.measurement.is_some())
-            || model.scenarios[scenario].seed != meta.seed
-        {
-            return Err("missing timing fit or mismatched seed in recording".into());
+        if inputs.pattern != meta.pattern || inputs.seed != meta.seed {
+            return Err("mismatched traffic pattern".into());
         }
+        let s = &mut model.scenarios[scenario];
+        s.pattern = inputs.pattern;
+        s.seed = inputs.seed;
+        s.burst_gap_ps = inputs.burst_gap_ps;
+        let mut timing = inputs
+            .timing
+            .clone()
+            .ok_or("missing timing fit in recording")?;
+        timing.restore(&model, scenario)?;
+        model.scenarios[scenario].timing = Some(timing);
         Ok(Self {
             conn,
             meta,
@@ -360,18 +361,18 @@ impl Reader {
     pub fn decisions(&self) -> Result<std::collections::BTreeMap<u64, u64>> {
         get(&self.conn, &self.meta.fingerprint, "decisions", 0)
     }
+    pub fn failed_roots(&self) -> Result<Vec<u64>> {
+        get(&self.conn, &self.meta.fingerprint, "failed_roots", 0)
+    }
     pub fn report(&self) -> Result<Report> {
         get(&self.conn, &self.meta.fingerprint, "report", 0)
     }
     pub fn checkpoint(&self, at: u64) -> Result<Kernel> {
-        let period = self
-            .meta
-            .checkpoint_ms
-            .ok_or("metrics-only recording has no checkpoints. Use --mode replay")?;
-        if at >= self.meta.end_ms {
+        let period = self.meta.checkpoint_ps;
+        if at >= self.meta.end_ps {
             return Err(format!(
-                "tick beyond end of recording ({}ms exclusive)",
-                self.meta.end_ms
+                "time beyond end of recording ({}ps exclusive)",
+                self.meta.end_ps
             ));
         }
         let t = at / period * period;
@@ -388,11 +389,13 @@ impl Reader {
         mut visit: impl FnMut(Bucket) -> Result<()>,
     ) -> Result<()> {
         let mut q=self.conn.prepare_cached("SELECT start,end,checksum,payload FROM blocks WHERE kind='bucket' AND start>=? AND start<? ORDER BY start").map_err(err)?;
-        let mut rows = q.query(params![from, to]).map_err(err)?;
+        let mut rows = q
+            .query(params![from.to_be_bytes(), to.to_be_bytes()])
+            .map_err(err)?;
         let mut t = from;
         while let Some(row) = rows.next().map_err(err)? {
             let b: Bucket = decode(&self.meta.fingerprint, "bucket", row)?;
-            if b.start != t || b.end != t.saturating_add(self.meta.bucket_ms).min(self.meta.end_ms)
+            if b.start != t || b.end != t.saturating_add(self.meta.bucket_ps).min(self.meta.end_ps)
             {
                 return Err("incomplete bucket sequence".into());
             }
@@ -418,11 +421,13 @@ impl Reader {
         if blocks != self.meta.event_blocks {
             return Err("incomplete event index".into());
         }
-        let mut q=self.conn.prepare_cached("SELECT start,end,checksum,payload FROM blocks WHERE kind='events' AND start>=COALESCE((SELECT max(start) FROM blocks WHERE kind='events' AND start<=?),0) AND start<? ORDER BY start").map_err(err)?;
-        let mut rows = q.query(params![from, to]).map_err(err)?;
+        let mut q=self.conn.prepare_cached("SELECT start,end,checksum,payload FROM blocks WHERE kind='events' AND start>=COALESCE((SELECT max(start) FROM blocks WHERE kind='events' AND start<=?),x'0000000000000000') AND start<? ORDER BY start").map_err(err)?;
+        let mut rows = q
+            .query(params![from.to_be_bytes(), to.to_be_bytes()])
+            .map_err(err)?;
         while let Some(row) = rows.next().map_err(err)? {
             for event in decode::<Vec<Event>>(&self.meta.fingerprint, "events", row)? {
-                if (from..to).contains(&event.tick_ms) && !visit(event) {
+                if (from..to).contains(&event.tick_ps) && !visit(event) {
                     return Ok(());
                 }
             }

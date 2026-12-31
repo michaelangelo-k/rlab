@@ -112,3 +112,32 @@ pub fn catalog_view(c: Catalog) -> str {
     h.push("</div></div>")
     h
 }
+
+@derive(std.Json)
+pub struct RunSummary {
+    scenario: str
+    requests: u64
+    failures: u64
+    rate: str
+    scope: str
+    duration: str
+}
+
+pub fn totals(t: RunSummary) -> str {
+    let tone = if t.failures>0 { "failed" } else { "" }
+    let h = "<small>${esc(t.scenario)} · ${esc(t.duration)}</small>"
+    if t.requests>=1000000 {
+        h.push("<button data-do='page' data-value='Failures' class='volume'><span>${num(t.requests)} requests</span>
+        <span class='$tone'>${num(t.failures)} failed · ${esc(t.rate)} per million</span></button>")
+    } else {
+        h.push("<button data-do='page' data-value='Failures' class='$tone'>${num(t.failures)} / ${num(t.requests)} requests failed</button>")
+    }
+    h.push("<div>${esc(t.scope)}</div><button class='dismiss' data-do='catalog'>Close index</button>")
+    h
+}
+
+test "a billion external requests fit in the run summary" {
+    let h = totals(RunSummary {scenario:"rights", requests:1024000000,failures:6400,rate:"6.25",scope:"288 services",duration:"100 s"})
+    assert h.contains("1,024,000,000 requests")
+    assert h.contains("6,400 failed · 6.25 per million")
+}

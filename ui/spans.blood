@@ -97,12 +97,12 @@ priv fn span_detail() -> str {
     <dt>Capture time</dt><dd data-field='time'></dd></dl>
     <dl><dt>Type</dt><dd class='sp-mode' data-field='mode'></dd>
     <dt>Interface</dt><dd data-field='iface'></dd>
-    <dt>RPC ID</dt><dd data-field='span'></dd></dl>
+    <dt>Span ID</dt><dd data-field='span'></dd></dl>
     <div class='sp-path'><div class='sp-caption'>Call tree</div>
       <button data-jump='parent'>Parent<span data-field='parent'></span></button>
       <button data-jump='child'>Children<span data-field='children'></span></button>
     </div>
-    <div class='sp-note'>A parent must match the RPC ID prefix and call this span’s caller. A hollow point marks a duration recorded as 0 ms.</div>
+    <div class='sp-note'>Links follow parent spans identified in the trace. A hollow point marks a duration recorded as 0 ms.</div>
     </div>"
 }
 

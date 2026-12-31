@@ -120,7 +120,7 @@ function ingress(streams) {
   if (streams.length > 1) return fmt(streams.length) + " streams";
   const [s] = streams;
   const rate = s.min_rps === s.max_rps ? fmt(s.min_rps) : fmt(s.min_rps) + "–" + fmt(s.max_rps);
-  return rate + " req/s · " + (s.deadline_ms == null ? "no deadline" : fmt(s.deadline_ms) + " ms deadline");
+  return rate + " req/s · " + (s.timeout_ms == null ? "no timeout" : fmt(s.timeout_ms) + " ms timeout");
 }
 
 export function impactView(net, route, state = {}) {

@@ -1,8 +1,4 @@
 // The recording and the sampled call graph have separate clocks, filters and cursors.
-import { cityName, roleName, serviceName, displayText } from "./display.js";
-
-// Search and activity must agree even when the user pastes the backend ID,
-// the displayed name, or enters a role before the city.
 export function serviceSearch(input) {
   const term = input.trim().toLowerCase();
   if (!term) return () => 1;
@@ -12,10 +8,9 @@ export function serviceSearch(input) {
   return (id) => {
     const raw = id.toLowerCase();
     if (raw === term) return 4;
-    if (!cityName(id) || !query) return raw.startsWith(term) ? 3 : raw.includes(term) ? 1 : 0;
-    const label = clean(serviceName(id).toLowerCase());
+    const label = clean(raw);
     if (label === query) return 4;
-    if (label.startsWith(query) || roleName(id).toLowerCase() === query) return 3;
+    if (label.startsWith(query)) return 3;
     if (label.includes(query)) return 2;
     return tokens.every((t) => label.includes(t)) ? 1 : 0;
   };
@@ -27,7 +22,6 @@ export function selectionFor(key) {
   if (!selections.has(key))
     selections.set(key, {
       observed: false,
-      actor: "",
       sample: { style: "heat" },
       run: { style: "bars" },
     });
@@ -42,7 +36,8 @@ export function showResult(key) {
 }
 export function locate(key, name) {
   const selection = selectionFor(key);
-  if (selection) Object.assign(selection, { actor: name, touched: true });
+  selection.observed = false;
+  selection.pendingActor = name;
 }
 const ratio = (value, total) =>
   !total
@@ -69,14 +64,14 @@ export function showList(dialog, title, items, choose) {
   dialog.replaceChildren();
   dialog.className = "sys-list";
   const head = document.createElement("h2");
-  head.textContent = displayText(title);
+  head.textContent = title;
   const close = document.createElement("button");
   close.textContent = "Close";
   close.onclick = () => dialog.close();
   head.append(close);
   const search = document.createElement("input");
   search.type = "search";
-  search.placeholder = "Filter " + displayText(title).toLowerCase();
+  search.placeholder = "Filter " + title.toLowerCase();
   search.setAttribute("aria-label", search.placeholder);
   const body = document.createElement("div");
   function paint() {
@@ -84,14 +79,14 @@ export function showList(dialog, title, items, choose) {
     const term = search.value.toLowerCase();
     const matches = items.filter((x) => {
       const text = x.label + " " + x.note;
-      return text.toLowerCase().includes(term) || displayText(text).toLowerCase().includes(term);
+      return text.toLowerCase().includes(term);
     });
     let start = 0;
     function appendPage() {
       const end = Math.min(start + 60, matches.length);
       for (const r of matches.slice(start, end)) {
         const b = document.createElement("button");
-        b.textContent = displayText([r.label, r.note, r.value].filter(Boolean).join("  ·  "));
+        b.textContent = [r.label, r.note, r.value].filter(Boolean).join("  ·  ");
         b.onclick = () => {
           dialog.close();
           choose(r.id);
@@ -125,24 +120,20 @@ export function method(dialog, render, doc, run) {
   dialog.className = "sys-list";
   dialog.innerHTML = render(5, {
     title: "From trace to stress test",
-    intro: "Alibaba · Microservices 2022 · CallGraph_0\nS_78126003 · 0–180 s · anonymized sample",
+    intro: "Recorded trace and simulation · " + run.name,
     sections: [
       { title: "Observed", action: "", rows: [] },
       { title: "Stress run", action: "", rows: [] },
     ],
   });
-  // The text is about this particular public input. No telemetry leaves this browser.
   const text = [
     [
       "Observed",
-      "The importer kept 67,911 distinct calls. It dropped self-calls, unresolved endpoints and conflicting IDs, then combined duplicate observations using the earliest start and longest response. Each call appears at both services. The overview counts it once.",
-      "RTT includes calls sent and received. A zero is the recorded value. Trace links require matching trace, parent ID and endpoints. Gaps remain.",
+      "Each call appears at both services. The overview counts it once.",
+      "Trace links require matching trace, parent ID and endpoints.",
     ],
     [
       "Stress run",
-      "The starting model multiplies each path’s call count by 16,384, spreads arrivals across active windows and rounds to whole requests per second. It changes the timing. A model second does not correspond to a source incident.",
-      "The model uses HTTP/1 operations. Relay cache calls become direct demand. Other paths use one hop with a pool. Destination work uses median response time bounded to 1–20 ms. The model omits the original protocols, tails and nested fan-out.",
-      "P95 and Peak provision workers and pools from the 95th percentile or maximum active-second demand, plus one slot. Both check 99.9% availability per path over 10 seconds. These are experimental assumptions.",
       run.name +
         " · " +
         scene.length +
@@ -175,6 +166,7 @@ export function activity({
   source,
   data,
   observed,
+  exclusions,
   events,
   update,
   pick,
@@ -194,22 +186,21 @@ export function activity({
     alerts: data.failedRequests || [],
     queues: totals.map((t) => t.queue),
     pools: totals.map((t) => t.full),
-    total: "Run · " + num(full) + (observed ? " calls" : " requests"),
-    loss: num(lost) + (observed ? " ≥100 ms" : " failed") + " · " + ratio(lost, full),
+    total: exclusions
+      ? "Partial · " + num(full) + " included requests · " + exclusions
+      : "Run · " + num(full) + (observed ? " calls" : " requests"),
+    loss: num(lost) + (observed ? " slow" : " failed") + " · " + ratio(lost, full),
   });
   const rows = data.rows.map((r) => ({
     ...r,
     id: r.name,
-    city: cityName(r.name),
-    label: roleName(r.name),
+    label: r.name,
     peers: observed ? r.peers : peers(r.name),
     alerts: r.slow || r.failed,
     volume: sum(r.calls),
     metric: observed ? r.p99 : sum(r.failed),
   }));
   const byName = new Map(rows.map((r) => [r.id, r]));
-  const cities = rows.some((r) => r.city);
-  dock.classList.toggle("city-services", cities);
   const lanes = $("#lanes"),
     tracks = $("#tracks");
   let selected = "",
@@ -222,7 +213,7 @@ export function activity({
     order = source.order || (observed ? "volume" : "metric"),
     reverse = source.reverse ?? true;
   let heat = source.style === "heat",
-    height = cities ? 34 : heat ? 24 : 30,
+    height = heat ? 24 : 30,
     filtered = [],
     start = -1,
     end = -1,
@@ -261,7 +252,6 @@ export function activity({
         return {
           id: r.id,
           label: r.label,
-          city: r.city,
           selected: r.id === selected,
           volume,
           metric,
@@ -297,7 +287,7 @@ export function activity({
     $("#affected").setAttribute("aria-pressed", !!source.affected);
     $("#density").setAttribute("aria-pressed", heat);
     dock.classList.toggle("heat", heat);
-    $("[data-order=metric]").textContent = observed ? (current() ? "≥100 ms" : "p99 RTT") : "Failed";
+    $("[data-order=metric]").textContent = observed ? (current() ? "Slow" : "p99 RTT") : "Failed";
     for (const b of dock.querySelectorAll("[data-order]"))
       b.dataset.sort = b.dataset.order === order ? (reverse ? "↓" : "↑") : "";
     draw(true);
@@ -314,7 +304,7 @@ export function activity({
   };
   $("#density").onclick = () => {
     heat = !heat;
-    height = cities ? 34 : heat ? 24 : 30;
+    height = heat ? 24 : 30;
     source.style = heat ? "heat" : "bars";
     rank(true);
   };
@@ -392,7 +382,7 @@ export function activity({
       num(r.calls[i]) +
       (observed ? " calls · " : " completed · ") +
       num(r.alerts[i]) +
-      (observed ? " ≥100 ms" : " failed");
+      (observed ? " slow" : " failed");
   };
   tracks.onkeydown = (e) => {
     if (!["ArrowUp", "ArrowDown"].includes(e.key)) return;

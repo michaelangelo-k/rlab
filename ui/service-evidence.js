@@ -1,5 +1,5 @@
 import { remember, showList } from "./system.js";
-import { operationName, routeName } from "./display.js";
+import { operationName } from "./display.js";
 
 const words = (value) => value.replaceAll("_", " ");
 const selectedRoute = new WeakMap();
@@ -86,20 +86,16 @@ export async function serviceEvidence({
 
   // Failure events belong to an operation over the whole recording, independent of the playhead.
   const report = contents.report.routes;
-  const routes = contents.graph.nodes.find((n) => n.id === id).routes;
-  const losses = (route) => run.meta.mode !== "metrics" && report[route]?.failures;
-  const mapped = (route) => study && route !== id + ".receive";
+  const { routes, route_ids } = contents.graph.nodes.find((n) => n.id === id);
+  const identities = new Map(routes.map((name, i) => [name, route_ids[i]]));
+  const losses = (route) => report[route]?.failures;
+  const mappedRoutes = new Set(study?.mapped_routes);
+  const mapped = (route) => mappedRoutes.has(identities.get(route));
   const choices = routes
     .filter((r) => losses(r) || mapped(r))
     .sort((a, b) => (report[b]?.failures || 0) - (report[a]?.failures || 0));
   if (!choices.length) return;
   summary.after(box);
-  if (
-    study &&
-    routes.every((r) => r.startsWith(id + ".mc_from_")) &&
-    !contents.graph.edges.some((e) => e.target === id || e.source === id)
-  )
-    add(box, "span", "Direct cache demand · no caller pool");
   const initial = choices.includes(selectedRoute.get(panel)) ? selectedRoute.get(panel) : choices[0];
   const head = add(box, "div", "");
   add(head, "span", "Full run");
@@ -118,10 +114,11 @@ export async function serviceEvidence({
   let version = 0;
   async function load(route) {
     const selected = ++version;
+    const route_id = identities.get(route);
     links.replaceChildren();
     const [eventResult, originResult] = await Promise.allSettled([
       losses(route) && remember("event/" + run.id + "/" + route, () => query("events", { target: route })),
-      mapped(route) && remember("origin/" + route, () => query("origin", { entry: route })),
+      mapped(route) && remember("origin/" + route_id, () => query("origin", { route_id })),
     ]);
     if (!valid() || selected !== version) return;
     const event = eventResult.value?.events?.[0];
@@ -133,10 +130,11 @@ export async function serviceEvidence({
         "First " + words(event.kind) + " · " + num(event.tick_ms) + " ms ↗",
         "first-loss",
       );
-      loss.title = routeName(route) + " · full run";
+      loss.title = route + " · full run";
       loss.onclick = () => replay(id, event.tick_ms, route, event.root);
     }
     if (source) {
+      if (source.explanation) add(links, "span", source.explanation);
       const link = add(
         links,
         "button",

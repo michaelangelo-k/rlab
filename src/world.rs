@@ -1,10 +1,12 @@
 //! One clock for the whole simulation. A request is owned state, never a
 //! task on the host's executor. Reusing an arena slot invalidates old timers.
+use crate::input::ms as milliseconds;
 use crate::input::*;
 use crate::invariant::{self, Findings, Rules, Samples, Windows};
-use crate::observation::{Observer, Trace, count};
+use crate::observation::{Identity, Observer, Trace, count};
+use crate::traffic::Arrivals;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod calls;
 pub(crate) mod fanout;
@@ -17,23 +19,33 @@ const MAX_SCANS: u64 = 100_000_000_000;
 // Frame scans and cleanup have independent budgets.
 const MAX_CALENDAR_SCANS: u64 = 4 * MAX_STARTS;
 
-// Small ordinals have a compact representation.
-// Streams use at most 12 bits. A full day at peak rate takes 37 bits.
-// The two encodings occupy disjoint ranges.
-fn root_key(seed: u64, stream: usize, ordinal: u64) -> u64 {
-    let path = if ordinal <= u32::MAX as u64 {
-        ((stream as u64) << 32) | ordinal
-    } else {
-        1 << 63 | ((stream as u64) << 40) | ordinal
-    };
-    World::mix(seed ^ World::mix(path))
+// Indexed SplitMix64. Advancing another stream never consumes this draw.
+fn counter_draw(key: u64, n: u64) -> u64 {
+    World::mix(key.wrapping_add(n.wrapping_mul(0x9e3779b97f4a7c15)))
+}
+
+// Even counters address individual arrivals, odd ones address rate windows.
+pub(crate) fn root_key(seed: u64, stream: u64, ordinal: u64) -> u64 {
+    counter_draw(World::mix(seed ^ stream), 2 * ordinal)
+}
+
+pub(crate) fn rate_draw(seed: u64, stream: u64, window: u64) -> u64 {
+    counter_draw(World::mix(seed ^ stream), 2 * window + 1)
 }
 mod pools;
 mod report;
 mod routing;
 pub use report::Report;
 
-type Tick = u64;
+type Time = u64;
+
+// A compiled scenario has <=4096 streams in stable ID order, and fewer
+// than 2^48 operations. Paired joins use this injective address, never
+// an arena slot or a random draw. Ordinals span all rate windows.
+pub(crate) fn logical_root(stream: usize, ordinal: u64) -> u64 {
+    ((stream as u64) << 48) | ordinal
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Id {
     slot: usize,
@@ -42,6 +54,7 @@ struct Id {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Destination {
     // The branch already consumed its immutable launch policy.
+    key: u64,
     target: usize,
     connection: usize,
 }
@@ -65,8 +78,8 @@ enum State {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Detached {
-    since: Tick,
-    cancel_at: Option<Tick>,
+    since: Time,
+    cancel_at: Option<Time>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Progress {
@@ -74,27 +87,45 @@ struct Progress {
     outstanding: usize,
     blocked_by: usize,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum Answer {
+    // Keep the original copy ordinal while waiting on prerequisite calls.
+    Selected(usize),
+    InFlight(Id),
+    Empty,
+}
 #[derive(Debug, Serialize, Deserialize)]
 struct Request {
     id: Id,
     ticket: u64,
     parent: Option<Branch>,
     root: u64,
+    logical_root: u64,
     key: u64,
     route: usize,
-    start: Tick,
-    deadline: Option<Tick>,
-    receiver_deadline: Option<Tick>,
+    start: Time,
+    deadline: Option<Time>,
+    receiver_deadline: Option<Time>,
     detached: Option<Detached>,
     pod: Option<usize>,
     lease: Option<(usize, usize)>,
-    opened_at: Tick,
+    opened_at: Time,
     state: State,
     timing: crate::calibration::Clock,
-    local_done: bool,
-    children: Vec<Option<Id>>,
+    processing_complete: bool,
+    children: Vec<Answer>,
     steps: Vec<Progress>,
     remaining: usize,
+}
+impl Request {
+    fn identity(&self) -> Identity {
+        Identity {
+            operation: self.id.serial,
+            root: self.root,
+            key: self.key,
+            logical_root: self.logical_root,
+        }
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Arena {
@@ -105,7 +136,7 @@ struct Arena {
     peak: u64,
 }
 impl Arena {
-    fn check_budget(&self, now: Tick) -> Result<(), String> {
+    fn check_budget(&self, now: Time) -> Result<(), String> {
         if self.active >= MAX_LIVE {
             return Err(budget("live operations", self.active, MAX_LIVE - 1, now));
         }
@@ -129,6 +160,7 @@ impl Arena {
         start: u64,
         deadline: Option<u64>,
         parent: Option<Branch>,
+        logical_root: u64,
     ) -> Id {
         let slot = self.free.pop().unwrap_or_else(|| {
             self.slots.push(None);
@@ -147,6 +179,7 @@ impl Arena {
             id,
             parent,
             root,
+            logical_root,
             key: 0,
             route,
             start,
@@ -158,7 +191,7 @@ impl Arena {
             opened_at: 0,
             state: State::New,
             timing: Default::default(),
-            local_done: false,
+            processing_complete: false,
             children: vec![],
             steps: vec![],
             remaining: 0,
@@ -174,7 +207,7 @@ impl Arena {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Resolver {
-    until: Tick,
+    until: Time,
     first: usize,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -200,11 +233,15 @@ struct PoolState {
     router: Router,
     peak: usize,
     full: bool,
-    queue_ticks: u64,
+    queue_alarm: Option<Time>,
+    next_service: Option<Time>,
+    retry_at: Option<Time>,
+    changed: bool,
+    outstanding: BTreeMap<usize, usize>,
 }
 #[derive(Serialize, Deserialize)]
 struct Replica {
-    sampled: bool,
+    changed: bool,
     actor: usize,
     number: usize,
     busy: usize,
@@ -212,10 +249,11 @@ struct Replica {
     waiting: BTreeMap<u64, Id>,
     pools: Vec<PoolState>,
     open: usize,
+    pg_sessions: usize,
     peak_open: usize,
     high: bool,
-    worker_ticks: u64,
-    queue_ticks: u64,
+    worker_alarm: Option<Time>,
+    queue_alarm: Option<Time>,
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Action {
@@ -233,15 +271,16 @@ enum Timer {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Frame {
+    changes: Vec<(usize, Option<Effect>)>,
     expiry: Vec<Timer>,
     ready: Vec<Action>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum End {
     Success,
     Http4xx,
     Http5xx,
-    Deadline,
+    Timeout,
     PoolTimeout,
     PoolFull,
     QueueFull,
@@ -256,7 +295,7 @@ impl End {
             Self::Success => "success",
             Self::Http4xx => "4xx",
             Self::Http5xx => "5xx",
-            Self::Deadline => "deadline",
+            Self::Timeout => "timeout",
             Self::PoolTimeout => "acquire_timeout",
             Self::PoolFull => "pool_full",
             Self::QueueFull => "queue_full",
@@ -272,28 +311,34 @@ impl End {
 struct Stat {
     samples: Samples,
     detached: u64,
-    detached_ms: u64,
+    detached_ps: u128,
     reasons: BTreeMap<String, u64>,
     submitted: u64,
+    timed_attempts: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Kernel {
-    pub now: Tick,
-    sampled: Vec<usize>,
+    pub now: Time,
+    changed: Vec<usize>,
+    changed_pools: Vec<(usize, usize)>,
+    alarms: BTreeSet<(Time, report::Pressure)>,
+    maintenance: BTreeSet<(Time, usize, usize)>,
+    scans: u64,
+    overflow: bool,
+    root_failures: Vec<u64>,
     pods: Vec<Replica>,
     bases: Vec<usize>,
     ingress: Vec<Router>,
     effects: Vec<Option<Effect>>,
     jobs: Arena,
-    clock: BTreeMap<Tick, Frame>,
+    clock: BTreeMap<Time, Frame>,
     immediate: VecDeque<Action>,
     enqueued: u64,
     sessions: usize,
     open_units: u64,
-    managed_pools: Vec<(usize, usize)>,
+
     scheduled: usize,
-    #[serde(default)]
     scanned_timers: u64,
     reserved: usize,
     requests: u64,
@@ -301,14 +346,27 @@ pub(crate) struct Kernel {
     returned: u64,
     work_area: u128,
     lifetime: u128,
-    rates: Vec<(u64, u64)>,
-    ordinals: Vec<u64>,
+    arrivals: Arrivals,
+    timer_coverage: report::TimerCoverage,
     stats: Vec<Stat>,
     windows: Windows,
     findings: Findings,
 }
 
 impl Kernel {
+    fn change(&mut self, p: usize) {
+        if !self.pods[p].changed {
+            self.pods[p].changed = true;
+            self.changed.push(p);
+        }
+    }
+    fn change_pool(&mut self, p: usize, k: usize) {
+        if !self.pods[p].pools[k].changed {
+            self.pods[p].pools[k].changed = true;
+            self.changed_pools.push((p, k));
+        }
+    }
+
     // The operation serial increases even when the arena reuses a slot.
     // An ingress request takes its own operation serial as its root.
     pub(crate) fn precedes_request(&self, root: u64) -> bool {
@@ -323,7 +381,7 @@ struct World<'a> {
     k: Kernel,
     obs: Option<&'a mut Observer>,
     probe: Option<&'a mut crate::calibration::Probe>,
-    replay: Option<Tick>,
+    replay: Option<Time>,
     changes: VecDeque<String>,
 }
 
@@ -344,10 +402,10 @@ pub(crate) fn profile(
     s: &Scenario,
     rules: &Rules,
     probe: &mut crate::calibration::Probe,
-    tick: impl Fn(u64) -> Result<(), String>,
+    progress: impl Fn(u64) -> Result<(), String>,
 ) -> Result<Report, String> {
     run(m, s, rules, None, None, None, Some(probe), |k, _| {
-        tick(k.now)
+        progress(k.now)
     })
 }
 
@@ -362,31 +420,36 @@ fn run(
     probe: Option<&mut crate::calibration::Probe>,
     mut before: impl FnMut(&Kernel, Option<&mut Observer>) -> Result<(), String>,
 ) -> Result<Report, String> {
-    let cost: u64 = m
-        .actors
-        .iter()
-        .map(|a| (a.replicas * (a.connections.len() + 1)) as u64)
-        .sum::<u64>()
-        + s.workload.len() as u64
-        + 2 * s.events.len() as u64;
     let k = if let Some(k) = resume {
         k
     } else {
         let mut pods = vec![];
         let mut bases = vec![];
-        let mut managed_pools = vec![];
+        let mut maintenance = BTreeSet::new();
+        let mut clock: BTreeMap<Time, Frame> = BTreeMap::new();
+        for event in &s.events {
+            clock
+                .entry(event.start_ps)
+                .or_default()
+                .changes
+                .push((event.actor, Some(event.effect)));
+            clock
+                .entry(event.end_ps)
+                .or_default()
+                .changes
+                .push((event.actor, None));
+        }
         for (actor, spec) in m.actors.iter().enumerate() {
             bases.push(pods.len());
             for number in 0..spec.replicas {
                 for (k, conn) in spec.connections.iter().enumerate() {
                     let p = conn.pool;
-                    if p.min_size > 0 || p.idle_timeout_ms.is_some() || p.max_lifetime_ms.is_some()
-                    {
-                        managed_pools.push((pods.len(), k));
+                    if p.min_size > 0 {
+                        maintenance.insert((0, pods.len(), k));
                     }
                 }
                 pods.push(Replica {
-                    sampled: false,
+                    changed: false,
                     actor,
                     number,
                     busy: 0,
@@ -398,22 +461,28 @@ fn run(
                         .map(|_| PoolState::default())
                         .collect(),
                     open: 0,
+                    pg_sessions: 0,
                     peak_open: 0,
                     high: false,
-                    worker_ticks: 0,
-                    queue_ticks: 0,
+                    worker_alarm: None,
+                    queue_alarm: None,
                 });
             }
         }
         Kernel {
-            sampled: vec![],
+            changed: vec![],
+            changed_pools: vec![],
+            scans: 0,
+            overflow: false,
+            alarms: BTreeSet::new(),
+            root_failures: vec![],
             now: 0,
             pods,
             bases,
             ingress: m.actors.iter().map(|_| Router::default()).collect(),
             effects: vec![None; m.actors.len()],
             jobs: Arena::default(),
-            clock: BTreeMap::new(),
+            clock,
             immediate: VecDeque::new(),
             scheduled: 0,
             scanned_timers: 0,
@@ -421,14 +490,14 @@ fn run(
             enqueued: 0,
             sessions: 0,
             open_units: 0,
-            managed_pools,
+            maintenance,
             requests: 0,
             failed_requests: 0,
             returned: 0,
             work_area: 0,
             lifetime: 0,
-            rates: vec![(0, 0); s.workload.len()],
-            ordinals: vec![0; s.workload.len()],
+            arrivals: Arrivals::new(m, s),
+            timer_coverage: report::TimerCoverage::new(s, false),
             stats: m.routes.iter().map(|_| Stat::default()).collect(),
             windows: Windows::new(rules),
             findings: invariant::static_checks(m, s)?,
@@ -445,21 +514,23 @@ fn run(
         changes: VecDeque::new(),
     };
     loop {
-        if world.k.now.saturating_mul(cost) > MAX_SCANS {
-            return Err("frame scan budget exceeded. Reduce duration or replica count".into());
-        }
         before(&world.k, world.obs.as_deref_mut())?;
         let initial = world.k.findings.occurrences;
-        world.tick()?;
+        world.advance()?;
+        if world.scan_units() > MAX_SCANS {
+            return Err(budget(
+                "resource visits",
+                world.scan_units(),
+                MAX_SCANS,
+                world.k.now,
+            ));
+        }
         let mut request_complete = false;
         if let Some(obs) = &mut world.obs {
             obs.bucket.violations += world.k.findings.occurrences - initial;
-            obs.bucket.end = world.k.now + 1;
-            obs.bucket
-                .live
-                .sample(world.k.now, world.k.jobs.active as usize, None);
+
             if obs.events.len() > 200_000 {
-                return Err("event buffer exceeded 200000 records in a tick".into());
+                return Err("event buffer exceeded 200000 records at one instant".into());
             }
             if let Some(trace) = &obs.trace {
                 if obs.events.len() > Trace::MAX_EVENTS {
@@ -476,48 +547,45 @@ fn run(
             return Err("over 500000 populated objective windows. Use longer windows".into());
         }
         if replay.is_some_and(|until| until == world.k.now || request_complete) {
+            world.finish_observation();
             break;
         }
-        if world.k.now + 1 >= s.duration_ms && world.k.jobs.active == 0 {
+        if world.k.now + 1 >= s.duration_ps && world.k.jobs.active == 0 {
             if replay.is_some() {
                 return Err(format!(
-                    "replay tick beyond end of scenario at {}ms",
-                    world.k.now
+                    "replay time beyond end of scenario at {}ms",
+                    milliseconds(world.k.now)
                 ));
             }
-            let mut retained = vec![0usize; world.k.pods.len()];
-            for pool in world.k.pods.iter().flat_map(|p| &p.pools) {
-                for pod in pool.idle.destinations() {
-                    retained[pod] += 1;
-                }
-            }
-            if world.k.sessions != retained.iter().sum::<usize>()
-                || world
-                    .k
-                    .pods
-                    .iter()
-                    .zip(retained)
-                    .any(|(p, count)| p.open != count)
+            world.finish_observation();
+            if !world.idle_sessions_reconciled()
                 || world.k.returned != world.k.requests
                 || world.k.reserved != 0
                 || world.k.work_area != world.k.lifetime
                 || world.k.pods.iter().any(|r| {
                     r.busy != 0
                         || !r.waiting.is_empty()
-                        || r.pools.iter().any(|p| p.busy != 0 || !p.waiting.is_empty())
+                        || r.pools.iter().any(|p| {
+                            p.busy != 0 || !p.waiting.is_empty() || !p.outstanding.is_empty()
+                        })
                 })
             {
                 return Err("engine accounting failed after drain".into());
             }
             break;
         }
-        world.k.now += 1;
-        if world.k.now > s.duration_ms + 86_400_000 {
-            return Err("drain exceeded 24h".into());
+        let next = world.next_time()?;
+        if let Some(obs) = &mut world.obs
+            && obs.trace.is_none()
+            && next == obs.boundary()
+        {
+            obs.close_bucket(next);
         }
+        world.k.work_area += world.k.jobs.active as u128 * u128::from(next - world.k.now);
+        world.k.now = next;
     }
     let report = world.report();
-    // Closing a user window can introduce new keys after the final tick.
+    // Closing a user window can introduce new keys after the last event.
     // Reject them before a recorder publishes the file.
     report.findings.check_limit(0)?;
     Ok(report)
@@ -525,7 +593,7 @@ fn run(
 
 impl World<'_> {
     fn branch_key(parent: u64, b: Branch) -> u64 {
-        Self::mix(parent ^ branch_salt(b.step, b.copy, b.attempt))
+        Self::mix(parent ^ branch_salt(b.call.key, b.copy, b.attempt))
     }
     fn mix(mut v: u64) -> u64 {
         v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -538,36 +606,119 @@ impl World<'_> {
         }
     }
     fn later(&mut self, when: u64, action: Action) {
+        if when == Time::MAX {
+            self.k.overflow = true;
+            return;
+        }
         if when == self.k.now {
             self.k.immediate.push_back(action);
             return;
         }
         self.k.scheduled += 1;
         let frame = self.k.clock.entry(when).or_default();
+        if frame.ready.is_empty() {
+            frame.ready.reserve_exact(1);
+        }
         frame.ready.push(action);
     }
-    fn timer(&mut self, when: Tick, timer: Timer) {
+    fn timer(&mut self, when: Time, timer: Timer) {
+        if when == Time::MAX {
+            self.k.overflow = true;
+            return;
+        }
         debug_assert!(when > self.k.now);
         self.k.scheduled += 1;
-        self.k.clock.entry(when).or_default().expiry.push(timer);
+        let frame = self.k.clock.entry(when).or_default();
+        if frame.expiry.is_empty() {
+            frame.expiry.reserve_exact(1);
+        }
+        frame.expiry.push(timer);
     }
-    fn tick(&mut self) -> Result<(), String> {
-        for e in &self.s.events {
-            if e.end_ms == self.k.now {
-                self.k.effects[e.actor] = None
+    fn finish_observation(&mut self) {
+        if let Some(o) = &mut self.obs {
+            o.close_bucket(self.k.now + 1)
+        }
+    }
+    fn scan_units(&self) -> u64 {
+        self.k.scans + self.k.open_units + self.k.scanned_timers + self.k.arrivals.scans()
+    }
+    fn next_time(&self) -> Result<Time, String> {
+        let now = self.k.now;
+        let mut next = Time::MAX;
+        if let Some((&t, _)) = self.k.clock.first_key_value() {
+            next = next.min(t)
+        }
+        if let Some(t) = self.k.arrivals.peek() {
+            next = next.min(t)
+        }
+        if let Some(&(t, _)) = self.k.alarms.first() {
+            next = next.min(t)
+        }
+        if let Some(&(t, _, _)) = self.k.maintenance.first() {
+            next = next.min(t)
+        }
+        if now < self.s.duration_ps - 1 {
+            next = next.min(self.s.duration_ps - 1)
+        }
+        if let Some(end) = self.replay {
+            next = next.min(end)
+        }
+        if let Some(o) = &self.obs
+            && o.trace.is_none()
+        {
+            next = next.min(o.boundary());
+            if let Some(period) = o.checkpoint_ps {
+                if period == 0 {
+                    return Err("zero checkpoint interval".into());
+                }
+                next = next.min(now.saturating_add(period - now % period));
             }
         }
-        for e in &self.s.events {
-            if e.start_ms == self.k.now {
-                self.k.effects[e.actor] = Some(e.effect)
-            }
+        if next <= now || next == Time::MAX {
+            return Err("event calendar cannot advance virtual time".into());
         }
-        let frame = self.k.clock.remove(&self.k.now).unwrap_or_default();
+        Ok(next)
+    }
+    fn advance(&mut self) -> Result<(), String> {
+        let mut frame = self.k.clock.remove(&self.k.now).unwrap_or_default();
         self.k.scheduled -= frame.ready.len() + frame.expiry.len();
-        // Remove all expiring requests before any newly freed permit is granted.
+        self.k.scans += (frame.ready.len() + frame.expiry.len() + frame.changes.len()) as u64;
+        // A release at the exact end of a full second cannot erase that second.
+        self.fire_alarms();
+        // Install the final capacity in one step, even at adjacent intervals.
+        frame
+            .changes
+            .sort_unstable_by_key(|&(actor, effect)| (actor, effect.is_some()));
+        let mut increased = Vec::new();
+        let mut changes = frame.changes.into_iter().peekable();
+        while let Some((actor, mut effect)) = changes.next() {
+            if changes.peek().is_some_and(|(next, _)| *next == actor) {
+                effect = changes.next().unwrap().1;
+            }
+            let start = self.k.bases[actor];
+            let old = self.capacity(start);
+            self.k.effects[actor] = effect;
+            let capacity = self.capacity(start);
+            let grant = capacity > old;
+            for p in start..start + self.m.actors[actor].replicas {
+                self.k.change(p);
+                if capacity != old
+                    && let Some(o) = &mut self.obs
+                {
+                    o.bucket.replicas[p]
+                        .busy
+                        .touch(self.k.now, self.k.pods[p].busy, capacity);
+                }
+                if grant && !self.k.pods[p].waiting.is_empty() {
+                    increased.push(p)
+                }
+            }
+        }
+        // Every parent registered its expiry before its children. Process
+        // applicable timeouts before a completion or an acquisition grant.
         for action in frame.expiry {
             match action {
-                Timer::Expire(id) => self.disconnect(id, End::Deadline),
+                Timer::Expire(id) => self.disconnect(id, End::Timeout),
                 Timer::Cancel(id) => self.end(id, End::Cancelled),
                 Timer::AcquireTimeout(id)
                     if self
@@ -581,15 +732,47 @@ impl World<'_> {
                 _ => {}
             }
         }
+        // Work completion and capacity release take precedence over new
+        // arrivals. Ties among new launches or deliveries share a stable
+        // rank across deployments, independent of arena slot reuse.
+        frame.ready.retain(|a| {
+            if let Action::Work(id) = a {
+                self.complete(*id);
+                false
+            } else {
+                true
+            }
+        });
         self.maintain_pools()?;
+        for p in increased {
+            self.drain_worker(p)?
+        }
+        self.settle()?;
+        if frame.ready.len() > 1 {
+            frame.ready.sort_by_key(|a| match *a {
+                Action::Launch(b) => self
+                    .k
+                    .jobs
+                    .get(b.parent)
+                    .map_or(0, |p| Self::branch_key(p.key, b)),
+                Action::Deliver(id) => self.k.jobs.get(id).map_or(0, |r| r.key),
+                _ => 0,
+            });
+        }
         self.k.immediate.extend(frame.ready);
         self.settle()?;
-        self.grant_waiters()?;
-        self.settle()?;
         self.inject()?;
-        self.sample_resources();
-        self.k.work_area += self.k.jobs.active as u128;
+        self.update_resources()?;
         Ok(())
+    }
+    fn complete(&mut self, id: Id) {
+        if let Some(r) = self.k.jobs.get(id) {
+            if r.remaining == 0 {
+                self.end(id, End::Success)
+            } else {
+                self.k.jobs.live(id).processing_complete = true
+            }
+        }
     }
     fn settle(&mut self) -> Result<(), String> {
         while let Some(action) = self.k.immediate.pop_front() {
@@ -599,22 +782,14 @@ impl World<'_> {
                 Action::WakePool(i, k) => self.drain_pool(i, k),
                 Action::Launch(branch) => self.launch(branch),
                 Action::Deliver(id) => self.deliver(id)?,
-                Action::Work(id) => {
-                    if let Some(r) = self.k.jobs.get(id) {
-                        if r.remaining == 0 {
-                            self.end(id, End::Success)
-                        } else {
-                            self.k.jobs.live(id).local_done = true
-                        }
-                    }
-                }
+                Action::Work(id) => self.complete(id),
             }
         }
         self.guard()
     }
     // A scheduled expiry can outlive its request by minutes. Reclaim
     // only provably stale generations. Preserve the order of every survivor,
-    // including multiple expiries due on the same tick.
+    // including multiple expiries due at the same instant.
     #[cold]
     fn reclaim(&mut self) -> Result<(), String> {
         let k = &mut self.k;
@@ -647,15 +822,20 @@ impl World<'_> {
                 frame.expiry.shrink_to_fit();
                 frame.ready.shrink_to_fit();
             }
-            left > 0
+            left > 0 || !frame.changes.is_empty()
         });
         Ok(())
     }
     fn guard(&mut self) -> Result<(), String> {
+        if self.k.overflow {
+            return Err("scheduled time exceeds the picosecond clock".into());
+        }
         if self.session_budget_exceeded() {
             return Err(format!(
                 "connection budget exhausted at {}ms ({} sessions, {} routing units). Reduce pool sizes or churn",
-                self.k.now, self.k.sessions, self.k.open_units
+                milliseconds(self.k.now),
+                self.k.sessions,
+                self.k.open_units
             ));
         }
         self.k.jobs.check_budget(self.k.now)?;
@@ -682,64 +862,70 @@ impl World<'_> {
         Ok(())
     }
     fn inject(&mut self) -> Result<(), String> {
-        for (i, w) in self.s.workload.iter().enumerate() {
-            if !(w.start_ms..w.end_ms).contains(&self.k.now) {
+        while self.k.arrivals.peek() == Some(self.k.now) {
+            self.guard()?;
+            let Some((i, ordinal)) = self.k.arrivals.pop(self.s)? else {
+                continue;
+            };
+            self.k.requests += 1;
+            let w = &self.s.workload[i];
+            let key = root_key(self.s.seed, w.key, ordinal);
+            let until = match w.timeout_ps {
+                Some(t) => Some(
+                    self.k
+                        .now
+                        .checked_add(t)
+                        .ok_or("request timeout overflow")?,
+                ),
+                None => None,
+            };
+            self.k.timer_coverage.streams[i] = true;
+            let id = self.start(w.entry, until, None, logical_root(i, ordinal), key);
+            let actor = self.m.routes[w.entry].actor;
+            let n = self.m.actors[actor].replicas;
+            let first = self.unavailable(actor);
+            if n == first {
+                self.end(id, End::Unavailable);
                 continue;
             }
-            if (self.k.now - w.start_ms).is_multiple_of(w.window_ms) {
-                // Changing a retry policy may consume different numbers of
-                // draws. Offered traffic must stay independent of that choice.
-                let draw = if w.rps.is_fixed() {
-                    0
-                } else {
-                    let window = (self.k.now - w.start_ms) / w.window_ms;
-                    Self::mix(self.s.seed ^ Self::mix(((i as u64) << 32) | window).wrapping_add(1))
-                };
-                self.k.rates[i].0 = w.rps.sample(draw);
-            }
-            let (rate, carry) = self.k.rates[i];
-            let count = (carry + rate) / 1000;
-            self.k.rates[i].1 = (carry + rate) % 1000;
-            for _ in 0..count {
-                self.guard()?;
-                self.k.requests += 1;
-                let id = self.start(w.entry, w.deadline_ms.map(|ms| self.k.now + ms), None);
-                let key = root_key(self.s.seed, i, self.k.ordinals[i]);
-                let request = self.k.jobs.live(id);
-                request.key = key;
-                if self.s.timing.is_some() {
-                    request.timing.draw = Self::mix(key ^ 1);
-                }
-                self.k.ordinals[i] += 1;
-                let actor = self.m.routes[w.entry].actor;
-                let n = self.m.actors[actor].replicas;
-                let first = self.unavailable(actor);
-                if n == first {
-                    self.end(id, End::Unavailable);
-                    continue;
-                }
-                let router = &mut self.k.ingress[actor];
-                let pod = self.k.bases[actor] + first + router.round_robin(n - first);
-                self.k.jobs.live(id).pod = Some(pod);
-                self.k.immediate.push_back(Action::Deliver(id));
-            }
+            let router = &mut self.k.ingress[actor];
+            let pod = self.k.bases[actor] + first + router.round_robin(n - first);
+            self.k.jobs.live(id).pod = Some(pod);
+            self.deliver(id)?;
+            self.settle()?;
         }
-        self.settle()
+        Ok(())
     }
-    fn start(&mut self, route: usize, deadline: Option<u64>, b: Option<Branch>) -> Id {
-        let id = self.k.jobs.insert(route, self.k.now, deadline, b);
+    fn start(
+        &mut self,
+        route: usize,
+        deadline: Option<u64>,
+        b: Option<Branch>,
+        logical_root: u64,
+        key: u64,
+    ) -> Id {
+        let id = self
+            .k
+            .jobs
+            .insert(route, self.k.now, deadline, b, logical_root);
+        let request = self.k.jobs.live(id);
+        request.key = key;
+        request.timing.draw = Self::mix(key ^ 1);
         if let Some(branch) = b {
-            let path = Self::branch_key(self.k.jobs.get(branch.parent).unwrap().key, branch);
-            self.k.jobs.live(id).key = path;
+            let path = key;
             if let Some(fit) = &self.s.timing {
                 let parent = self.k.jobs.get(branch.parent).unwrap();
-                let draw = fit.correlation.child(
-                    parent.timing.draw,
+                let rank = parent.timing.inherited.unwrap_or(parent.timing.draw);
+                let draw = fit.child_draw(
+                    (parent.route, rank),
+                    branch.step,
+                    branch.copy,
                     Self::mix(path ^ 1),
-                    branch.slot,
                     branch.attempt,
                 );
-                self.k.jobs.live(id).timing.draw = draw;
+                let timing = &mut self.k.jobs.live(id).timing;
+                timing.draw = draw;
+                timing.inherited = fit.inherited_rank(route, branch.attempt, rank);
             }
         }
         let visible = match b {
@@ -754,6 +940,9 @@ impl World<'_> {
         }
         self.k.stats[route].submitted += 1;
         if let Some(o) = &mut self.obs {
+            o.bucket
+                .live
+                .touch(self.k.now, self.k.jobs.active as usize, 0);
             let retry = b.is_some_and(|x| x.attempt > 1);
             o.bucket.routes[route].started += 1;
             o.bucket.routes[route].retries += u64::from(retry);
@@ -773,12 +962,15 @@ impl World<'_> {
                     self.k.now,
                     route,
                     if retry { "retry" } else { "start" },
-                    id.serial,
-                    root,
+                    self.k.jobs.get(id).unwrap().identity(),
                 );
             }
         }
         if let Some(t) = deadline {
+            // Capture the actual budget at launch, including forwarded caps.
+            // Detached work can lose its deadline before final accounting.
+            let stats = &mut self.k.stats[route];
+            stats.timed_attempts += 1;
             self.timer(t, Timer::Expire(id))
         }
         id
@@ -787,11 +979,15 @@ impl World<'_> {
 
 #[cold]
 fn budget(resource: &str, count: u64, limit: u64, now: u64) -> String {
-    format!("simulation budget exhausted at {now}ms: {resource} {count} exceeds {limit}")
+    format!(
+        "simulation budget exhausted at {}ms: {resource} {count} exceeds {limit}",
+        milliseconds(now)
+    )
 }
 
-fn branch_salt(step: usize, copy: usize, attempt: usize) -> u64 {
-    World::mix(1 + ((step as u64) << 40) + ((copy as u64) << 8) + attempt as u64)
+fn branch_salt(key: u64, copy: usize, attempt: usize) -> u64 {
+    // Attempt zero selects the copy. Real attempts start at one.
+    counter_draw(key, ((copy as u64) << 8) | attempt as u64)
 }
 
 #[cfg(test)]
@@ -806,16 +1002,16 @@ mod tests {
             serial: 9_999_999_999,
             ..Default::default()
         };
-        jobs.check_budget(10).unwrap();
+        jobs.check_budget(10 * MS).unwrap();
         jobs.active += 1;
         assert_eq!(
-            jobs.check_budget(11).unwrap_err(),
+            jobs.check_budget(11 * MS).unwrap_err(),
             "simulation budget exhausted at 11ms: live operations 10000000 exceeds 9999999"
         );
         jobs.active -= 1;
         jobs.serial += 1;
         assert_eq!(
-            jobs.check_budget(12).unwrap_err(),
+            jobs.check_budget(12 * MS).unwrap_err(),
             "simulation budget exhausted at 12ms: starts 10000000000 exceeds 9999999999"
         );
     }
@@ -839,3 +1035,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod identity_tests;
+
+#[cfg(test)]
+mod execution_tests;

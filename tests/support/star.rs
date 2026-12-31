@@ -1,25 +1,21 @@
 use serde_json::{Value, json};
 
-pub fn star(n: usize, limit: u64, ticks: u64, seed: u64) -> (Value, Value) {
+pub fn star(n: usize, limit: u64, ticks: u64) -> (Value, Value) {
     let mut actors = vec![];
     let mut connections = vec![];
     let mut calls = vec![];
     for i in 0..=n {
         let name = format!("s{i}");
-        let time = if i == 0 {
-            json!(1)
-        } else {
-            json!({"points":[{"percentile":"p50","value":1},{"percentile":"p90","value":2},{"percentile":"p99","value":3},{"percentile":"p100","value":4}]})
-        };
-        actors.push(json!({"type":"service","name":name,"workers":300000,"routes":[{"endpoint_name":"get","protocol":"http1","local_work_ms":time}]}));
+        let time = json!({"p0":1,"p100":1});
+        actors.push(json!({"id":name,"name":name,"workers":300000,"routes":[{"id":"get","endpoint_name":"get","protocol":"http1","latency_ms":time}]}));
         if i > 0 {
             connections.push(json!({"target":name,"protocol":"http1","timeout_ms":10,"pool":{"size":if i==1{limit}else{8000}}}));
-            calls.push(json!({"target":format!("{name}.get")}));
+            calls.push(json!({"id":format!("c{i:05}"),"target":format!("{name}.get")}));
         }
     }
     actors[0]["connections"] = json!(connections);
     (
         json!({"actors":actors}),
-        json!({"scenarios":[{"name":"test","seed":seed,"duration":format!("{ticks}ms"),"workload":[{"rps":1000000,"journey":"s0.get"}],"journeys":[{"entry":"s0.get","calls":calls}]}]}),
+        json!({"scenarios":[{"name":"test","duration":format!("{ticks}ms"),"workload":[{"id":"w0001","rps":1000000,"journey":"s0.get"}],"journeys":[{"entry":"s0.get","calls":calls}]}]}),
     )
 }

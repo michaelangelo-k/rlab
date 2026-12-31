@@ -298,14 +298,24 @@ fn read_frame(reader: &mut impl BufRead, yaml: bool) -> io::Result<Option<Result
     let parsed: Result<serde_yaml_ng::Value, String> = if yaml {
         serde_yaml_ng::from_slice(&buffer).map_err(|e| e.to_string())
     } else {
-        serde_json::from_slice(&buffer).map_err(|e| e.to_string())
+        // Preserve exact JSON number lexemes after checking duplicates.
+        let checked = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&buffer);
+        return Ok(Some(
+            checked
+                .map_err(|e| Error::new(-32700, e.to_string()))
+                .and_then(|_| {
+                    serde_json::from_slice(&buffer).map_err(|e| Error::new(-32700, e.to_string()))
+                }),
+        ));
     };
     Ok(Some(
-        parsed.and_then(to_json).map_err(|e| Error::new(-32700, e)),
+        parsed
+            .and_then(|doc| to_json(doc, &buffer))
+            .map_err(|e| Error::new(-32700, e)),
     ))
 }
 
-fn to_json(doc: serde_yaml_ng::Value) -> Result<Value, String> {
+fn to_json(mut doc: serde_yaml_ng::Value, source: &[u8]) -> Result<Value, String> {
     use serde_yaml_ng::Value as Yaml;
     let mut stack = vec![&doc];
     while let Some(node) = stack.pop() {
@@ -324,7 +334,35 @@ fn to_json(doc: serde_yaml_ng::Value) -> Result<Value, String> {
             _ => (),
         }
     }
-    serde_json::to_value(doc).map_err(|e| e.to_string())
+    // A validated YAML tree distinguishes quoted strings from numbers.
+    // Recover each decimal token before serializing inline model documents.
+    let mut result = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+    crate::input::decimals::preserve(
+        std::str::from_utf8(source).map_err(|e| e.to_string())?,
+        &mut doc,
+    )?;
+    fn restore(original: &Yaml, result: &mut Value) -> Result<(), String> {
+        match (original, result) {
+            (Yaml::Mapping(m), Value::Object(o)) => {
+                for (k, v) in m {
+                    let key = k.as_str().ok_or("expected string key")?;
+                    restore(v, o.get_mut(key).ok_or("inconsistent YAML key")?)?;
+                }
+            }
+            (Yaml::Sequence(s), Value::Array(a)) => {
+                for (v, w) in s.iter().zip(a) {
+                    restore(v, w)?;
+                }
+            }
+            (Yaml::String(t), Value::Number(n)) => {
+                *n = t.parse().map_err(|_| format!("invalid decimal {t}"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    restore(&doc, &mut result)?;
+    Ok(result)
 }
 
 pub fn serve(yaml: bool) -> Result<(), String> {
@@ -338,7 +376,7 @@ pub fn serve(yaml: bool) -> Result<(), String> {
         };
         let Some(reply) = reply else { continue };
         if yaml {
-            let document = serde_yaml_ng::to_string(&reply).map_err(|e| e.to_string())?;
+            let document = crate::api::yaml(&reply)?;
             writeln!(writer, "---\n{document}...").map_err(|e| e.to_string())?;
         } else {
             serde_json::to_writer(&mut writer, &reply).map_err(|e| e.to_string())?;

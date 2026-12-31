@@ -1,552 +1,491 @@
+//! Execute matched runs in a stable order and retain one replayable witness.
+mod evidence;
+mod prepare;
 use super::*;
-use fit::{Candidate, Check};
+use crate::{paired, traffic::Pattern};
+pub(crate) use evidence::Evidence;
+use evidence::{affected, detail, thresholds, unsupported};
+use fit::Check;
+use prepare::exhaustion;
 use sha2::{Digest, Sha256};
+
+const REPETITIONS: usize = 8;
+pub(super) const MODEL_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Assumptions {
-    #[serde(rename = "fallback_curve")]
+    source: String,
+    pattern: Option<Pattern>,
     curve: Curve,
     correlation: Correlation,
-    lead_percent: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_percent: u64,
     sequential_route: Option<String>,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Rejection {
     assumptions: Assumptions,
     reason: String,
+    unresolved: bool,
+    omitted_component: bool,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Verified {
     assumptions: Assumptions,
+    proposed_curve: Option<Curve>,
+    proposed_correlation: Option<Correlation>,
+    additional_sources: Vec<Assumptions>,
+    incomplete_routes: BTreeSet<String>,
     passes: usize,
     checks: BTreeMap<String, Check>,
     fit_id: String,
+    pairing_id: String,
 }
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Witness {
-    first_ms: Option<u64>,
-    occurrences: u64,
-    evidence: String,
+struct Timing {
+    fit: Fit,
+    verified: Verified,
 }
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Trial {
-    model: usize,
-    seed: u64,
-    baseline_failed_requests: u64,
-    baseline_insufficient: Vec<String>,
-    failed_requests: u64,
-    violations: BTreeMap<String, Witness>,
-    introduced: Vec<String>,
-    resolved: Vec<String>,
-    insufficient: Vec<String>,
+pub(crate) struct Study {
+    original: Model,
+    rules: Rules,
+    compared: bool,
+    prepared: BTreeMap<String, Prepared>,
 }
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct Evidence {
-    pub baseline: String,
-    pub classification: String,
-    pub by_invariant: BTreeMap<String, String>,
-    unknown_trials: BTreeMap<String, usize>,
-    pub next_measurement: Option<String>,
-    models: Vec<Verified>,
-    trials: Vec<Trial>,
+struct Prepared {
+    models: Vec<Timing>,
     rejected: Vec<Rejection>,
-    pub selected_trial: Option<usize>,
-    pub untested_models: usize,
+    untested: usize,
+    omitted: BTreeSet<String>,
 }
-impl Evidence {
-    pub fn summary(&self) -> String {
-        let mut line = format!(
-            "{} across {} compatible model(s), {} paired runs, {} rejected",
-            self.classification,
-            self.models.len(),
-            self.trials.len(),
-            self.rejected.len()
-        );
-        if self.untested_models > 0 {
-            line.push_str(&format!(", {} untested", self.untested_models));
-        }
-        if let Some(i) = self.selected_trial {
-            let trial = &self.trials[i];
-            let h = &self.models[trial.model].assumptions;
-            line.push_str(&format!(
-                ". Showing trial {i}, seed {}, {}% lead, {:?} ranks",
-                trial.seed, h.lead_percent, h.correlation
-            ));
-            if let Some(name) = &h.sequential_route {
-                line.push_str(&format!(", {name} at 100% lead"));
-            }
-            let mut active = vec![];
-            for curve in self.models[trial.model]
-                .checks
-                .values()
-                .filter_map(|c| c.curve)
-            {
-                if !active.contains(&curve) {
-                    active.push(curve);
+pub(crate) struct Selection {
+    pub scenario: Option<Scenario>,
+    pub report: Report,
+    digest: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct Case {
+    model: usize,
+    pattern: Pattern,
+    repetition: usize,
+    gap: Option<u64>,
+}
+impl Case {
+    fn apply(self, s: &Scenario, fit: &Fit, compare: bool) -> Scenario {
+        let mut s = s.clone();
+        s.pattern = self.pattern;
+        s.seed = self.repetition as u64;
+        s.burst_gap_ps = self.gap;
+        s.timing = Some(fit.clone());
+        s.compare = compare;
+        s
+    }
+}
+
+fn targeted(m: &Model, s: &Scenario) -> BTreeSet<u64> {
+    let mut gaps = BTreeSet::new();
+    for (i, calls) in s.calls.iter().enumerate() {
+        for c in calls {
+            let edge = &m.actors[m.routes[i].actor].connections[c.connection];
+            for retry in 1..edge.retry.max_attempts {
+                for draw in [0, u64::MAX] {
+                    let t = edge
+                        .timeout_ps
+                        .saturating_add(edge.retry.delay_ps(retry, draw));
+                    if t < s.duration_ps {
+                        gaps.insert(t);
+                    }
                 }
             }
-            if !active.is_empty() {
-                line.push_str(&format!(", curves {active:?}"));
+        }
+    }
+    gaps
+}
+
+fn cases(n: usize, gaps: &BTreeSet<u64>) -> Vec<Case> {
+    let mut result = vec![];
+    for repetition in 0..REPETITIONS {
+        for pattern in Pattern::ALL {
+            for model in 0..n {
+                result.push(Case {
+                    model,
+                    pattern,
+                    repetition,
+                    gap: None,
+                })
             }
-        } else if let Some(reason) = self.rejected.first() {
-            line.push_str(&format!(". {}", reason.reason));
         }
-        line
     }
-    pub fn missing(&self) -> Option<&str> {
-        let trial = self.trials.get(self.selected_trial?)?;
-        trial
-            .insufficient
-            .first()
-            .or_else(|| trial.baseline_insufficient.first())
-            .map(String::as_str)
+    for (i, &gap) in gaps.iter().take(8).enumerate() {
+        for model in 0..n {
+            result.push(Case {
+                model,
+                pattern: Pattern::Bursty,
+                repetition: REPETITIONS + i,
+                gap: Some(gap),
+            })
+        }
     }
-    pub fn selected_fit(&self) -> Option<&str> {
-        let trial = self.trials.get(self.selected_trial?)?;
-        Some(&self.models.get(trial.model)?.fit_id)
-    }
+    result
 }
 
-pub(crate) struct Study {
-    baseline: Model,
-    rules: Rules,
-    models: Vec<Candidate>,
-    evidence: Evidence,
-}
-pub(crate) enum Selection {
-    Run(Box<Scenario>),
-    Unfit(Box<Report>),
-}
-
-fn signature(
+fn execute(
     m: &Model,
-) -> Vec<(
-    &str,
-    crate::input::Protocol,
-    &Option<crate::input::timing::Measurement>,
-)> {
-    m.routes
-        .iter()
-        .map(|r| (r.name.as_str(), r.protocol(), &r.measurement))
-        .collect()
+    s: &Scenario,
+    rules: &Rules,
+    tick: &(impl Fn(u64) -> Result<(), String> + Sync),
+) -> Result<Report, String> {
+    match world::fanout::compile(m, s, rules) {
+        Ok(plan) => plan.run(tick),
+        Err(_) => world::execute(m, s, rules, None, None, None, |k, _| tick(k.now)),
+    }
 }
 
-fn assumptions(m: &Model, s: &Scenario) -> Result<(Vec<Assumptions>, usize), String> {
-    let mut multiple = false;
-    let mut observed = 0;
-    let mut nonleaf = false;
-    let mut curved = false;
-    for (i, r) in m.routes.iter().enumerate() {
-        if let Some(profile) = &r.measurement {
-            nonleaf |= !s.calls[i].is_empty();
-            observed += usize::from(!profile.is_empirical() || profile.anchors().len() > 1);
-            curved |= profile.needs_curve();
+struct Completed {
+    after: Report,
+    before: Option<Report>,
+    case: Case,
+}
+
+impl Selection {
+    pub fn verify(&self, replayed: &Report) -> Result<(), String> {
+        let digest = Sha256::digest(serde_json::to_vec(replayed).map_err(|e| e.to_string())?);
+        if self
+            .digest
+            .as_ref()
+            .is_some_and(|expected| digest.as_slice() == expected)
+        {
+            Ok(())
+        } else {
+            Err("recording execution diverged from the selected run".into())
         }
-        multiple |= s.calls[i].iter().any(|c| c.count > 1);
     }
-    let curves = if curved {
-        vec![Curve::Exponential, Curve::Power]
-    } else {
-        vec![Curve::Exponential]
-    };
-    let leads =
-        m.calibration
-            .lead_percent
-            .as_deref()
-            .unwrap_or(if nonleaf { &[0, 50, 100] } else { &[0] });
-    let correlations = m.calibration.correlation.as_deref().unwrap_or(
-        if observed > 1 || (multiple && observed > 0) {
+}
+impl Study {
+    pub fn select(
+        &mut self,
+        m: &Model,
+        s: &Scenario,
+        rules: &Rules,
+        requested: Option<&str>,
+        work: &mut Work,
+        tick: impl Fn(u64) -> Result<(), String> + Sync,
+    ) -> Result<Selection, String> {
+        let original = &self.original;
+        let old = original
+            .scenarios
+            .iter()
+            .find(|r| r.name == s.name)
+            .ok_or("missing matched scenario")?;
+        if !paired::aligned(original, old, m, s) {
+            return Err("comparison requires identical offered traffic".into());
+        }
+        let prepared = match self.prepared.entry(s.name.clone()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(Prepared::prepare(original, old, &self.rules, work, &tick)?)
+            }
+        };
+        let mut evidence = Evidence {
+            timeout_bounds: thresholds(m, s),
+            untested_models: prepared.untested,
+            rejected: prepared.rejected.clone(),
+            omitted_routes: prepared.omitted.clone(),
+            ..Default::default()
+        };
+        let mut models = vec![];
+        // Exclude traffic only when the component remains independent in
+        // the proposal. A new warm pool can introduce a shared resource.
+        let omitted = &evidence.omitted_routes;
+        let independent = evidence::connected(m, s, omitted).is_subset(omitted);
+        let covers = |fit: &Fit, model: &Model, depths: &[usize]| {
+            independent
+                && depths
+                    .iter()
+                    .zip(&fit.rules)
+                    .zip(&model.routes)
+                    .all(|((&d, rule), r)| d == 0 || rule.is_some() || omitted.contains(&r.id))
+        };
+        let before_depths = fit::depths(old);
+        let after_depths = fit::depths(s);
+        let edited = evidence::edits(original, m, &after_depths, omitted);
+        let proposed_ranks = edited.iter().map(|&(i, _, _)| i).collect::<BTreeSet<_>>();
+        let has_choice = proposed_ranks.iter().any(|&i| {
+            let points = m.routes[i].measurement.anchors();
+            points[0].0 > 0
+                || points.last().unwrap().0 < RANKS
+                || points
+                    .windows(2)
+                    .any(|p| p[0].1 != p[1].1 && p[1].0 - p[0].0 > 1)
+        });
+        let curves = &[Curve::Exponential, Curve::Linear][..if has_choice { 2 } else { 1 }];
+        let dependences = if s.calls.iter().enumerate().any(|(i, calls)| {
+            usize::from(proposed_ranks.contains(&i))
+                + calls
+                    .iter()
+                    .filter(|c| proposed_ranks.contains(&c.target))
+                    .map(|c| c.count)
+                    .sum::<usize>()
+                > 1
+        }) {
             &[
                 Correlation::Independent,
                 Correlation::Aligned,
                 Correlation::Staggered,
-            ]
+            ][..]
         } else {
-            &[Correlation::Independent]
-        },
-    );
-    let mut result = vec![];
-    if leads.len()
-        * correlations.len()
-        * curves.len()
-        * m.calibration.seeds.as_ref().map_or(1, Vec::len)
-        > 64
-    {
-        return Err(
-            "calibration exceeds 64 trials. Reduce the seed, lead or correlation lists".into(),
-        );
-    }
-    for curve in curves {
-        for &correlation in correlations {
-            for &lead_percent in leads {
-                result.push(Assumptions {
-                    curve,
-                    correlation,
-                    lead_percent,
-                    sequential_route: None,
-                });
-            }
-        }
-    }
-    // A caller can issue a dependency late while a sibling issues it
-    // immediately. Uniform leads would miss their collision entirely.
-    let parents: Vec<_> = m
-        .routes
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| r.measurement.is_some() && !s.calls[*i].is_empty())
-        .collect();
-    if parents.len() > 1 && leads.contains(&0) && leads.contains(&100) {
-        let templates: Vec<_> = result
-            .iter()
-            .filter(|h| h.lead_percent == 0)
-            .cloned()
-            .collect();
-        let limit = 64 / m.calibration.seeds.as_ref().map_or(1, Vec::len);
-        let total = result.len() + parents.len() * templates.len();
-        for (_, route) in parents {
-            for h in &templates {
-                if result.len() == limit {
-                    return Ok((result, total - limit));
-                }
-                result.push(Assumptions {
-                    sequential_route: Some(route.name.clone()),
-                    ..h.clone()
-                });
-            }
-        }
-    }
-    Ok((result, 0))
-}
-
-impl Study {
-    pub fn prepare(
-        m: Model,
-        rules: Rules,
-        candidate: &Model,
-        validate_only: bool,
-        tick: impl Fn(u64) -> Result<(), String>,
-    ) -> Result<Self, String> {
-        if signature(&m) != signature(candidate) {
-            return Err("baseline_scene must preserve route identities, protocols and latency_ms measurements".into());
-        }
-        let b = baseline(&m)?;
-        let caps = timeouts(&m, b)?;
-        let mut evidence = Evidence {
-            baseline: b.name.clone(),
-            classification: String::new(),
-            by_invariant: BTreeMap::new(),
-            unknown_trials: BTreeMap::new(),
-            next_measurement: None,
-            models: vec![],
-            trials: vec![],
-            rejected: vec![],
-            selected_trial: None,
-            untested_models: 0,
+            &[Correlation::Independent][..]
         };
-        let mut models = vec![];
-        let (hypotheses, untested) = assumptions(&m, b)?;
-        evidence.untested_models = untested;
-        let knots: usize = m
-            .routes
-            .iter()
-            .filter_map(|r| r.measurement.as_ref())
-            .map(|r| r.anchors().len())
-            .sum();
-        if knots * hypotheses.len() > 250_000 {
-            return Err(
-                "calibration evidence exceeds 250000 measured anchors across models".into(),
-            );
-        }
-        let mut retained = 0usize;
-        for h in hypotheses {
-            let mut plans = vec![];
-            for (route, &cap) in m.routes.iter().zip(&caps) {
-                plans.push(if let Some(p) = &route.measurement {
-                    let timeout_ms = cap.ok_or_else(|| {
-                        format!("{} requires a reachable baseline and timeout", route.name)
-                    })?;
-                    let profile = p
-                        .compile(timeout_ms, h.curve)
-                        .map_err(|e| format!("{}.latency_ms: {e}", route.name))?;
-                    Some(Rule {
-                        timeout_ms,
-                        profile: Some(profile),
-                        pending: false,
-                        queue_work: None,
-                        floor_ms: 0,
-                        bins: vec![],
-                    })
-                } else {
-                    None
-                });
+        for timing in &prepared.models {
+            let b = &timing.fit;
+            if !covers(b, original, &before_depths) {
+                continue;
             }
-            if validate_only {
-                break;
-            }
-            let init = Fit {
-                curve: h.curve,
-                correlation: h.correlation,
-                lead_percent: h.lead_percent,
-                sequential_route: h
-                    .sequential_route
-                    .as_ref()
-                    .and_then(|route| m.routes.iter().position(|r| &r.name == route)),
-                rules: plans,
-                evidence: None,
-            };
-            match fit::calibrate(&m, b, &rules, init, &tick)? {
-                Ok(fitted) => {
-                    retained += fitted
-                        .fit
-                        .rules
+            // If each parent must release its calls immediately to attain
+            // the measured response, these hypotheses have one dispatch
+            // schedule. A changed deployment or fault may break the bound.
+            if !self.compared
+                && s.events.iter().all(|e| {
+                    !s.calls
                         .iter()
-                        .flatten()
-                        .map(|r| r.bins.len())
-                        .sum::<usize>();
-                    if retained > 2_000_000 {
-                        return Err("calibration exceeds two million fitted bins".into());
-                    }
-                    let fit_id = fingerprint(&fitted.fit, &m)?;
-                    evidence.models.push(Verified {
-                        assumptions: h,
-                        passes: fitted.passes,
-                        checks: fitted.checks.clone(),
-                        fit_id,
-                    });
-                    models.push(fitted);
+                        .enumerate()
+                        .any(|(i, c)| !c.is_empty() && m.routes[i].actor == e.actor)
+                })
+                && timing.verified.passes == 0
+                && (b.dispatch_percent > 0 || b.sequential_route.is_some())
+                && s.calls.iter().enumerate().all(|(i, c)| {
+                    c.is_empty()
+                        || b.rules[i]
+                            .as_ref()
+                            .is_some_and(|r| r.upper_ps == r.floor_ps)
+                })
+            {
+                continue;
+            }
+            // Only change dependence when every original duration is fixed.
+            // Otherwise a different coupling can move an unchanged draw.
+            let correlations = if timing.verified.passes == 0 {
+                dependences
+            } else {
+                std::slice::from_ref(&b.correlation)
+            };
+            for (&curve, &correlation) in curves
+                .iter()
+                .flat_map(|c| correlations.iter().map(move |d| (c, d)))
+            {
+                if models.len() >= MODEL_LIMIT {
+                    evidence.untested_models += 1;
+                    continue;
                 }
-                Err(reason) => evidence.rejected.push(Rejection {
-                    assumptions: h,
-                    reason,
-                }),
+                let a = match b.rebind(original, m, s, curve, correlation) {
+                    Ok(fit) if covers(&fit, m, &after_depths) => fit,
+                    other => {
+                        evidence.rejected.push(Rejection {
+                            assumptions: timing.verified.assumptions.clone(),
+                            unresolved: true,
+                            omitted_component: false,
+                            reason: other.err().unwrap_or_else(|| {
+                                "Proposed calls have no original response model".into()
+                            }),
+                        });
+                        continue;
+                    }
+                };
+                let mut verified = timing.verified.clone();
+                if !edited.is_empty() {
+                    verified.proposed_curve = Some(curve);
+                    if correlations.len() > 1 {
+                        verified.proposed_correlation = Some(correlation);
+                    }
+                    let mut id = Sha256::new();
+                    id.update(&verified.fit_id);
+                    id.update(prepare::fingerprint(&a, m, false)?);
+                    verified.fit_id = format!("{:x}", id.finalize());
+                }
+                evidence.models.push(verified);
+                models.push((b, a));
             }
         }
-        Ok(Self {
-            baseline: m,
-            rules,
-            models,
-            evidence,
-        })
-    }
-
-    pub fn select(
-        &self,
-        m: &Model,
-        s: &Scenario,
-        rules: &Rules,
-        trial: Option<usize>,
-        tick: impl Fn(u64) -> Result<(), String>,
-    ) -> Result<Selection, String> {
-        let mut evidence = self.evidence.clone();
-        let static_checks = invariant::static_checks(m, s)?;
-        if self.models.is_empty() {
-            evidence.classification = "insufficient_evidence".into();
-            evidence.next_measurement = Some(
-                "Check the baseline load, measurement boundaries and required dependency ordering."
-                    .into(),
-            );
-            for k in static_checks.violations.keys() {
-                evidence
-                    .by_invariant
-                    .insert(k.clone(), "configuration_violation".into());
-            }
-            let mut findings = static_checks;
-            findings.insufficient.push(evidence.summary());
-            return Ok(Selection::Unfit(Box::new(Report {
-                scenario: s.name.clone(),
-                seed: s.seed,
-                calibration: Some(evidence),
-                findings,
-                tick_ms: 0,
-                requests: 0,
-                failed_requests: 0,
-                operations: 0,
-                peak_live_operations: 0,
-                operation_ms: 0,
-                occupancy_ms: 0,
-                routes: BTreeMap::new(),
-                peak_connections: BTreeMap::new(),
-                snapshot: None,
-            })));
-        }
-        let candidate_caps = super::timeouts(m, s)?;
-        let mut best = None;
-        let mut counts = BTreeMap::new();
-        let mut evidence_keys = 0;
-        for (index, candidate) in self.models.iter().enumerate() {
-            let mut base = baseline(&self.baseline)?.clone();
-            base.events.clear();
-            base.timing = Some(candidate.fit.clone());
-            let mut extrapolations = vec![];
-            for (i, &cap) in candidate_caps.iter().enumerate() {
-                if let Some(rule) = &candidate.fit.rules[i]
-                    && cap.is_some_and(|t| t > rule.timeout_ms)
-                {
-                    let name = &m.routes[i].name;
-                    if candidate.checks[name].censored > 0
-                        || rule.profile.as_ref().unwrap().max() == rule.timeout_ms
-                    {
-                        extrapolations.push(format!("{name}: baseline observations stop at {}ms. Measure the uncensored tail before claiming recovery at a longer timeout",rule.timeout_ms));
-                    }
-                }
-            }
-            let mut change = s.clone();
-            change.timing = Some(candidate.fit.clone());
-            for &seed in m.calibration.seeds.as_deref().unwrap_or(&[s.seed]) {
-                base.seed = seed;
-                change.seed = seed;
-                let before = world::execute(
-                    &self.baseline,
-                    &base,
+        let mut gaps = targeted(original, old);
+        gaps.extend(targeted(m, s));
+        let plan = cases(models.len(), &gaps);
+        evidence.skipped_runs = gaps.len().saturating_sub(8) * models.len() + plan.len();
+        let mut paired = paired::Analysis::default();
+        let mut selected: Option<(u8, Case, Report)> = None;
+        let run = |&case: &Case| -> Result<Completed, String> {
+            let (base, change) = &models[case.model];
+            let after = execute(m, &case.apply(s, change, self.compared), rules, &tick)?;
+            let before = if self.compared {
+                Some(execute(
+                    original,
+                    &case.apply(old, base, true),
                     &self.rules,
-                    None,
-                    None,
-                    None,
-                    |k, _| tick(k.now),
-                )?;
-                let mut after =
-                    world::execute(m, &change, rules, None, None, None, |k, _| tick(k.now))?;
+                    &tick,
+                )?)
+            } else {
+                None
+            };
+            Ok(Completed {
+                case,
+                after,
+                before,
+            })
+        };
+        // At most two independent cases are live. Reduce strictly in plan
+        // order. CPU availability and completion order cannot select a witness.
+        let mut batch = 1;
+        let mut count = 0;
+        // Hold one full rerun in reserve regardless of observation settings
+        // or explicit witness selection. Reserve the largest completed case.
+        let prior = (work.reserved_starts, work.reserved_scans);
+        let mut retained = 0;
+        let mut cost = (1, 1);
+        'study: while count < plan.len() && work.permits(cost.0, cost.1) && retained < 200_000 {
+            let chunk = &plan[count..(count + batch).min(plan.len())];
+            let results = if chunk.len() == 1 {
+                vec![run(&chunk[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let second = scope.spawn(|| run(&chunk[1]));
+                    let first = run(&chunk[0]);
+                    vec![first, second.join().expect("comparison worker panicked")]
+                })
+            };
+            for row in results {
+                if !work.permits(cost.0, cost.1) || retained >= 200_000 {
+                    break 'study;
+                }
+                let Completed {
+                    mut after,
+                    mut before,
+                    case,
+                } = match row {
+                    Err(e) if exhaustion(&e) => break 'study,
+                    other => other?,
+                };
+                cost = (after.operations, after.scans);
+                work.account(&after);
+                if let Some(b) = &before {
+                    cost.0 += b.operations;
+                    cost.1 += b.scans;
+                    work.account(b);
+                }
+                // A summary may be affordable even when a recorded general
+                // execution is not. Charge the finished trial either way.
+                let mut next = *work;
+                next.reserved_starts = next.reserved_starts.max(prior.0 + after.operations);
+                next.reserved_scans = next.reserved_scans.max(prior.1 + after.replay_scans);
+                if !next.permits(0, 0) {
+                    break 'study;
+                }
+                *work = next;
+                // Avoid threads on tiny cases and overlapping very large heaps.
+                batch = if (10_000..=5_000_000).contains(&after.operations)
+                    && work.permits(2 * cost.0, 2 * cost.1)
+                    && after.peak_live_operations < 100_000
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                {
+                    2
+                } else {
+                    1
+                };
+                let model = &evidence.models[case.model];
+                let (sparse, failures) = evidence::unsupported_ranks(m, &after, &edited);
+                let mut incomplete = model.incomplete_routes.clone();
+                incomplete.extend(sparse);
                 after
                     .findings
-                    .insufficient
-                    .extend(extrapolations.iter().cloned());
-                let old = &before.findings.violations;
-                let new = &after.findings.violations;
-                evidence_keys = before.findings.check_limit(evidence_keys)?;
-                evidence_keys = after.findings.check_limit(evidence_keys)?;
-                let introduced: Vec<_> = new
-                    .keys()
-                    .filter(|k| before.findings.supports_absence(k))
-                    .cloned()
-                    .collect();
-                let resolved = old
-                    .keys()
-                    .filter(|k| after.findings.supports_absence(k))
-                    .cloned()
-                    .collect();
-                let violations = new
-                    .iter()
-                    .map(|(key, v)| {
-                        *counts.entry(key.clone()).or_insert(0usize) += 1;
-                        (
-                            key.clone(),
-                            Witness {
-                                first_ms: v.first_ms,
-                                occurrences: v.occurrences,
-                                evidence: v.evidence.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                let score = (
-                    !introduced.is_empty(),
-                    !new.is_empty(),
-                    !after.findings.insufficient.is_empty(),
-                    after.failed_requests,
-                    new.len(),
-                );
-                if best.is_none_or(|old| score > old) {
-                    best = Some(score);
-                    evidence.selected_trial = Some(evidence.trials.len());
+                    .gaps
+                    .extend(affected(m, s, &incomplete, omitted));
+                if let Some(b) = before.as_mut() {
+                    b.findings.gaps.extend(affected(
+                        original,
+                        old,
+                        &model.incomplete_routes,
+                        omitted,
+                    ));
                 }
-                evidence.trials.push(Trial {
-                    model: index,
-                    seed,
-                    baseline_failed_requests: before.failed_requests,
-                    baseline_insufficient: before.findings.insufficient,
-                    failed_requests: after.failed_requests,
-                    violations,
-                    introduced,
-                    resolved,
-                    insufficient: after.findings.insufficient,
-                });
+                let after_run = (m, s, &after);
+                let before_run = before.as_ref().map_or(after_run, |r| (original, old, r));
+                let checks = invariant::compare(before_run, after_run, true);
+                let mut detail = detail(&after, before.as_ref(), checks, case, &model.fit_id);
+                detail.insufficient.extend(failures);
+                if !model.incomplete_routes.is_empty() {
+                    detail
+                        .insufficient
+                        .push("Some responses failed or were censored during calibration".into());
+                }
+                let witnessed = before
+                    .as_ref()
+                    .is_some_and(|b| paired.observe(b, &after, &detail.id, detail.targeted));
+                let priority = if requested.is_some() {
+                    u8::from(requested == Some(&detail.id))
+                } else if witnessed {
+                    4
+                } else if !detail.introduced.is_empty() {
+                    3
+                } else if detail.new_failures.is_some_and(|n| n > 0)
+                    || (!self.compared
+                        && case.pattern == Pattern::Steady
+                        && case.repetition == 0
+                        && !detail.violations.is_empty())
+                {
+                    2
+                } else {
+                    1
+                };
+                if priority > 0 && selected.as_ref().is_none_or(|(p, _, _)| priority > *p) {
+                    selected = Some((priority, case, after));
+                    evidence.selected_run = Some(count);
+                }
+                retained +=
+                    detail.checks.len() + detail.violations.len() + detail.insufficient.len() + 1;
+                evidence.runs.push(detail);
+                evidence.skipped_runs -= 1;
+                count += 1;
             }
         }
-        let incomplete = evidence.untested_models > 0
-            || evidence
-                .trials
-                .iter()
-                .any(|t| !t.insufficient.is_empty() || !t.baseline_insufficient.is_empty());
-        for (name, n) in counts {
-            let unknown = evidence
-                .trials
-                .iter()
-                .filter(|t| {
-                    !t.violations.contains_key(&name)
-                        && !invariant::sufficient(&t.insufficient, &name)
-                })
-                .count();
-            if unknown > 0 {
-                evidence.unknown_trials.insert(name.clone(), unknown);
+        evidence.work = *work;
+        let Some((_, case, mut report)) = selected else {
+            if requested.is_some() {
+                return Err("unknown or unexecuted run_id".into());
             }
-            let label = if static_checks.violations.contains_key(&name) {
-                "configuration_violation"
-            } else if unknown > 0 && n + unknown == evidence.trials.len() {
-                "insufficient_evidence"
-            } else if n == evidence.trials.len() {
-                "consistent_failure"
-            } else {
-                "conditional_vulnerability"
-            };
-            evidence.by_invariant.insert(name, label.into());
-        }
-        let has = |kind: &str| evidence.by_invariant.values().any(|v| v == kind);
-        let outcome = if has("conditional_vulnerability") {
-            evidence.next_measurement=Some("Measure first downstream dispatch relative to worker admission and collect paired parent and child timings near the deadline.".into());
-            "conditional_vulnerability"
-        } else if has("consistent_failure") {
-            "consistent_failure"
-        } else if has("configuration_violation") {
-            "configuration_violation"
-        } else if incomplete {
-            evidence.next_measurement=Some("Inspect missing trial evidence and untested schedules before interpreting a change.".into());
-            "insufficient_evidence"
-        } else {
-            "no_violation_observed"
+            return unsupported(m, s, rules, evidence);
         };
-        evidence.classification = outcome.into();
-        if let Some(i) = trial {
-            if i >= evidence.trials.len() {
-                return Err(format!(
-                    "trial must be between 0 and {}",
-                    evidence.trials.len() - 1
-                ));
-            }
-            evidence.selected_trial = Some(i);
+        // The raw engine output precedes study-wide qualification.
+        let qualified = report.findings.gaps.clone();
+        report.findings.gaps.retain(|gap| {
+            !matches!(
+                gap,
+                invariant::Gap::CensoredRoute { .. } | invariant::Gap::UnfitRoute { .. }
+            )
+        });
+        let digest =
+            Some(Sha256::digest(serde_json::to_vec(&report).map_err(|e| e.to_string())?).to_vec());
+        report.findings.gaps = qualified;
+        let (base, change) = &models[case.model];
+        let scenario = case.apply(s, change, self.compared);
+        if self.compared {
+            let row = &evidence.runs[evidence.selected_run.unwrap()];
+            paired.selected = row.id.clone();
+            paired.comparison = row.checks.clone();
+            paired.finish(
+                (original, &case.apply(old, base, true)),
+                (m, &scenario),
+                report.requests,
+                evidence.skipped_runs + evidence.untested_models > 0
+                    || evidence
+                        .rejected
+                        .iter()
+                        .any(|r| r.unresolved && !r.omitted_component),
+            )?;
+            report.findings.paired = Some(Box::new(paired));
         }
-        let winner = &evidence.trials[evidence.selected_trial.unwrap()];
-        let mut selected = s.clone();
-        selected.seed = winner.seed;
-        let mut fit = self.models[winner.model].fit.clone();
-        fit.evidence = Some(evidence);
-        selected.timing = Some(fit);
-        Ok(Selection::Run(Box::new(selected)))
+        evidence.finish(&mut report);
+        report.calibration = Some(evidence);
+        Ok(Selection {
+            scenario: Some(scenario),
+            report,
+            digest,
+        })
     }
-}
-
-pub(crate) fn fingerprint(fit: &Fit, m: &Model) -> Result<String, String> {
-    let mut digest = Sha256::new();
-    digest.update(
-        serde_json::to_vec(&(
-            fit.curve,
-            fit.correlation,
-            fit.lead_percent,
-            fit.sequential_route,
-            &fit.rules,
-        ))
-        .map_err(|e| e.to_string())?,
-    );
-    for route in &m.routes {
-        if let Some(p) = &route.measurement {
-            digest.update(serde_json::to_vec(&(&route.name, p)).map_err(|e| e.to_string())?);
-        }
-    }
-    Ok(format!("{:x}", digest.finalize()))
 }

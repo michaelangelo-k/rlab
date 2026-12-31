@@ -1,27 +1,45 @@
 actors:
-  - type: service
-    name: checkout
-    workers: 1000
-    routes:
-      - {endpoint_name: submit, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: gateway
-        protocol: http1
-        timeout_ms: 5000
-        pool: {size: 1000}
-  - type: service
-    name: gateway
-    workers: 1000
-    routes:
-      - {endpoint_name: reserve, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: stock
-        protocol: http1
-        timeout_ms: 4500
-        retry: {max_attempts: 1}
-        pool: {size: 1000}
-  - type: service
-    name: stock
-    workers: 1000
-    routes:
-      - {endpoint_name: hold, protocol: http1, local_work_ms: 1200}
+- id: checkout
+  name: checkout
+  workers: 1000
+  routes:
+  - id: submit
+    endpoint_name: submit
+    protocol: http1
+    latency_ms:
+      p0: 1200
+      p100: 1200
+  connections:
+  - target: gateway
+    protocol: http1
+    timeout_ms: 5000
+    pool:
+      size: 1000
+- id: gateway
+  name: gateway
+  workers: 1000
+  routes:
+  - id: reserve
+    endpoint_name: reserve
+    protocol: http1
+    latency_ms:
+      p0: 1200
+      p100: 1200
+  connections:
+  - target: stock
+    protocol: http1
+    timeout_ms: 4500
+    retry:
+      max_attempts: 1
+    pool:
+      size: 1000
+- id: stock
+  name: stock
+  workers: 1000
+  routes:
+  - id: hold
+    endpoint_name: hold
+    protocol: http1
+    latency_ms:
+      p0: 1200
+      p100: 1200

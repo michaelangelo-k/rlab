@@ -2,7 +2,7 @@
 
 import unittest
 
-from study import Call, Study
+from adapters.study import Call, Study
 
 
 class StudyGraphTest(unittest.TestCase):

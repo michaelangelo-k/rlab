@@ -19,7 +19,7 @@ pub fn network(s: Network) -> str {
     h.push("<span id='net-count' aria-live='polite'></span>")
     if s.observed {
         h.push("<div class='net-criteria'><label>Min calls<input type='number' id='net-min' min='1' max='1000000000' step='1' aria-label='Minimum calls per link'></label>
-        <button id='net-slow' aria-pressed='false' title='Keep links with at least one call lasting 100 ms or longer'>Any ≥100 ms</button></div>")
+        <button id='net-slow' aria-pressed='false' title='Keep links with at least one call classified as slow'>Any slow calls</button></div>")
     }
     if !s.observed {
         h.push("<div class='layers' aria-label='Highlight on map'><button data-layer='all' aria-pressed='true'>Traffic</button><button data-layer='queue'>Queues</button><button data-layer='pools'>Pools</button><button data-layer='failed'>Failures</button></div>")
@@ -40,8 +40,8 @@ pub fn network(s: Network) -> str {
     if s.observed {
         h.push("<div class='net-time main-wave'>
         <div><b>Sampled calls <span>Drag to select a time range</span></b><button id='net-window' title='Reset time range'></button></div>
-        <div id='net-brush' class='pulse' role='slider' aria-label='Call start time in seconds. Drag to select a range or use arrow keys for one second.' tabindex='0' aria-valuemin='0' aria-valuemax='179'>${stripe(s.bins,s.alerts,false)}<i hidden></i><output hidden></output>
-        <div class='net-scale'><span>0s</span><span>30s</span><span>60s</span><span>90s</span><span>120s</span><span>150s</span><span>180s</span></div></div></div>")
+        <div id='net-brush' class='pulse' role='slider' aria-label='Call start time in seconds. Drag to select a range or use arrow keys for one second.' tabindex='0' aria-valuemin='0' aria-valuemax='${s.bins.len()-1}'>${stripe(s.bins,s.alerts,false)}<i hidden></i><output hidden></output>
+        <div class='net-scale'><span>0s</span><span>${s.bins.len()/4}s</span><span>${s.bins.len()/2}s</span><span>${s.bins.len()*3/4}s</span><span>${s.bins.len()}s</span></div></div></div>")
     }
     h.push("<div id='rack'><div id='loading-motion' role='status'>Reading recorded intervals…</div></div></div><aside class='net-side' aria-label='Graph inspector'>
     <div class='net-search'><svg width='17' height='17' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'><circle cx='6.5' cy='6.5' r='5'/><path d='M10 10l4 4'/></svg>
@@ -57,7 +57,6 @@ pub struct Inspector {
     title: str
     actor: str
     target: str
-    city: str
     actor_label: str
     target_label: str
     note: str
@@ -74,7 +73,6 @@ pub fn inspector(s: Inspector) -> str {
     if !s.back.is_empty() {
         h.push("<button id='net-home' aria-label='Return to service index' title='Return to service index'>×</button><button id='net-back'>← ${esc(s.back)}</button>")
     }
-    if !s.city.is_empty() { h.push("<div class='net-city'>${esc(s.city)}</div>") }
     if s.view=="edge" || s.view=="path" {
         h.push("<div class='net-endpoints'><button data-node='${esc(s.actor)}'>${esc(s.actor_label)}</button><span>→</span><button data-node='${esc(s.target)}'>${esc(s.target_label)}</button>")
         if s.reverse {

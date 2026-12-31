@@ -1,544 +1,575 @@
-//! Independent, closed-form predictions through the same CLI an agent uses.
-use serde_json::{Value, json};
-use std::{fs, process::Command};
-
+//! Predictions from the receiver boundary and named prerequisite graph.
 mod support;
+use serde_json::json;
 use support::invoke;
-const SCENE: &str = include_str!("../examples/calibration/scene.yaml");
-const SCENARIOS: &str = include_str!("../examples/calibration/scenarios.yaml");
 const EMPTY: &str = "invariants: []";
-const STEADY: &[&str] = &["run", "--scenario", "steady"];
-const SLOW: &[&str] = &["run", "--scenario", "slowdown"];
+const SCENE: &str = "
+actors:
+  - id: api
+    name: api
+    workers: 400
+    routes:
+      - {id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 100, p100: 100}}
+    connections:
+      - target: data
+        protocol: http1
+        timeout_ms: 105
+        pool: {size: 400}
+  - id: data
+    name: data
+    workers: 400
+    routes:
+      - {id: read, endpoint_name: read, protocol: http1, latency_ms: {p0: 80, p100: 80}}";
+const TRAFFIC: &str = "
+scenarios:
+  - name: live
+    duration: 1100ms
+    workload: [{id: arrivals, journey: api.get, rps: 1000, duration: 1s, timeout_ms: 110}]
+    journeys: [{entry: api.get, calls: [{id: call, target: data.read}]}]";
+const SLOWDOWN: &str = "
+    events: [{at: 0ms, duration: 1100ms, target: data, extra_ms: 20}]";
 
 #[test]
 fn overlap_changes_the_witness() {
-    let rules = include_str!("../examples/calibration/invariants.yaml");
-    let a = invoke(SCENE, SCENARIOS, rules, STEADY, 0);
-    let b = invoke(SCENE, SCENARIOS, rules, SLOW, 1);
-    assert_eq!(a["calibration"]["classification"], "no_violation_observed");
-    let result = &b["calibration"];
-    assert_eq!(a["calibration"]["models"], result["models"]);
-    assert_eq!(a["routes"]["api.get"]["p99_ms"], 100);
-    assert_eq!(result["classification"], "conditional_vulnerability");
+    let normal = invoke(SCENE, TRAFFIC, EMPTY, &["run"], 0);
+    let fault = format!("{TRAFFIC}{SLOWDOWN}");
+    let slow = invoke(SCENE, &fault, EMPTY, &["run"], 1);
+    let e = &slow["calibration"];
+    assert_eq!(normal["calibration"]["models"], e["models"]);
     assert_eq!(
-        result["by_invariant"]["latency_below_timeout api.get"],
-        "conditional_vulnerability"
+        normal["calibration"]["classification"],
+        "no_violation_observed"
     );
-    for (i, t) in result["trials"].as_array().unwrap().iter().enumerate() {
-        assert_eq!(t["seed"], [23, 71][i % 2]);
-        assert_eq!(t["baseline_failed_requests"], 0);
-        // Floor(20 * 45 / 100) + 100 = 109. Exactly 110 expires.
-        assert_eq!(t["failed_requests"], if i < 4 { 0 } else { 1000 });
-        if i >= 4 {
-            assert_eq!(
-                t["violations"]["latency_below_timeout api.get"]["first_ms"],
-                110
-            );
-            assert_eq!(t["introduced"], json!(["latency_below_timeout api.get"]));
+    assert_eq!(e["classification"], "conditional_vulnerability");
+    assert_eq!(e["runs"].as_array().unwrap().len(), 3 * 3 * 8);
+    assert_eq!(e["skipped_runs"], 0);
+    for r in e["runs"].as_array().unwrap() {
+        let timing = &e["models"][r["model"].as_u64().unwrap() as usize]["assumptions"];
+        // Completion takes 100, 110 or 120ms. A response at 110 is late.
+        if timing["dispatch_percent"] == 0 {
+            assert_eq!(r["failed_requests"], 0)
+        } else {
+            assert_eq!(r["failed_requests"], r["requests"])
         }
     }
-    assert_eq!(result["trials"].as_array().unwrap().len(), 8);
-    assert_eq!(b["failed_requests"], 1000);
-    let mut args = SLOW.to_vec();
-    args.extend(["--executor", "reference"]);
-    assert_eq!(invoke(SCENE, SCENARIOS, rules, &args, 1), b);
-    assert_eq!(b["operation_ms"], b["occupancy_ms"]);
-}
-
-#[test]
-fn incompatible_baseline_cannot_pass() {
-    let s = SCENE.replace("latency_ms: 100", "latency_ms: 79");
-    let r = invoke(&s, SCENARIOS, EMPTY, SLOW, 3);
-    assert_eq!(r["requests"], 0);
-    assert!(
-        r["calibration"]["rejected"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("80ms")
-    );
-    assert_eq!(r["calibration"]["trials"], json!([]));
-    let out = invoke(&s, SCENARIOS, EMPTY, &["run", "--validate-only"], 0);
-    assert!(out.get("calibration").is_none());
-    let timeout = SCENARIOS.replace(", deadline_ms: 110", "");
-    assert!(
-        invoke(SCENE, &timeout, EMPTY, STEADY, 2)
-            .to_string()
-            .contains("deadline_ms")
-    );
-    for field in [", local_work_ms: 33", ", latency_unknown: 7"] {
-        invoke(
-            &SCENE.replace("latency_ms: 100", &format!("latency_ms: 100{field}")),
-            SCENARIOS,
-            EMPTY,
-            STEADY,
-            2,
-        );
-    }
-    let no_file = std::env::temp_dir().join(format!("unfit-{}.rlab", std::process::id()));
-    invoke(
-        &s,
-        SCENARIOS,
+    let control = invoke(
+        SCENE,
+        &fault.replace("extra_ms: 20", "extra_ms: 9"),
         EMPTY,
-        &[
-            "run",
-            "--scenario",
-            "steady",
-            "--record",
-            no_file.to_str().unwrap(),
-        ],
-        3,
+        &["run"],
+        0,
     );
-    assert!(!no_file.exists());
+    assert_eq!(
+        control["calibration"]["classification"],
+        "no_violation_observed"
+    );
 }
 
 #[test]
-fn ordering_changes_the_critical_path() {
+fn dependency_transit_is_included_once() {
+    let s = SCENE.replace("timeout_ms: 105", "timeout_ms: 105\n        network_ms: 7");
+    let r = invoke(&s, TRAFFIC, EMPTY, &["run"], 0);
+    assert_eq!(r["routes"]["api.get"]["p99_ms"], 100);
+    assert_eq!(r["routes"]["data.read"]["p99_ms"], 87);
+    let checks = &r["calibration"]["models"][0]["checks"];
+    assert_eq!(checks["data.read"]["required_floor_ms"], 0);
+    assert_eq!(checks["api.get"]["required_floor_ms"], 87);
+}
+
+#[test]
+fn prerequisites_determine_the_minimum_response() {
     let scene = SCENE
-        .replace("latency_ms: 80", "latency_ms: 55")
+        .replace("p0: 80, p100: 80", "p0: 55, p100: 55")
         .replace("timeout_ms: 105", "timeout_ms: 60");
-    let graph = SCENARIOS.replace(
-        "calls: [{target: data.read}]",
-        "calls: [{target: data.read, id: x}, {target: data.read}]",
+    let parallel = TRAFFIC.replace("rps: 1000", "rps: 100").replace(
+        "id: call, target: data.read}",
+        "id: left, target: data.read}, {id: right, target: data.read}",
     );
-    let ok = invoke(&scene, &graph, EMPTY, STEADY, 0);
+    let r = invoke(&scene, &parallel, EMPTY, &["run"], 0);
     assert_eq!(
-        ok["calibration"]["models"][0]["checks"]["api.get"]["required_floor_ms"],
+        r["calibration"]["models"][0]["checks"]["api.get"]["required_floor_ms"],
         55
     );
-    // 55 + 55 exceeds 100. A 115ms deadline lets us observe the full 110ms path. Static reservations total 120ms.
-    let serial = graph.replace(
-        "id: x}, {target: data.read}",
-        "id: x}, {target: data.read, after: [x]}",
-    );
-    let serial = serial.replace("deadline_ms: 110", "deadline_ms: 115");
-    let failed = invoke(&scene, &serial, EMPTY, STEADY, 1);
+    let serial = parallel
+        .replace("id: right,", "id: right, after: [left],")
+        .replace("timeout_ms: 110", "timeout_ms: 130");
+    let bad = invoke(&scene, &serial, EMPTY, &["run"], 3);
     assert_eq!(
-        failed["calibration"]["classification"],
+        bad["calibration"]["classification"],
         "insufficient_evidence"
     );
     assert!(
-        failed["calibration"]["rejected"]
+        bad["calibration"]["rejected"]
             .to_string()
-            .contains("110ms")
+            .contains("mandatory dependencies")
     );
-    assert!(!failed["violations"].as_object().unwrap().is_empty());
+    assert_eq!(bad["calibration"]["runs"], json!([]));
+    let ok = invoke(
+        &scene.replace("p0: 100, p100: 100", "p0: 110, p100: 110"),
+        &serial,
+        EMPTY,
+        &["run"],
+        0,
+    );
+    assert_eq!(
+        ok["calibration"]["models"][0]["checks"]["api.get"]["required_floor_ms"],
+        110
+    );
+    assert_eq!(ok["routes"]["api.get"]["p99_ms"], 110);
 }
 
 #[test]
-fn extra_processing_delays_a_sequential_dispatch() {
-    for change in ["extra_ms: 20", "latency_multiplier: 2"] {
-        let w = SCENARIOS.replace("[0, 45, 50, 100]", "[100]").replace(
-            "target: data, extra_ms: 20",
-            &format!("target: api, {change}"),
-        );
-        let r = invoke(SCENE, &w, EMPTY, SLOW, 1);
-        assert_eq!(r["failed_requests"], 1000);
-        assert_eq!(r["calibration"]["classification"], "consistent_failure");
-    }
+fn incompatible_measurements_cannot_pass_or_publish_a_recording() {
+    let s = SCENE.replace("p0: 80, p100: 80", "p0: 101, p100: 101");
+    let file = std::env::temp_dir().join(format!("unfit-{}.rlab", std::process::id()));
+    let out = invoke(
+        &s,
+        TRAFFIC,
+        EMPTY,
+        &["run", "--record", file.to_str().unwrap()],
+        3,
+    );
+    assert_eq!(out["calibration"]["selected_run"], json!(null));
+    assert!(!file.exists());
+    let configuration = invoke(&s, TRAFFIC, EMPTY, &["run", "--validate-only"], 0);
+    assert!(configuration.get("calibration").is_none());
+    invoke(
+        SCENE,
+        TRAFFIC,
+        EMPTY,
+        &["run", "--run-id", "not-a-recorded-run"],
+        2,
+    );
 }
 
 #[test]
-fn server_and_client_do_not_double_count_transit() {
-    let s = SCENE.replace("timeout_ms: 105", "timeout_ms: 105\n        network_ms: 7");
-    for (boundary, cost, wait) in [("server", 87, 0), ("handler", 87, 0), ("client", 80, 7)] {
-        let scene = s.replace(
-            "latency_ms: 80",
-            &format!("latency_ms: {{boundary: {boundary}, histogram: [{{value: 80, count: 10}}]}}"),
+fn obsolete_controls_and_latency_representations_are_rejected() {
+    let old = [
+        "100",
+        "{histogram: [{count: 1, value: 100}]}",
+        "{boundary: server, p50: 100}",
+    ];
+    for v in old {
+        invoke(
+            &SCENE.replace("{p0: 100, p100: 100}", v),
+            TRAFFIC,
+            EMPTY,
+            &["run"],
+            2,
         );
-        let r = invoke(&scene, SCENARIOS, EMPTY, STEADY, 0);
-        assert_eq!(r["routes"]["data.read"]["p99_ms"], cost);
-        assert_eq!(
-            r["calibration"]["models"][0]["checks"]["data.read"]["required_floor_ms"],
-            wait
+    }
+    for key in ["local_work_ms", "processing_ms"] {
+        invoke(
+            &SCENE.replace("latency_ms", key),
+            TRAFFIC,
+            EMPTY,
+            &["run"],
+            2,
         );
-        assert_eq!(r["routes"]["api.get"]["p99_ms"], 100);
     }
-}
-
-#[test]
-fn exact_histogram_and_sparse_tail_survive_rank_pairing() {
-    let w = SCENARIOS
-        .replace("[0, 45, 50, 100]", "[100]")
-        .replace("name: steady", "name: steady\n    seed: 1");
-    let h = "{histogram: [{value: 90, count: 5}, {value: 100, count: 5}]}";
-    for (profile, curves) in [(h, 1), ("{p50: 90, p90: 97, p99: 104}", 2)] {
-        let scene = SCENE.replace("latency_ms: 100", &format!("latency_ms: {profile}"));
-        let r = invoke(&scene, &w, EMPTY, STEADY, 0);
-        let models = r["calibration"]["models"].as_array().unwrap();
-        assert_eq!(models.len(), curves);
-        for m in models {
-            assert_eq!(m["checks"]["api.get"]["max_paired_error_ms"], 0);
-            assert_eq!(m["checks"]["api.get"]["required_floor_ms"], 80);
-        }
-    }
+    invoke(
+        SCENE,
+        &format!("calibration: {{seeds: [0]}}\n{TRAFFIC}"),
+        EMPTY,
+        &["run"],
+        2,
+    );
+    invoke(SCENE, TRAFFIC, EMPTY, &["run", "--trial", "0"], 2);
 }
 
 #[test]
 fn unresolved_tail_is_not_evidence_of_safety() {
-    let profile = SCENE.replace("latency_ms: 100", "latency_ms: {p50: 90, p99.99: 100}");
-    let out = invoke(&profile, SCENARIOS, EMPTY, STEADY, 3);
+    let scene = SCENE.replace("p0: 100, p100: 100", "p50: 90, p99.99: 100");
+    let r = invoke(&scene, TRAFFIC, EMPTY, &["run"], 3);
     assert!(
-        out["insufficient"]
+        r["insufficient"]
             .to_string()
-            .contains("cannot resolve rank")
+            .contains("cannot resolve p99.99")
     );
+    assert_eq!(r["calibration"]["runs"], json!([]));
 }
 
 #[test]
-fn expiry_is_a_censored_measurement_and_a_runtime_failure() {
-    let scene = "actors: [{type: service, name: api, workers: 300, routes: [{endpoint_name: get, protocol: http1, latency_ms: {p50: 20, p99: 99}}]}]";
-    let traffic = "scenarios: [{name: steady, duration: 10s, workload: [{journey: api.get, rps: 1000, deadline_ms: 100}]}]";
-    let r = invoke(scene, traffic, EMPTY, STEADY, 1);
-    assert_eq!(r["calibration"]["models"].as_array().unwrap().len(), 2);
-    let check = &r["calibration"]["models"][0]["checks"]["api.get"];
-    assert_eq!(check["timeout_bounds_ppm"], json!([0, 10000]));
-    assert_eq!(check["censored"], r["failed_requests"]);
-    assert!(r["failed_requests"].as_u64().unwrap() > 0);
-}
-
-#[test]
-fn incomplete_trial_is_visible_even_if_another_trial_passes() {
-    let checks = "invariants: [{name: reads, target: data.read, metric: latency, window: 1s, max: 100ms, percentile: 99, min_samples: 990}]";
-    let r = invoke(SCENE, SCENARIOS, checks, STEADY, 3);
-    assert!(!r["insufficient"].as_array().unwrap().is_empty());
-    assert_eq!(r["calibration"]["classification"], "insufficient_evidence");
-}
-
-#[test]
-fn deployment_and_timeout_changes_never_recalibrate_candidate() {
-    let baseline = "examples/calibration/scene.yaml";
-    let s = SCENE.replace("105", "61");
-    let r = invoke(
-        &s,
-        SCENARIOS,
-        EMPTY,
-        &["run", "--scenario", "steady", "--baseline-scene", baseline],
-        1,
-    );
-    assert_eq!(
-        r["calibration"]["models"][0]["checks"]["data.read"]["timeout_ms"],
-        105
-    );
-    assert_eq!(r["failed_requests"], 1000);
-    assert_eq!(r["calibration"]["trials"][0]["baseline_failed_requests"], 0);
-    let s = SCENE.replace(
-        "workers: 240",
-        "replicas: {min: 1, max: 3}\n    workers: 240",
-    );
-    let grid = support::invoke_all(
-        &s,
-        SCENARIOS,
-        EMPTY,
-        &["explore", "--scenario", "steady"],
-        0,
-    );
-    let points = grid["configurations"].as_array().unwrap();
-    assert_eq!(points.len(), 3);
-    for p in points {
-        assert_eq!(
-            points[0]["reports"][0]["calibration"]["models"],
-            p["reports"][0]["calibration"]["models"]
-        );
-    }
-}
-
-#[test]
-fn calibrated_checkpoint_matches_direct() {
-    let dir = std::env::temp_dir().join(format!("rlab-calibration-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("capture.rlab");
-    let run = |cmd: &str, args: &[&str], code: i32| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_rlab"));
-        c.arg(cmd);
-        if matches!(cmd, "run" | "replay") {
-            c.args([
-                "examples/calibration/scene.yaml",
-                "examples/calibration/scenarios.yaml",
-                "examples/calibration/invariants.yaml",
-                "--scenario",
-                "slowdown",
-            ]);
-        } else {
-            c.arg(&path);
-        }
-        let out = c.args(args).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(code),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        out.stdout
-    };
-    let a = run("run", &["--json"], 1);
-    let b = run(
-        "run",
-        &[
-            "--record",
-            path.to_str().unwrap(),
-            "--checkpoint",
-            "50ms",
-            "--json",
-        ],
-        1,
-    );
-    assert!(a == b && b == run("report", &["--json"], 0));
-    for tick in [0, 9, 10, 49, 50, 51, 109, 110, 111, 1000, 1099, 1109] {
-        let at = format!("{tick}ms");
-        for fmt in ["--yaml", "--json"] {
-            let direct = run("replay", &["--at", &at, fmt], 0);
-            let restored = run("inspect", &["--at", &at, fmt], 0);
-            assert!(direct == restored, "{at} {fmt}");
-        }
-    }
-    let graph: Value = serde_json::from_slice(&run(
-        "series",
-        &["--metric", "route.latency_ms", "--json"],
-        0,
-    ))
-    .unwrap();
-    assert!(!graph["points"].as_array().unwrap().is_empty());
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn simultaneous_pairs_identify_queue_time() {
-    let scene="actors:
-  - type: service
-    name: api
-    workers: 1
-    queue: {capacity: 2}
-    routes: [{endpoint_name: get, protocol: http1, latency_ms: {histogram: [{value: 5, count: 500}, {value: 10, count: 500}]}}]";
-    let traffic = "scenarios:
-  - name: steady
-    duration: 10s
-    workload:
-      - {journey: api.get, rps: 50, deadline_ms: 30}
-      - {journey: api.get, rps: 50, deadline_ms: 30}";
-    let r = invoke(scene, traffic, EMPTY, STEADY, 0);
-    assert_eq!(
-        r["calibration"]["models"][0]["checks"]["api.get"]["queue_work_ms"],
-        5
-    );
-    assert_eq!(r["operation_ms"], 500 * (5 + 10));
-    assert_eq!(r["routes"]["api.get"]["p99_ms"], 10);
-}
-
-#[test]
-fn extending_a_timeout_cannot_prove_recovery_from_censored_data() {
-    let scene = "actors: [{type: service, name: api, workers: 200, routes: [{endpoint_name: get, protocol: http1, latency_ms: 100}]}]";
-    let traffic = "calibration: {baseline: steady}
-scenarios:
-  - {name: steady, duration: 1s, workload: [{journey: api.get, rps: 100, deadline_ms: 100}]}
-  - {name: change, duration: 1s, workload: [{journey: api.get, rps: 100, deadline_ms: 150}]}";
-    let r = invoke(scene, traffic, EMPTY, &["run", "--scenario", "change"], 3);
-    let t = &r["calibration"]["trials"][0];
-    assert_eq!(t["baseline_failed_requests"], 100);
-    assert_eq!(t["resolved"], json!([]));
-    assert!(r["insufficient"].to_string().contains("uncensored"));
-}
-
-#[test]
-fn no_samples_do_not_count_as_a_passing_trial() {
-    let rules = "invariants: [{name: reads, target: data.read, metric: latency, window: 1s, max: 70ms, percentile: 99, min_samples: 995}]";
-    let r = invoke(SCENE, SCENARIOS, rules, STEADY, 1);
+fn an_unobserved_objective_cannot_turn_into_success() {
+    let rules = "invariants: [{name: reads, target: data.read, metric: latency, window: 2s, max: 70ms, percentile: 99, min_samples: 1000}]";
+    let r = invoke(SCENE, TRAFFIC, rules, &["run"], 1);
     let key = "user.reads data.read";
+    assert!(r["calibration"]["unknown_runs"][key].as_u64().unwrap() > 0);
     assert_eq!(
         r["calibration"]["by_invariant"][key],
         "insufficient_evidence"
     );
-    assert_eq!(r["calibration"]["unknown_trials"][key], 6);
     assert!(r["violations"].get(key).is_some());
 }
 
 #[test]
-fn candidate_outage_is_only_validated_against_candidate_capacity() {
-    let scene = SCENE.replace(
-        "workers: 200",
-        "workers: 200\n    replicas: {min: 1, max: 3}",
-    );
-    let w = SCENARIOS.replace("extra_ms: 20", "unavailable_replicas: 2");
+fn nested_percentiles_with_no_maximum_still_check_a_fresh_execution() {
+    let scene = SCENE
+        .replace(
+            "p0: 100, p100: 100",
+            "p50: 10, p90: 15, p99: 50, p99.9: 100",
+        )
+        .replace("p0: 80, p100: 80", "p50: 3, p90: 5, p99: 25, p99.9: 60");
     let r = invoke(
         &scene,
-        &w,
+        &TRAFFIC
+            .replace(", timeout_ms: 110", "")
+            .replace("rps: 1000", "rps: 1500"),
         EMPTY,
-        &["run", "--scenario", "slowdown", "--replicas", "data=3"],
+        &["run"],
         0,
     );
-    assert_eq!(r["failed_requests"], 0);
-    invoke(
-        &scene,
-        &w,
-        EMPTY,
-        &["run", "--scenario", "slowdown", "--replicas", "data=1"],
-        2,
-    );
-}
-
-#[test]
-fn invalid_options_precede_fitting_and_trial_replay_selects_the_witness() {
-    let bad = SCENE.replace("latency_ms: 100", "latency_ms: 79");
-    for extra in [
-        vec!["--executor", "fanout"],
-        vec!["--record", "examples/calibration/scene.yaml"],
-        vec!["--record", "unused.rlab", "--checkpoint", "0ms"],
-    ] {
-        let mut args = SLOW.to_vec();
-        args.extend(extra);
-        invoke(&bad, SCENARIOS, EMPTY, &args, 2);
-    }
-    for (trial, failures) in [("0", 0), ("4", 1)] {
-        let r = invoke(
-            SCENE,
-            SCENARIOS,
-            EMPTY,
-            &[
-                "replay",
-                "--scenario",
-                "slowdown",
-                "--at",
-                "110ms",
-                "--trial",
-                trial,
-            ],
-            0,
-        );
-        assert_eq!(r["failed_requests"], failures);
-    }
-    invoke(
-        SCENE,
-        SCENARIOS,
-        EMPTY,
-        &[
-            "replay",
-            "--scenario",
-            "slowdown",
-            "--at",
-            "110ms",
-            "--trial",
-            "8",
-        ],
-        2,
-    );
-}
-
-#[test]
-fn comparing_recordings_keeps_missing_samples_out_of_resolutions() {
-    let dir = std::env::temp_dir().join(format!("rlab-compare-fit-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let a = dir.join("a.rlab");
-    let b = dir.join("b.rlab");
-    let rules = "invariants: [{name: reads, target: api.get, metric: latency, window: 2s, max: 90ms, percentile: 99, min_samples: 10}]";
-    for (scene, path) in [
-        (SCENE.to_owned(), &a),
-        (SCENE.replace("timeout_ms: 105", "timeout_ms: 61"), &b),
-    ] {
-        invoke(
-            &scene,
-            SCENARIOS,
-            rules,
-            &[
-                "run",
-                "--scenario",
-                "steady",
-                "--baseline-scene",
-                "examples/calibration/scene.yaml",
-                "--record",
-                path.to_str().unwrap(),
-            ],
-            1,
-        );
-    }
-    let out = Command::new(env!("CARGO_BIN_EXE_rlab"))
-        .arg("compare")
-        .arg(&a)
-        .arg(&b)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let diff: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(diff["same_fit"], true);
-    assert_eq!(diff["resolved"], json!([]));
+    // Two curves × three correlations × three dispatch schedules ×
+    // three patterns. Two levels and four validations per hypothesis fit.
+    assert_eq!(r["calibration"]["work"]["hypotheses"], 54);
+    assert_eq!(r["calibration"]["untested_models"], 0);
+    let models = r["calibration"]["models"].as_array().unwrap();
     assert!(
-        diff["insufficient"]["after"]
-            .to_string()
-            .contains("0 eligible")
-    );
-    assert!(
-        diff["introduced"]
-            .to_string()
-            .contains("latency_below_timeout")
-    );
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn paired_ranks_expose_different_blast_radii_for_identical_marginals() {
-    let scene = SCENE
-        .replace("latency_ms: 100", "local_work_ms: 0")
-        .replace(
-            "latency_ms: 80",
-            "latency_ms: {histogram: [{value: 5, count: 1}, {value: 60, count: 1}]}",
-        )
-        .replace("size: 200", "size: 400")
-        .replace("workers: 200", "workers: 400");
-    let traffic = SCENARIOS
-        .replace(
-            "lead_percent: [0, 45, 50, 100]",
-            "correlation: [independent, aligned, staggered]",
-        )
-        .replace("target: data.read", "target: data.read, count: 2")
-        .replace("extra_ms: 20", "extra_ms: 45");
-    let r = invoke(&scene, &traffic, EMPTY, SLOW, 1);
-    let trials = r["calibration"]["trials"].as_array().unwrap();
-    assert_eq!(trials.len(), 6);
-    // Each slow reply reaches exactly 105ms. With half-space rotation,
-    // exactly one of two siblings is slow. Aligned siblings fail together.
-    for seed in 0..2 {
-        let n = |model: usize| {
-            trials[2 * model + seed]["failed_requests"]
-                .as_u64()
-                .unwrap()
-        };
-        assert_eq!(n(2), 1000);
-        assert!((440..=560).contains(&n(1)));
-        assert!((690..=810).contains(&n(0)));
-        assert!(trials.iter().all(|t| t["baseline_failed_requests"] == 0));
-    }
-}
-
-#[test]
-fn nested_percentiles_can_fit_without_a_maximum_or_an_exclusive_time() {
-    let scene = SCENE
-        .replace(
-            "latency_ms: 100",
-            "latency_ms: {p50: 10, p90: 15, p99: 50, p99.9: 100}",
-        )
-        .replace(
-            "latency_ms: 80",
-            "latency_ms: {p50: 3, p90: 5, p99: 25, p99.9: 60}",
-        )
-        .replace("timeout_ms: 105", "timeout_ms: 80");
-    let traffic = SCENARIOS
-        .replace("deadline_ms: 110", "deadline_ms: 150")
-        .replace("lead_percent: [0, 45, 50, 100]", "lead_percent: [0, 100]");
-    let r = invoke(&scene, &traffic, EMPTY, STEADY, 0);
-    let e = &r["calibration"];
-    assert!(
-        e["models"]
-            .as_array()
-            .unwrap()
+        models
             .iter()
             .any(|m| m["assumptions"]["correlation"] == "aligned")
     );
-    assert!(
-        e["rejected"]
+    for m in models {
+        assert!(m["passes"].as_u64().unwrap() >= 3);
+        assert!(m["checks"]["api.get"]["observations"].as_u64().unwrap() >= 1000);
+        assert_eq!(m["checks"]["data.read"]["anchors"][2]["percentile"], "p99");
+    }
+}
+
+#[test]
+fn retry_boundaries_are_paired_and_excluded_from_representative_frequencies() {
+    let original =
+        std::env::temp_dir().join(format!("rlab-calibration-original-{}", std::process::id()));
+    std::fs::write(&original, SCENE).unwrap();
+    let scene = SCENE.replace(
+        "timeout_ms: 105",
+        "timeout_ms: 105\n        retry: {max_attempts: 2, initial_delay_ms: 5}",
+    );
+    let demand = TRAFFIC
+        .replace("rps: 1000", "rps: 20")
+        .replace("timeout_ms: 110", "timeout_ms: 220");
+    let r = invoke(
+        &scene,
+        &demand,
+        EMPTY,
+        &["run", "--baseline-scene", original.to_str().unwrap()],
+        0,
+    );
+    std::fs::remove_file(original).unwrap();
+    let c = &r["calibration"];
+    let targets: Vec<_> = c["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["targeted"] == true)
+        .collect();
+    assert_eq!(targets.len(), 3);
+    for run in targets {
+        assert_eq!(run["burst_gap_ms"], 110);
+        assert_eq!(run["pattern"], "bursty");
+        assert_eq!(run["new_failures"], 0);
+        assert_eq!(run["recoveries"], 0);
+    }
+    let coverage = c["representative"].as_array().unwrap();
+    assert_eq!(coverage.len(), 9);
+    assert!(coverage.iter().all(|v| v["repetitions"] == 8));
+    assert_eq!(
+        c["work"]["reserved_starts"],
+        c["runs"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["assumptions"]["correlation"] == "independent")
+            .map(|r| 2 * r["requests"].as_u64().unwrap())
+            .max()
+            .unwrap()
     );
-    assert_eq!(e["models"][0]["checks"]["api.get"]["timeout_ms"], 150);
-    assert_eq!(e["models"][0]["checks"]["data.read"]["timeout_ms"], 80);
+}
+
+#[test]
+fn a_zero_slack_fixed_star_has_only_one_dispatch_schedule() {
+    let scene = SCENE.replace("p0: 80, p100: 80", "p0: 100, p100: 100");
+    let r = invoke(&scene, TRAFFIC, EMPTY, &["run"], 0);
+    let e = &r["calibration"];
+    assert_eq!(e["models"].as_array().unwrap().len(), 1);
+    assert_eq!(e["runs"].as_array().unwrap().len(), 24);
+    assert_eq!(r["operations"], 2000);
+    assert_eq!(r["occupancy_ms"], 200000);
+    assert_eq!(r["operation_ms"], 200000);
+    let explain = invoke(
+        &scene,
+        TRAFFIC,
+        EMPTY,
+        &["run", "--validate-only", "--explain"],
+        0,
+    );
+    assert_eq!(explain["execution"]["summary"], "fanout");
+}
+
+#[test]
+fn target_timings_change_only_with_the_edited_measurement() {
+    let original = std::env::temp_dir().join(format!(
+        "rlab-calibration-comparison-{}",
+        std::process::id()
+    ));
+    std::fs::write(&original, SCENE).unwrap();
+    let original_report = invoke(SCENE, TRAFFIC, EMPTY, &["run"], 0);
+    let scene = SCENE.replace("p0: 80, p100: 80", "p0: 100, p100: 100");
+    let changed = invoke(
+        &scene,
+        TRAFFIC,
+        EMPTY,
+        &["run", "--baseline-scene", original.to_str().unwrap()],
+        1,
+    );
+    std::fs::remove_file(original).unwrap();
+    let c = &changed["calibration"];
+    assert_eq!(c["models"], original_report["calibration"]["models"]);
+    let selected = &c["runs"][c["selected_run"].as_u64().unwrap() as usize];
+    assert_eq!(selected["baseline_failed_requests"], 0);
+    assert_eq!(selected["new_failures"], 1000);
+    assert_eq!(selected["recoveries"], 0);
+    assert_eq!(changed["failed_requests"], 1000);
+}
+
+#[test]
+fn isolated_parent_still_contends_for_workers_with_its_own_copies() {
+    let calls = TRAFFIC
+        .replace("target: data.read", "target: data.read, count: 2")
+        .replace("timeout_ms: 110", "timeout_ms: 700")
+        .replace("rps: 1000", "rps: 5");
+    let scene = SCENE
+        .replace(
+            "workers: 400\n    routes:\n      - {id: read",
+            "workers: 1\n    queue: {capacity: 32}\n    routes:\n      - {id: read",
+        )
+        .replace("timeout_ms: 105", "timeout_ms: 500");
+    let r = invoke(&scene, &calls, EMPTY, &["run"], 3);
+    assert_eq!(r["calibration"]["runs"], json!([]));
+    let ok = invoke(
+        &scene.replace("workers: 1", "workers: 32"),
+        &calls,
+        EMPTY,
+        &["run"],
+        0,
+    );
+    assert_eq!(
+        ok["calibration"]["models"][0]["checks"]["api.get"]["required_floor_ms"],
+        80
+    );
+}
+
+#[test]
+fn another_scenario_cannot_bypass_a_required_join() {
+    let impossible = SCENE.replace("p0: 100, p100: 100", "p0: 1, p100: 1");
+    let other = format!(
+        "{TRAFFIC}
+  - name: unrelated
+    duration: 1s
+    workload: [{{id: a, journey: api.get, rps: 5}}, {{id: b, journey: data.read, rps: 5}}]"
+    );
+    let alone = invoke(&impossible, TRAFFIC, EMPTY, &["run"], 3);
+    let joined = invoke(
+        &impossible,
+        &other,
+        EMPTY,
+        &["run", "--scenario", "live"],
+        3,
+    );
+    assert_eq!(alone, joined);
+}
+
+#[test]
+fn a_timer_that_was_never_exercised_is_an_evidence_gap() {
+    let calls = TRAFFIC
+        .replace("target: data.read", "target: data.read, probability_ppm: 1")
+        .replace("rps: 1000", "rps: 5");
+    let r = invoke(SCENE, &calls, EMPTY, &["run"], 3);
+    let e = &r["calibration"];
+    let key = "latency_below_timeout data.read";
+    assert_eq!(e["unknown_runs"][key], 72);
+    assert_eq!(e["classification"], "insufficient_evidence");
+    assert_eq!(e["by_invariant"][key], "insufficient_evidence");
+    assert!(r["insufficient"].to_string().contains(key));
+}
+
+#[test]
+fn separate_declarations_need_the_same_worker_and_lease_waves_as_copies() {
+    // At most two 8ms calls can proceed. Even a single request needs
+    // a second wave before it can finish waiting for its third reply.
+    for (workers, pool) in [(2, 32), (32, 2)] {
+        let scene = SCENE
+            .replace("p0: 100, p100: 100","p0: 12, p100: 12")
+            .replace("p0: 80, p100: 80","p0: 8, p100: 8")
+            .replace("timeout_ms: 105","timeout_ms: 500")
+            .replace("size: 400", &format!("size: {pool}, queue_capacity: 32"))
+            .replace("workers: 400\n    routes:\n      - {id: read",
+                &format!("workers: {workers}\n    queue: {{capacity: 32}}\n    routes:\n      - {{id: read"));
+        for steps in [
+            "{id: call, target: data.read, count: 3}",
+            "{id: a, target: data.read}, {id: b, target: data.read}, {id: c, target: data.read}",
+        ] {
+            let traffic = TRAFFIC
+                .replace("{id: call, target: data.read}", steps)
+                .replace("rps: 1000, duration: 1s, timeout_ms: 110", "rps: 5")
+                .replace("1100ms", "2s");
+            let r = invoke(&scene, &traffic, EMPTY, &["run"], 3);
+            assert!(
+                r["calibration"]["rejected"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("at least 16ms")
+            );
+            let ok = invoke(
+                &scene.replace("p0: 12, p100: 12", "p0: 16, p100: 16"),
+                &traffic,
+                EMPTY,
+                &["run"],
+                if pool == 2 { 1 } else { 0 },
+            );
+            assert_eq!(
+                ok["calibration"]["models"][0]["checks"]["api.get"]["required_floor_ms"],
+                16
+            );
+            assert_eq!(ok["routes"]["api.get"]["p99_ms"], 16);
+        }
+    }
+}
+
+#[test]
+fn mandatory_waves_respect_prerequisites_and_successors_on_the_same_resource() {
+    // The short call runs outside both read waves in either direction.
+    // One open requires 2 + ceil(3 / 2) * 10 = 22 ms. Three opens
+    // also take two waves, raising the minimum to 4 + 20 = 24 ms.
+    for (workers, leases) in [(2, 64), (64, 2)] {
+        let scene = format!(
+            "
+actors:
+  - id: api
+    name: api
+    workers: 32
+    routes:
+      - {{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: 20, p100: 20}}}}
+    connections:
+      - target: data
+        protocol: http1
+        timeout_ms: 1000
+        pool: {{size: {leases}, queue_capacity: 1000}}
+  - id: data
+    name: data
+    workers: {workers}
+    queue: {{capacity: 1000}}
+    routes:
+      - {{id: open, endpoint_name: open, protocol: http1, latency_ms: {{p0: 2, p100: 2}}}}
+      - {{id: read, endpoint_name: read, protocol: http1, latency_ms: {{p0: 10, p100: 10}}}}"
+        );
+        for (minimum, steps) in [
+            (
+                22,
+                "{id: open, target: data.open},
+                  {id: a, target: data.read, count: 3, after: [open]}",
+            ),
+            (
+                22,
+                "{id: open, target: data.open},
+                  {id: a, target: data.read, after: [open]},
+                  {id: b, target: data.read, after: [open]},
+                  {id: c, target: data.read, after: [open]}",
+            ),
+            (
+                22,
+                "{id: a, target: data.read, count: 3},
+                  {id: close, target: data.open, after: [a]}",
+            ),
+            (
+                22,
+                "{id: a, target: data.read},
+                  {id: b, target: data.read},
+                  {id: c, target: data.read},
+                  {id: close, target: data.open, after: [a, b, c]}",
+            ),
+            (
+                24,
+                "{id: open, target: data.open, count: 3},
+                  {id: a, target: data.read, count: 3, after: [open]}",
+            ),
+            (
+                24,
+                "{id: x, target: data.open},
+                  {id: y, target: data.open},
+                  {id: z, target: data.open},
+                  {id: a, target: data.read, after: [x,y,z]},
+                  {id: b, target: data.read, after: [x,y,z]},
+                  {id: c, target: data.read, after: [x,y,z]}",
+            ),
+        ] {
+            let traffic = TRAFFIC
+                .replace("{id: call, target: data.read}", steps)
+                .replace("rps: 1000, duration: 1s, timeout_ms: 110", "rps: 1")
+                .replace("1100ms", "10s");
+            let rejected = invoke(&scene, &traffic, EMPTY, &["run"], 3);
+            assert!(
+                rejected["calibration"]["rejected"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("at least {minimum}ms"))
+            );
+            let feasible = invoke(
+                &scene.replace(
+                    "p0: 20, p100: 20",
+                    &format!("p0: {minimum}, p100: {minimum}"),
+                ),
+                &traffic,
+                EMPTY,
+                &["run"],
+                if leases == 2 { 1 } else { 0 },
+            );
+            let models = feasible["calibration"]["models"].as_array().unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0]["checks"]["api.get"]["required_floor_ms"], minimum);
+            assert_eq!(feasible["routes"]["api.get"]["p99_ms"], minimum);
+        }
+    }
+}
+
+#[test]
+fn separate_variable_siblings_still_exercise_aligned_and_staggered_ranks() {
+    let scene = SCENE
+        .replace("workers: 400", "workers: 32")
+        .replace("size: 400", "size: 16")
+        .replace("p0: 100, p100: 100", "p0: 10, p100: 10")
+        .replace("p0: 80, p100: 80", "p0: 1, p100: 8")
+        .replace("timeout_ms: 105", "timeout_ms: 100");
+    let rule = "invariants: [{name: quick, target: api.get, metric: latency, window: 1s, max: 10ms, percentile: 50}]";
+    for steps in [
+        "{id: fetch, target: data.read, count: 2}",
+        "{id: fetch, target: data.read}, {id: fetch2, target: data.read}",
+    ] {
+        let traffic = TRAFFIC
+            .replace("1100ms", "1s")
+            .replace("arrivals", "b")
+            .replace("rps: 1000", "rps: 100")
+            .replace("timeout_ms: 110", "timeout_ms: 200")
+            .replace("{id: call, target: data.read}", steps)
+            + "\n    events: [{at: 0ms, duration: 1s, target: data, extra_ms: 3.25}]";
+        let r = invoke(&scene, &traffic, rule, &["run"], 1);
+        let study = &r["calibration"];
+        assert_eq!(study["work"]["hypotheses"], 54);
+        let failures = study["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|run| run["violations"]["user.quick api.get"].is_object())
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 96);
+        for kind in ["aligned", "staggered"] {
+            let count = failures
+                .iter()
+                .filter(|run| {
+                    let i = run["model"].as_u64().unwrap() as usize;
+                    study["models"][i]["assumptions"]["correlation"] == kind
+                })
+                .count();
+            assert_eq!(count, 48);
+        }
+    }
 }

@@ -1,466 +1,717 @@
 actors:
-  - type: service
-    name: feed
-    replicas: 20
-    workers: 150
-    routes:
-      - {endpoint_name: page, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: shard_00, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_01, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_02, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_03, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_04, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_05, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_06, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_07, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_08, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_09, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_10, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_11, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_12, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_13, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_14, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_15, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_16, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_17, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_18, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_19, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_20, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_21, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_22, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_23, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_24, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_25, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_26, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_27, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_28, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_29, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_30, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: shard_31, protocol: http1, timeout_ms: 110, pool: {size: 96}}
-      - {target: profiles, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: preferences, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: privacy, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: locale, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: ranker, protocol: http1, timeout_ms: 55, pool: {size: 96}}
-      - {target: media, protocol: http1, timeout_ms: 60, pool: {size: 96}}
-      - {target: badges, protocol: http1, timeout_ms: 60, pool: {size: 96}}
-      - {target: links, protocol: http1, timeout_ms: 60, pool: {size: 96}}
-      - {target: translations, protocol: http1, timeout_ms: 60, pool: {size: 96}}
-      - {target: authors, protocol: http1, timeout_ms: 60, pool: {size: 96}}
-  - type: service
-    name: ranker
-    replicas: 16
-    workers: 150
-    routes:
-      - {endpoint_name: score, protocol: http1, local_work_ms: 18}
-
-  # Each shard holds different candidates. Any one of its six replicas can answer.
-  # In each replica, 99.8% of requests need 6 ms of local processing.
-  # The remaining 0.2% need 78 ms, the p100 value for this distribution.
-  - type: service
-    name: shard_00
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_01
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_02
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_03
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_04
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_05
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_06
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_07
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_08
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_09
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_10
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_11
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_12
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_13
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_14
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_15
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_16
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_17
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_18
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_19
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_20
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_21
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_22
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_23
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_24
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_25
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_26
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_27
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_28
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_29
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_30
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: shard_31
-    replicas: 6
-    workers: 100
-    routes:
-      - endpoint_name: candidates
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p99.8, value: 6}
-            - {percentile: p100, value: 78}
-  - type: service
-    name: profiles
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: get, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: preferences
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: privacy
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: locale
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: select, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: media
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: thumbnail, protocol: http1, local_work_ms: 8}
-  - type: service
-    name: badges
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: resolve, protocol: http1, local_work_ms: 7}
-  - type: service
-    name: links
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: embed, protocol: http1, local_work_ms: 6}
-  - type: service
-    name: translations
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: fill, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: authors
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: describe, protocol: http1, local_work_ms: 4}
+- id: feed
+  name: feed
+  replicas: 20
+  workers: 150
+  routes:
+  - id: page
+    endpoint_name: page
+    protocol: http1
+    latency_ms:
+      p0: 32
+      p100: 32
+  connections:
+  - target: shard_00
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_01
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_02
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_03
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_04
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_05
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_06
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_07
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_08
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_09
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_10
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_11
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_12
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_13
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_14
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_15
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_16
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_17
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_18
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_19
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_20
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_21
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_22
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_23
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_24
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_25
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_26
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_27
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_28
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_29
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_30
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: shard_31
+    protocol: http1
+    timeout_ms: 110
+    pool:
+      size: 96
+  - target: profiles
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: preferences
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: privacy
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: locale
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: ranker
+    protocol: http1
+    timeout_ms: 55
+    pool:
+      size: 96
+  - target: media
+    protocol: http1
+    timeout_ms: 60
+    pool:
+      size: 96
+  - target: badges
+    protocol: http1
+    timeout_ms: 60
+    pool:
+      size: 96
+  - target: links
+    protocol: http1
+    timeout_ms: 60
+    pool:
+      size: 96
+  - target: translations
+    protocol: http1
+    timeout_ms: 60
+    pool:
+      size: 96
+  - target: authors
+    protocol: http1
+    timeout_ms: 60
+    pool:
+      size: 96
+- id: ranker
+  name: ranker
+  replicas: 16
+  workers: 150
+  routes:
+  - id: score
+    endpoint_name: score
+    protocol: http1
+    latency_ms:
+      p0: 18
+      p100: 18
+- id: shard_00
+  name: shard_00
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_01
+  name: shard_01
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_02
+  name: shard_02
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_03
+  name: shard_03
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_04
+  name: shard_04
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_05
+  name: shard_05
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_06
+  name: shard_06
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_07
+  name: shard_07
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_08
+  name: shard_08
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_09
+  name: shard_09
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_10
+  name: shard_10
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_11
+  name: shard_11
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_12
+  name: shard_12
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_13
+  name: shard_13
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_14
+  name: shard_14
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_15
+  name: shard_15
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_16
+  name: shard_16
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_17
+  name: shard_17
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_18
+  name: shard_18
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_19
+  name: shard_19
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_20
+  name: shard_20
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_21
+  name: shard_21
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_22
+  name: shard_22
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_23
+  name: shard_23
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_24
+  name: shard_24
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_25
+  name: shard_25
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_26
+  name: shard_26
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_27
+  name: shard_27
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_28
+  name: shard_28
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_29
+  name: shard_29
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_30
+  name: shard_30
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: shard_31
+  name: shard_31
+  replicas: 6
+  workers: 100
+  routes:
+  - id: candidates
+    endpoint_name: candidates
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p99.8: 6
+      p100: 78
+- id: profiles
+  name: profiles
+  replicas: 8
+  workers: 96
+  routes:
+  - id: get
+    endpoint_name: get
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: preferences
+  name: preferences
+  replicas: 8
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: privacy
+  name: privacy
+  replicas: 8
+  workers: 96
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: locale
+  name: locale
+  replicas: 8
+  workers: 96
+  routes:
+  - id: select
+    endpoint_name: select
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: media
+  name: media
+  replicas: 10
+  workers: 128
+  routes:
+  - id: thumbnail
+    endpoint_name: thumbnail
+    protocol: http1
+    latency_ms:
+      p0: 8
+      p100: 8
+- id: badges
+  name: badges
+  replicas: 10
+  workers: 128
+  routes:
+  - id: resolve
+    endpoint_name: resolve
+    protocol: http1
+    latency_ms:
+      p0: 7
+      p100: 7
+- id: links
+  name: links
+  replicas: 10
+  workers: 128
+  routes:
+  - id: embed
+    endpoint_name: embed
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p100: 6
+- id: translations
+  name: translations
+  replicas: 10
+  workers: 128
+  routes:
+  - id: fill
+    endpoint_name: fill
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: authors
+  name: authors
+  replicas: 10
+  workers: 128
+  routes:
+  - id: describe
+    endpoint_name: describe
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4

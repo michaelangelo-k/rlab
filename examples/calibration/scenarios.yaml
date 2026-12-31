@@ -1,14 +1,32 @@
-calibration:
-  baseline: steady
-  seeds: [23, 71]
-  lead_percent: [0, 45, 50, 100]
 scenarios:
-  - name: steady
+- name: steady
+  duration: 1100ms
+  workload:
+  - id: w0001
+    journey: api.get
+    rps: 1000
+    duration: 1s
+    timeout_ms: 110
+  journeys:
+  - entry: api.get
+    calls:
+    - id: c0001
+      target: data.read
+- name: slowdown
+  duration: 1100ms
+  workload:
+  - id: w0001
+    journey: api.get
+    rps: 1000
+    duration: 1s
+    timeout_ms: 110
+  journeys:
+  - entry: api.get
+    calls:
+    - id: c0001
+      target: data.read
+  events:
+  - at: 0ms
     duration: 1100ms
-    workload: [{journey: api.get, rps: 1000, duration: 1s, deadline_ms: 110}]
-    journeys: [{entry: api.get, calls: [{target: data.read}]}]
-  - name: slowdown
-    duration: 1100ms
-    workload: [{journey: api.get, rps: 1000, duration: 1s, deadline_ms: 110}]
-    journeys: [{entry: api.get, calls: [{target: data.read}]}]
-    events: [{at: 0ms, duration: 1100ms, target: data, extra_ms: 20}]
+    target: data
+    extra_ms: 20

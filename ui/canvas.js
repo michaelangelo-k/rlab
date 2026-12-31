@@ -3,7 +3,6 @@
 import { flows } from "./flow.js";
 import { corridors } from "./paths.js";
 import { keyFor } from "./connections.js";
-import { cityName, roleName, serviceName } from "./display.js";
 const sans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif';
 const palette = ["#315cb8", "#147e7d", "#7259b3", "#aa6b43", "#256580", "#9c5364", "#39664b", "#576594"];
 const ink = "#1d293f",
@@ -61,9 +60,7 @@ function projectRequest(trace, model) {
     add(links, keyFor(edge), { ...operations.get(edge.operation), edge });
     callers.set(edge.operation, edge.parent);
   }
-  const firstCity = cityName(trace.hops[0]?.service ?? "");
-  const city = firstCity && trace.hops.every((h) => cityName(h.service ?? "") === firstCity) ? firstCity : "";
-  return { trace, city, services, links, callers, nodes: model.nodes.filter((n) => services.has(n.id)) };
+  return { trace, services, links, callers, nodes: model.nodes.filter((n) => services.has(n.id)) };
 }
 
 function operationState(hop, tick) {
@@ -113,7 +110,7 @@ export function viewport(page, select) {
     scale = Math.min(
       (width - (data.path || nodes.length < 30 ? 150 : 60)) / Math.max(1, maxX - minX),
       (height - (data.path ? 132 : 94)) / Math.max(1, maxY - minY),
-      2.3,
+      nodes.length <= 5 ? 7.5 : 2.3,
     );
     scale = Math.max(0.02, scale);
     spread =
@@ -189,7 +186,7 @@ export function viewport(page, select) {
     ctx.fill();
   }
   function drawRequest(map) {
-    const { selectedId, tick, services, links, callers, city } = following;
+    const { selectedId, tick, services, links, callers } = following;
     // At repeated services prefer the selected operation's actual caller
     // over a more recent sibling. Keep every attempt in the call tree.
     const ancestry = new Map();
@@ -229,9 +226,8 @@ export function viewport(page, select) {
       p.operation = hop.id;
       p.order = order;
       p.chosen = hop.id === selectedId;
-      p.named = !!cityName(service);
-      p.name = city ? roleName(service) : serviceName(service);
-      if (!p.named && service.length > 24) p.name = service.slice(0, 23) + "…";
+      p.name = service;
+      if (service.length > 24) p.name = service.slice(0, 23) + "…";
       const count = group.length > 1 ? " · " + group.length + " ops" : "";
       p.status = p.state.text + count;
       // Reserve room for the eventual outcome so labels stay still while
@@ -266,25 +262,13 @@ export function viewport(page, select) {
       ctx.font = "600 " + Math.min(12, 32 / String(p.order).length) + "px Menlo, monospace";
       ctx.fillText(String(p.order), x, y + 0.5);
     }
-    requestLabels(city);
+    requestLabels();
   }
-  function requestLabels(city) {
+  function requestLabels() {
     // Prefer a nearby name in the open space beside the route. Keep the
     // selected operation legible first, then fill in its neighbors.
-    let heading = 0;
-    if (city) {
-      ctx.font = "600 14px " + sans;
-      ctx.textAlign = "left";
-      ctx.strokeStyle = "#f7f9fc";
-      ctx.lineWidth = 5;
-      ctx.strokeText(city, 18, 21);
-      ctx.fillStyle = ink;
-      ctx.fillText(city, 18, 21);
-      ctx.textAlign = "center";
-      heading = ctx.measureText(city).width + 30;
-    }
-    const nameFont = (p) => (p.named ? "600 13px " + sans : "600 12px Menlo, monospace");
-    const statusFont = (p) => (p.named ? "500 12px " + sans : "11px Menlo, monospace");
+    const nameFont = () => "600 13px " + sans;
+    const statusFont = () => "500 12px " + sans;
     const blockers = points.map(({ x, y }) => ({ x, y, r: 16 }));
     if (lines.length < 50)
       for (const line of lines) for (let t = 0.1; t < 1; t += 0.1) blockers.push({ ...cubic(line, t), r: 4 });
@@ -315,7 +299,6 @@ export function viewport(page, select) {
             top = Math.round(cy - box.h / 2);
           if (
             left < 3 ||
-            (left < heading && top < 38) ||
             left + box.w > width - 3 ||
             top < 3 ||
             top + box.h > height - 4 ||
@@ -397,9 +380,10 @@ export function viewport(page, select) {
     const map = new Map();
     for (const node of data.nodes) {
       const weight = Math.log2(1 + (observed ? node.calls : new Set([...node.in, ...node.out]).size));
-      const r = path
-        ? 10
-        : extent((1.95 + weight * 0.35) * extent(scale ** 0.5, 0.57, 1.35) * Math.pow(z, 0.31), 2.2, 17);
+      const r =
+        path || (data.nodes.length <= 5 && !observed)
+          ? 10
+          : extent((1.95 + weight * 0.35) * extent(scale ** 0.5, 0.57, 1.35) * Math.pow(z, 0.31), 2.2, 17);
       const p = {
         node,
         id: node.id,
@@ -573,12 +557,8 @@ export function viewport(page, select) {
     ctx.globalAlpha = 1;
     const occupied = [];
     const large = data.nodes.length > 80;
-    const overview = !dim && !filtered && z < 1.38;
-    const cities = overview && origins.some((g) => g && cityName(g.points[0].id));
     const limit =
-      path || tree || cities
-        ? Infinity
-        : Math.max(6, Math.round(((width * height) / 25000) * Math.min(z ** 1.7, 10)));
+      path || tree ? Infinity : Math.max(6, Math.round(((width * height) / 25000) * Math.min(z ** 1.7, 10)));
     const rank = (p) =>
       (p.id === chosen ? 1e6 : 0) +
       (must(p) ? 1e5 : 0) +
@@ -631,29 +611,12 @@ export function viewport(page, select) {
       ctx.fillText(name, cx, cy + 0.6);
       return true;
     }
-    const focusCity = cityName(chosen ?? "");
     for (const p of points.filter(visible).sort((a, b) => rank(b) - rank(a))) {
       if (labels.length >= limit && large) break;
       if ((dim && !must(p)) || (large && !filtered && !must(p) && z < 1.38 && !p.node.lead)) continue;
       const dy = p.r + 16;
-      const city = cityName(p.id);
-      let name = city && city === focusCity && p.id !== chosen ? roleName(p.id) : serviceName(p.id);
-      if (!city && p.id.length > 25) name = p.id.slice(0, 22) + "…";
-      ctx.font = city ? "600 12px " + sans : "590 11px Menlo, monospace";
-      // Name repeated groups only when every service has that exact prefix.
-      const cluster = origins[p.node.group];
-      const prefix = /^([a-z]{3})_/.exec(p.id);
-      if (overview && city && cluster.n > 2 && cluster.points.every((q) => cityName(q.id) === city)) {
-        name = city;
-        ctx.font = "600 13px " + sans;
-      } else if (
-        !dim &&
-        z < 1.38 &&
-        prefix &&
-        cluster.n > 2 &&
-        cluster.points.every((q) => q.id.startsWith(prefix[0]))
-      )
-        name = prefix[1].toUpperCase();
+      const name = p.id.length > 25 ? p.id.slice(0, 22) + "…" : p.id;
+      ctx.font = (data.nodes.length <= 5 ? "600 17px " : "600 12px ") + sans;
       if (!dim && p.node.tree && z < 1.38 && width > 610) {
         if (badge(name, p.x - 7, p.y - 25, ink, false, p)) continue;
       }
@@ -796,19 +759,17 @@ export function viewport(page, select) {
       canvas.style.cursor = "pointer";
       const n = match.node,
         e = match.edge;
-      const city = cityName(n?.id ?? e.source);
-      tip.style.fontFamily = city ? sans : "";
       tip.textContent = n
         ? [
-            serviceName(n.id),
+            n.id,
             number(n.in.length) + " callers   ·   " + number(n.out.length) + " callees",
             data.observed
-              ? number(n.calls) + " calls   ·   " + number(n.slow) + " ≥100 ms"
+              ? number(n.calls) + " calls   ·   " + number(n.slow) + " slow"
               : number(n.failed) + " failed operations",
           ].join("\n")
-        : serviceName(e.source) +
+        : e.source +
           " → " +
-          (city && cityName(e.target) === city ? roleName(e.target) : serviceName(e.target)) +
+          e.target +
           "\n" +
           (data.observed
             ? number(e.calls) + " calls   ·   p99 " + number(e.p99) + " ms"
