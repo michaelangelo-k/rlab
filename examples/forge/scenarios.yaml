@@ -1,0 +1,439 @@
+scenarios:
+  - name: template-stall
+    duration: 300ms
+    workload:
+      - id: dispatch
+        journey: dispatch.build
+        start: 0ms
+        rps: 1500
+        duration: 4ms
+        timeout_ms: 550
+      - id: release
+        journey: release.publish
+        start: 38.5ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 105
+      - id: clone
+        journey: clone.fetch
+        start: 62ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 154
+      - id: push
+        journey: push.receive
+        start: 31ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 125
+      - id: review
+        journey: review.diff
+        start: 57ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 139
+      - id: install
+        journey: install.pull
+        start: 42ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 87
+      - id: search
+        journey: search.query
+        start: 58ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 113
+      - id: migration
+        journey: migration.import
+        start: 60.5ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 115
+      - id: dispatch-after-recovery
+        journey: dispatch.build
+        start: 200ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 550
+      - id: release-after-recovery
+        journey: release.publish
+        start: 200ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 105
+      - id: clone-after-recovery
+        journey: clone.fetch
+        start: 200ms
+        rps: 1000
+        duration: 1ms
+        timeout_ms: 154
+    journeys:
+      - entry: identity.authenticate
+        calls:
+          - {id: auth-store, target: auth-store.token}
+      - entry: membership.roles
+        calls:
+          - {id: auth-store, target: auth-store.grants}
+      - entry: namespace.resolve
+        calls:
+          - {id: ref-store, target: ref-store.peel}
+      - entry: policy.authorize
+        calls:
+          - {id: identity, target: identity.authenticate}
+          - {id: namespace, target: namespace.resolve}
+          - {id: membership, target: membership.roles, after: [identity, namespace]}
+      - entry: refs.resolve
+        calls:
+          - {id: namespace, target: namespace.resolve}
+          - {id: ref-store, target: ref-store.peel, after: [namespace]}
+      - entry: ancestry.walk
+        calls:
+          - {id: refs, target: refs.resolve}
+          - {id: object-store, target: object-store.extent, count: 2, after: [refs]}
+      - entry: trees.snapshot
+        calls:
+          - {id: tree-walker, target: tree-walker.enumerate}
+      - entry: trees.negotiate
+        calls:
+          - {id: tree-walker, target: tree-walker.enumerate}
+      - entry: pack-index.bitmap
+        calls:
+          - {id: pack-store, target: pack-store.bitmap}
+      - entry: chunks.fetch
+        calls:
+          - {id: object-store, target: object-store.extent}
+      - entry: decompression.inflate
+        calls:
+          - {id: chunks, target: chunks.fetch, count: 2}
+      - entry: blobs.read
+        calls:
+          - {id: decompression, target: decompression.inflate}
+      - entry: signatures.verify
+        calls:
+          - {id: keys, target: keys.lookup}
+      - entry: attestations.seal
+        calls:
+          - {id: keys, target: keys.sign}
+      - entry: keys.lookup
+        calls:
+          - {id: key-access, target: key-access.lease}
+      - entry: key-access.lease
+        calls:
+          - {id: key-store, target: key-store.slot}
+          - {id: auth-store, target: auth-store.grants}
+      - entry: keys.sign
+        calls:
+          - {id: key-access, target: key-access.lease}
+      - entry: quotas.reserve
+        calls:
+          - {id: auth-store, target: auth-store.grants}
+      - entry: audit.record
+        calls:
+          - {id: compliance-log, target: compliance-log.insert}
+      - entry: dispatch.build
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: ci-plan, target: ci-plan.prepare, after: [policy]}
+          - {id: runner, target: runner.match, after: [ci-plan]}
+          - {id: workspace, target: workspace.materialize, after: [ci-plan]}
+          - {id: enqueue, target: enqueue.commit, after: [workspace, runner]}
+      - entry: ci-plan.prepare
+        calls:
+          - {id: compiler, target: compiler.expand}
+          - {id: signatures, target: signatures.verify}
+      - entry: compiler.expand
+        calls:
+          - {id: includes, target: includes.resolve}
+          - {id: matrix, target: matrix.expand, after: [includes]}
+      - entry: includes.resolve
+        calls:
+          - {id: template-store, target: template-store.includes, count: 2}
+          - {id: template-source, target: template-source.check}
+      - entry: template-source.check
+        calls:
+          - {id: ancestry, target: ancestry.walk}
+          - {id: policy, target: policy.authorize}
+      - entry: matrix.expand
+        calls:
+          - {id: rules, target: rules.evaluate}
+      - entry: runner.match
+        calls:
+          - {id: quotas, target: quotas.reserve}
+          - {id: labels, target: labels.score, count: 2, after: [quotas]}
+      - entry: workspace.materialize
+        calls:
+          - {id: sparse-checkout, target: sparse-checkout.plan}
+          - {id: checkout, target: checkout.overlay, after: [sparse-checkout]}
+      - entry: checkout.overlay
+        calls:
+          - {id: blobs, target: blobs.read}
+      - entry: enqueue.commit
+        calls:
+          - {id: job-store, target: job-store.lease}
+      - entry: release.publish
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: release-manifest, target: release-manifest.assemble, after: [policy]}
+          - {id: publication, target: publication.finalize, after: [release-manifest]}
+      - entry: release-manifest.assemble
+        calls:
+          - {id: artifacts, target: artifacts.resolve}
+          - {id: provenance, target: provenance.build, after: [artifacts]}
+          - {id: notes, target: notes.render, after: [artifacts]}
+      - entry: artifacts.resolve
+        calls:
+          - {id: checksums, target: checksums.compare, count: 2}
+      - entry: checksums.compare
+        calls:
+          - {id: artifact-catalog, target: artifact-catalog.checksum}
+      - entry: provenance.build
+        calls:
+          - {id: sbom, target: sbom.merge}
+          - {id: predicate, target: predicate.encode, after: [sbom]}
+      - entry: sbom.merge
+        calls:
+          - {id: licenses, target: licenses.scan, count: 2}
+      - entry: predicate.encode
+        calls:
+          - {id: envelope, target: envelope.sign}
+      - entry: envelope.sign
+        calls:
+          - {id: attestations, target: attestations.seal}
+      - entry: notes.render
+        calls:
+          - {id: ancestry, target: ancestry.walk}
+      - entry: publication.finalize
+        calls:
+          - {id: tag, target: tag.create}
+          - {id: audit, target: audit.record, after: [tag]}
+      - entry: tag.create
+        calls:
+          - {id: ref-store, target: ref-store.cas}
+      - entry: clone.fetch
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: negotiation, target: negotiation.resolve, after: [policy]}
+          - {id: pack, target: pack.stream, after: [negotiation]}
+      - entry: negotiation.resolve
+        calls:
+          - {id: wants, target: wants.parse}
+          - {id: haves, target: haves.validate}
+          - {id: reachability, target: reachability.exclude, after: [wants, haves]}
+      - entry: wants.parse
+        calls:
+          - {id: refs, target: refs.resolve}
+      - entry: haves.validate
+        calls:
+          - {id: ancestry, target: ancestry.walk}
+      - entry: reachability.exclude
+        calls:
+          - {id: frontier, target: frontier.subtract}
+      - entry: frontier.subtract
+        calls:
+          - {id: bitmap-reader, target: bitmap-reader.intersect}
+      - entry: bitmap-reader.intersect
+        calls:
+          - {id: trees, target: trees.negotiate}
+      - entry: pack.stream
+        calls:
+          - {id: pack-plan, target: pack-plan.select}
+          - {id: sideband, target: sideband.encode, after: [pack-plan]}
+      - entry: pack-plan.select
+        calls:
+          - {id: delta-bases, target: delta-bases.sample, count: 2}
+          - {id: delta, target: delta.compress, after: [delta-bases]}
+      - entry: delta-bases.sample
+        calls:
+          - {id: blobs, target: blobs.read}
+      - entry: delta.compress
+        calls:
+          - {id: compression-budget, target: compression-budget.reserve}
+          - {id: deflater, target: deflater.encode, count: 2, after: [compression-budget]}
+      - entry: compression-budget.reserve
+        calls:
+          - {id: quotas, target: quotas.reserve}
+      - entry: push.receive
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: quarantine, target: quarantine.inspect, after: [policy]}
+          - {id: transaction, target: transaction.update, after: [quarantine]}
+      - entry: quarantine.inspect
+        calls:
+          - {id: indexer, target: indexer.unpack}
+          - {id: hooks, target: hooks.check, after: [indexer]}
+      - entry: indexer.unpack
+        calls:
+          - {id: thin-pack, target: thin-pack.repair}
+          - {id: fsck, target: fsck.verify, after: [thin-pack]}
+      - entry: thin-pack.repair
+        calls:
+          - {id: blobs, target: blobs.read, count: 2}
+      - entry: hooks.check
+        calls:
+          - {id: branch-rules, target: branch-rules.enforce}
+          - {id: secret-scan, target: secret-scan.detect, count: 2}
+      - entry: branch-rules.enforce
+        calls:
+          - {id: fast-forward, target: fast-forward.check}
+          - {id: signer, target: signer.check}
+      - entry: fast-forward.check
+        calls:
+          - {id: ancestry, target: ancestry.walk}
+      - entry: signer.check
+        calls:
+          - {id: signatures, target: signatures.verify}
+      - entry: transaction.update
+        calls:
+          - {id: lfs, target: lfs.validate}
+          - {id: refs-write, target: refs-write.commit, after: [lfs]}
+          - {id: audit, target: audit.record, after: [refs-write]}
+      - entry: lfs.validate
+        calls:
+          - {id: artifact-catalog, target: artifact-catalog.checksum}
+      - entry: refs-write.commit
+        calls:
+          - {id: ref-store, target: ref-store.cas}
+      - entry: review.diff
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: merge-base, target: merge-base.find, after: [policy]}
+          - {id: diff-engine, target: diff-engine.compute, after: [merge-base]}
+          - {id: comments, target: comments.anchor, after: [diff-engine]}
+      - entry: merge-base.find
+        calls:
+          - {id: ancestry, target: ancestry.walk, count: 2}
+      - entry: diff-engine.compute
+        calls:
+          - {id: rename-detect, target: rename-detect.match}
+          - {id: patch, target: patch.render, after: [rename-detect]}
+      - entry: rename-detect.match
+        calls:
+          - {id: path-pairs, target: path-pairs.build}
+          - {id: similarity, target: similarity.compare, count: 2, after: [path-pairs]}
+      - entry: path-pairs.build
+        calls:
+          - {id: directory, target: directory.walk}
+      - entry: directory.walk
+        calls:
+          - {id: trees, target: trees.snapshot}
+      - entry: similarity.compare
+        calls:
+          - {id: blobs, target: blobs.read}
+      - entry: patch.render
+        calls:
+          - {id: highlight, target: highlight.lex, count: 2}
+      - entry: comments.anchor
+        calls:
+          - {id: review-store, target: review-store.threads}
+      - entry: install.pull
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: dependency-graph, target: dependency-graph.solve, after: [policy]}
+          - {id: layers, target: layers.mount, after: [dependency-graph]}
+      - entry: dependency-graph.solve
+        calls:
+          - {id: semver, target: semver.select}
+          - {id: lockfile, target: lockfile.check, after: [semver]}
+      - entry: semver.select
+        calls:
+          - {id: dependency-store, target: dependency-store.version, count: 3}
+      - entry: lockfile.check
+        calls:
+          - {id: integrity, target: integrity.verify}
+          - {id: advisory, target: advisory.match}
+      - entry: integrity.verify
+        calls:
+          - {id: certificate, target: certificate.check}
+      - entry: certificate.check
+        calls:
+          - {id: signatures, target: signatures.verify}
+      - entry: layers.mount
+        calls:
+          - {id: layer, target: layer.verify, count: 3}
+      - entry: layer.verify
+        calls:
+          - {id: artifact-catalog, target: artifact-catalog.checksum}
+          - {id: chunks, target: chunks.fetch}
+      - entry: search.query
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: parser, target: parser.normalize}
+          - {id: ranker, target: ranker.merge, after: [parser, policy]}
+          - {id: snippets, target: snippets.render, after: [ranker]}
+      - entry: ranker.merge
+        calls:
+          - {id: postings, target: postings.query, count: 3}
+          - {id: dedup, target: dedup.group, after: [postings]}
+      - entry: postings.query
+        calls:
+          - {id: search-catalog, target: search-catalog.postings}
+      - entry: snippets.render
+        calls:
+          - {id: revision, target: revision.pin}
+          - {id: excerpt, target: excerpt.extract, count: 2, after: [revision]}
+      - entry: revision.pin
+        calls:
+          - {id: symbol-map, target: symbol-map.locate}
+      - entry: path-resolver.lookup
+        calls:
+          - {id: trees, target: trees.snapshot}
+      - entry: excerpt.extract
+        calls:
+          - {id: line-reader, target: line-reader.read}
+      - entry: line-reader.read
+        calls:
+          - {id: blobs, target: blobs.read}
+      - entry: migration.import
+        calls:
+          - {id: policy, target: policy.authorize}
+          - {id: forks, target: forks.inventory, after: [policy]}
+          - {id: authors, target: authors.translate, after: [policy]}
+          - {id: copy-plan, target: copy-plan.stage, after: [forks, authors]}
+      - entry: forks.inventory
+        calls:
+          - {id: fork-heads, target: fork-heads.enumerate, count: 2}
+      - entry: fork-heads.enumerate
+        calls:
+          - {id: refs, target: refs.resolve}
+      - entry: authors.translate
+        calls:
+          - {id: mapping, target: mapping.resolve, count: 3}
+      - entry: mapping.resolve
+        calls:
+          - {id: membership, target: membership.roles}
+      - entry: copy-plan.stage
+        calls:
+          - {id: exporter, target: exporter.manifest}
+          - {id: cursor, target: cursor.save, after: [exporter]}
+      - entry: exporter.manifest
+        calls:
+          - {id: archive, target: archive.enumerate}
+      - entry: archive.enumerate
+        calls:
+          - {id: submodules, target: submodules.pin}
+      - entry: cursor.save
+        calls:
+          - {id: migration-store, target: migration-store.checkpoint}
+          - {id: audit, target: audit.record, after: [migration-store]}
+      - entry: tree-walker.enumerate
+        calls:
+          - {id: root-parser, target: root-parser.decode}
+          - {id: pack-index, target: pack-index.bitmap, after: [root-parser]}
+      - entry: root-parser.decode
+        calls:
+          - {id: object-store, target: object-store.extent}
+      - entry: symbol-map.locate
+        calls:
+          - {id: path-resolver, target: path-resolver.lookup}
+          - {id: refs, target: refs.resolve}
+      - entry: submodules.pin
+        calls:
+          - {id: trees, target: trees.snapshot}
+          - {id: dependency-store, target: dependency-store.version}
+      - entry: sparse-checkout.plan
+        calls:
+          - {id: trees, target: trees.snapshot}
+          - {id: quotas, target: quotas.reserve}
+    events:
+      - {target: template-store, at: 0ms, duration: 30ms, extra_ms: 20}

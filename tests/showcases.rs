@@ -82,3 +82,71 @@ fn labels_order_and_unrelated_services_cannot_change_failures() {
     };
     assert_eq!(outcomes(&a), outcomes(&b));
 }
+
+#[test]
+fn retry_scope_and_workspace_concurrency_protect_different_requests() {
+    const BASE: &str = include_str!("../examples/forge/scene.yaml");
+    fn client<'a>(scene: &'a mut Value, caller: &str, target: &str) -> &'a mut Value {
+        let actor = scene["actors"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a["name"] == caller)
+            .unwrap();
+        actor["connections"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["target"] == target)
+            .unwrap()
+    }
+
+    // Only the broad retry repeats signature verification. Either retry
+    // releases six new builds into checkout, even with no duplicate work.
+    for (caller, target, slots, signatures, lost_release, lost_clone) in [
+        ("dispatch", "ci-plan", 16, 15, 1, 1),
+        ("ci-plan", "compiler", 16, 9, 0, 1),
+        ("dispatch", "ci-plan", 1, 15, 1, 0),
+        ("ci-plan", "compiler", 1, 9, 0, 0),
+    ] {
+        let mut scene: Value = serde_yaml_ng::from_str(BASE).unwrap();
+        client(&mut scene, caller, target)["retry"] = serde_json::json!({
+            "max_attempts":2, "backoff":"fixed", "initial_delay_ms":30
+        });
+        client(&mut scene, "sparse-checkout", "trees")["pool"]["size"] = slots.into();
+        let row = invoke(
+            &scene.to_string(),
+            include_str!("../examples/forge/scenarios.yaml"),
+            include_str!("../examples/forge/invariants.yaml"),
+            &["run", "--baseline-scene", "examples/forge/scene.yaml"],
+            1, // The template timeouts remain visible even after recovery.
+        );
+        let study = &row["calibration"];
+        assert_eq!(study["selected_run"], 0);
+        let selected = &study["runs"][0];
+        assert_eq!(selected["pattern"], "steady");
+        assert_eq!(selected["repetition"], 0);
+        assert_eq!(selected["requests"], 16);
+        assert_eq!(selected["baseline_failed_requests"], 6);
+        assert_eq!(selected["recoveries"], 6);
+        assert_eq!(selected["new_failures"], lost_release + lost_clone);
+
+        let routes = &row["routes"];
+        assert_eq!(routes["dispatch.build"]["failures"], 0);
+        assert_eq!(routes["signatures.verify"]["attempts"], signatures);
+        assert_eq!(routes["workspace.materialize"]["attempts"], 7);
+        assert_eq!(routes["keys.sign"]["failures"], lost_release);
+        assert_eq!(routes["release.publish"]["failures"], lost_release);
+        assert_eq!(routes["pack-index.bitmap"]["failures"], lost_clone);
+        assert_eq!(routes["clone.fetch"]["failures"], lost_clone);
+        if lost_release + lost_clone == 0 {
+            assert!(
+                study["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["failed_requests"] == 0)
+            );
+        }
+    }
+}

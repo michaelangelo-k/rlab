@@ -1,8 +1,9 @@
 # Command line
 
 Build with `cargo build --release --locked`. Put `target/release` on your
-PATH. Use `rlab --help` for flags and the [walkthrough](../../README.md)
-for a runnable comparison. All files and computation stay local.
+PATH. Use `rlab --help` for flags. The [agent guide](agent.md) covers a PR
+review and the [timeout exercise](../examples/timeout.md) isolates one deadline.
+All files and computation stay local.
 
 | Task | Command after `rlab` |
 | --- | --- |

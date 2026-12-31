@@ -1,8 +1,8 @@
 # RLab manual
 
-Start with [the timeout comparison](../README.md). Run the original,
-the 5 ms proposal and the 8 ms correction. Compare the requests that
-failed, then replay the orders service after its caller stops waiting.
+Start with [a pull request review](examples/forge.md). The [agent guide](manual/agent.md)
+shows how a coding agent maintains the model across changes and decides
+which findings to bring back to the engineer.
 
 ## Run an experiment
 
@@ -23,6 +23,8 @@ For sampled calls from a trace alongside the simulated graph, see the
 
 | Example | Question |
 | --- | --- |
+| [CI retries](examples/forge.md) | Why does retrying compilation save a release but still break a clone? |
+| [Timeout](examples/timeout.md) | How long does a worker keep running after its caller gives up? |
 | [Calibration](architecture/calibration.md) | When can several schedules explain the same full response time? |
 | [Sale](examples/black-friday.md) | Can scaling search compete with checkout for database sessions? |
 | [Cascading failure](examples/cascading-failure.md) | How can a directory slowdown affect callers differently? |

@@ -55,7 +55,33 @@ Ask an independent reviewer to construct traffic patterns that the optimization
 might incorrectly merge. Record the prediction, result and unresolved
 assumptions. Block the optimization on any discrepancy.
 
-For a demo, follow the [terminal walkthrough skill](.agents/skills/terminal-walkthrough/SKILL.md).
+## Using and demonstrating RLab
+
+The [coding agent](docs/manual/agent.md) operates RLab. It establishes a
+versioned model once, maintains it with the services and infrastructure,
+and brings evidence back to the engineer reviewing a change. Look for an
+existing scene, scenarios and invariants before creating a model.
+
+Write the README for engineers deciding whether to adopt RLab. Lead with
+the review decision and the infrastructure mechanism. Use Studio screenshots
+from the actual recording to connect the system view to a request and the
+resource that stopped it.
+
+For a flagship demonstration, model at least 100 services whose work
+affects an external request. Count services separately from replicas and
+databases. Verify participation with observed calls and isolated changes
+to each service. Choose distinct workloads that do different work and
+compete at several points. A hundred copies of one client with different
+names and timings cannot demonstrate this. Show where requests branch,
+which replies they must wait for and how one workload changes another.
+Vary one source of contention at a time to test the explanation.
+
+Trace each journey through the recording. Report the longest chain of
+parent-to-child network calls separately from the total calls, including
+parallel branches and retries. Explain any missing or truncated paths.
+Keep small examples for teaching a rule or testing a boundary.
+For a recording, follow the
+[terminal walkthrough skill](.agents/skills/terminal-walkthrough/SKILL.md).
 
 ## Mandatory independent review
 
