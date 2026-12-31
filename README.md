@@ -1,66 +1,82 @@
 # RLab
 
-Find reliability regressions before deployment. Describe an original deployment,
-the change, the traffic and the checks that matter. RLab runs both deployments
-with matching traffic and shows which requests the change breaks or recovers.
+**Test how a pull request affects the rest of your distributed system.**
 
-## Would a shorter HTTP timeout lose orders?
+RLab simulates both versions under the same traffic. Your coding agent
+can trace a new failure across services, identify the shared resource
+that caused it and test a fix before you merge.
 
-The API calls an orders service that usually replies in 4 ms. A proposed 5 ms
-timeout looks safe. Hold the call for 3 ms longer during a 200 ms slowdown
-and the API stops waiting before the orders service finishes.
+[Agent guide](docs/manual/agent.md) · [Example](docs/examples/forge.md) · [Studio](docs/manual/studio.md) · [Manual](docs/README.md)
 
-```mermaid
-sequenceDiagram
-    participant U as Client
-    participant A as API
-    participant O as Orders
-    U->>A: Submit order at 400 ms
-    A->>O: Write
-    alt 5 ms timeout
-      A-->>U: Failure at 405 ms
-      O--xA: Write finishes at 407 ms
-    else 8 ms timeout
-      O-->>A: Reply at 407 ms
-      A-->>U: Success
-    end
-```
+![RLab Studio highlights the failed clone in a Git hosting system with 111 HTTP services, 13 databases and 160 links.](docs/images/forge.png)
 
-Run this from the project directory with a current Rust toolchain.
+## What can the agent check?
 
-```sh
-cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
-cd examples/timeout
-rlab run proposed.yaml scenarios.yaml invariants.yaml --baseline-scene scene.yaml --record proposed.rlab --bucket 10ms
-rlab events proposed.rlab --target api.submit --failures-only --limit 3 --json
-rlab inspect proposed.rlab --at 406ms
-rlab run fixed.yaml scenarios.yaml invariants.yaml --baseline-scene scene.yaml
-```
+- **Retries** — Does a slow dependency overload healthy services when callers retry?
+- **Scaling** — How many replicas can share the same database before connections run out?
+- **Deadlines** — Which downstream calls keep occupying workers after the caller gives up?
 
-The first comparison exits 1. Its steady run fails 200 of 1,000 requests.
-The original and the 8 ms change lose zero. The orders service continues
-working after the client stops waiting, consuming another 400 worker-ms.
-Look at the [matched runs](docs/architecture/paired-execution.md) for the other
-traffic patterns. The recording holds the selected run and its comparison evidence.
-Choose a fresh recording filename on the next run.
+## What a review looks like
 
-In [Studio](docs/manual/studio.md#reproduce-the-timeout-comparison),
-compare the 5 ms and 8 ms deployments on this same run.
+**A PR cuts failures from six to two. Would you merge it?**
 
-![Studio compares 200 failed requests at 5 ms with zero at 8 ms](docs/screenshots/timeout-comparison.png)
+A Git hosting platform sometimes fails to start CI builds when a query
+for a pipeline template stalls. The PR retries the planning request once.
+All six build requests recover. Now a release and a clone fail.
 
-## Use your own system
+The agent replays 16 requests across 111 HTTP services and 13 databases.
+Each of eight workflows reaches seven nested HTTP calls and a database query.
+The table shows how many requests succeed in the first Steady run.
 
-* [Scene](docs/manual/scene.md) describes actors, protocol capabilities, capacity
-  and response-time percentiles.
-* [Scenarios](docs/manual/scenarios.md) specify demand, calls and disturbances.
-* [Invariants](docs/manual/invariants.md) add objectives to built-in checks.
+| Change | CI | Releases | Clones |
+| --- | --- | --- | --- |
+| Original | 1/7 | 2/2 | 2/2 |
+| Retry planning | 7/7 | 1/2 | 1/2 |
+| Retry compilation only | 7/7 | 2/2 | 1/2 |
+| Also limit CI tree reads | 7/7 | 2/2 | 2/2 |
 
-Use [Studio](docs/manual/studio.md) for interactive exploration, the
-[CLI](docs/manual/cli.md) for repeatable experiments and the
-[local API](docs/reference/api.md) for integration. See the [complete manual](docs/README.md)
-or follow [how RLab runs a simulation](docs/architecture/execution.md).
+### Why does the release fail?
 
-This is a research preview. Inputs, reports and recordings can change between
-versions. Keep the executable and inputs together to reproduce a result.
+Planning checks signatures in parallel with compilation. By the time the
+template query times out, verification has already succeeded. Retrying
+the whole plan repeats six key lookups.
+
+Those lookups, a push and a package install occupy all eight workers
+on the key service. Release signing has to wait and misses its deadline.
+
+![At 65 ms Studio shows eight busy key workers and one queued request. The signing call times out at 81 ms.](docs/images/signing.png)
+
+### Why does the clone still fail?
+
+Retrying just the compiler saves the release. But every recovered build
+needs a workspace. Six CI checkouts, a code review, a search and a fork
+migration occupy all nine workers on the Git pack index.
+
+The clone needs the same index. Its tree walker reads the root object,
+then times out waiting for the index bitmap. The clone fails.
+
+![Studio traces the clone through five HTTP calls to a pack index timeout. The preceding root lookup succeeds.](docs/images/clone.png)
+
+**The agent recommends retrying compilation and limiting CI to one
+connection for tree reads.** Five builds now wait inside CI. The slowest
+dispatch takes 202 ms instead of 112 ms, within its 550 ms budget.
+All 16 requests succeed.
+
+[Reproduce the review](docs/examples/forge.md) · [Trace all eight journeys](docs/examples/forge.md#eight-journeys) · [Check all 111 services](docs/examples/forge.md#does-every-service-affect-a-request) · [Model](examples/forge/)
+
+## How it fits into code review
+
+> Review this PR against our RLab model. Which requests improve? Which
+> regress? Show me the first failure and test a change that preserves the benefit.
+
+The agent builds the model once and updates it alongside the services and
+infrastructure. Three versioned files describe the [deployment](docs/manual/scene.md),
+[traffic and call paths](docs/manual/scenarios.md) and [reliability objectives](docs/manual/invariants.md).
+
+The agent runs the [CLI](docs/manual/cli.md) or [local API](docs/reference/api.md)
+and brings the evidence back to the PR. You decide what to ship.
+
+RLab is a research preview. This synthetic example deliberately overlaps
+eight workflows. The [full study](docs/examples/forge.md#what-the-study-covers)
+shows how sensitive the result is to timing. Simulation results depend on the
+[modeled behavior](docs/reference/protocols.md) and input measurements.

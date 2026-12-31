@@ -1,7 +1,7 @@
 # Reading a recording as a time series
 
 Run `rlab metrics --json` to list names, types and units. In the
-[timeout example](../../README.md), query the 200 ms disturbance and its
+[timeout example](../examples/timeout.md), query the 200 ms disturbance and its
 aftermath using the same recording.
 
 ```sh

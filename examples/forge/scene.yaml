@@ -1,0 +1,2099 @@
+actors:
+  - id: auth-store
+    name: auth-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: grants
+        operation_name: grants
+        protocol: postgres_simple
+        latency_ms: {p0: 2, p100: 2}
+      - id: token
+        operation_name: token
+        protocol: postgres_simple
+        latency_ms: {p0: 1, p100: 1}
+  - id: ref-store
+    name: ref-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: peel
+        operation_name: peel
+        protocol: postgres_simple
+        latency_ms: {p0: 2, p100: 2}
+      - id: cas
+        operation_name: cas
+        protocol: postgres_simple
+        latency_ms: {p0: 4, p100: 4}
+        on_disconnect: continue
+  - id: object-store
+    name: object-store
+    workers: 32
+    queue: {capacity: 64}
+    max_connections: 96
+    operations:
+      - id: extent
+        operation_name: extent
+        protocol: postgres_simple
+        latency_ms: {p0: 3, p100: 3}
+  - id: pack-store
+    name: pack-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: bitmap
+        operation_name: bitmap
+        protocol: postgres_simple
+        latency_ms: {p0: 11, p100: 11}
+  - id: key-store
+    name: key-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: slot
+        operation_name: slot
+        protocol: postgres_simple
+        latency_ms: {p0: 11, p100: 11}
+  - id: compliance-log
+    name: compliance-log
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: insert
+        operation_name: insert
+        protocol: postgres_simple
+        latency_ms: {p0: 2, p100: 2}
+        on_disconnect: continue
+  - id: template-store
+    name: template-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: includes
+        operation_name: includes
+        protocol: postgres_simple
+        latency_ms: {p0: 7, p100: 7}
+  - id: job-store
+    name: job-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: lease
+        operation_name: lease
+        protocol: postgres_simple
+        latency_ms: {p0: 2, p100: 2}
+        on_disconnect: continue
+  - id: artifact-catalog
+    name: artifact-catalog
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: checksum
+        operation_name: checksum
+        protocol: postgres_simple
+        latency_ms: {p0: 3, p100: 3}
+  - id: dependency-store
+    name: dependency-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: version
+        operation_name: version
+        protocol: postgres_simple
+        latency_ms: {p0: 2, p100: 2}
+  - id: search-catalog
+    name: search-catalog
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: postings
+        operation_name: postings
+        protocol: postgres_simple
+        latency_ms: {p0: 5, p100: 5}
+  - id: migration-store
+    name: migration-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: checkpoint
+        operation_name: checkpoint
+        protocol: postgres_simple
+        latency_ms: {p0: 7, p100: 7}
+        on_disconnect: continue
+  - id: review-store
+    name: review-store
+    workers: 16
+    queue: {capacity: 32}
+    max_connections: 96
+    operations:
+      - id: threads
+        operation_name: threads
+        protocol: postgres_simple
+        latency_ms: {p0: 3, p100: 3}
+  - id: identity
+    name: identity
+    workers: 16
+    queue: {capacity: 32}
+    replicas: 2
+    routes:
+      - id: authenticate
+        endpoint_name: authenticate
+        protocol: http1
+        latency_ms: {p0: 1.5, p100: 1.5}
+    connections:
+      - target: auth-store
+        protocol: postgres_simple
+        timeout_ms: 4
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 16, idle_timeout_ms: 100, reuse: fifo}
+  - id: membership
+    name: membership
+    workers: 10
+    queue: {capacity: 20}
+    replicas: 2
+    routes:
+      - id: roles
+        endpoint_name: roles
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+    connections:
+      - target: auth-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 10, idle_timeout_ms: 100, reuse: fifo}
+  - id: namespace
+    name: namespace
+    workers: 12
+    queue: {capacity: 24}
+    replicas: 2
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+    connections:
+      - target: ref-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 12, idle_timeout_ms: 100, reuse: fifo}
+  - id: policy
+    name: policy
+    workers: 16
+    queue: {capacity: 32}
+    replicas: 2
+    routes:
+      - id: authorize
+        endpoint_name: authorize
+        protocol: http1
+        latency_ms: {p0: 7.0, p100: 7.0}
+    connections:
+      - target: identity
+        protocol: http1
+        timeout_ms: 7
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 16}
+        balance: least_outstanding_requests
+      - target: namespace
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 16}
+        balance: least_outstanding_requests
+      - target: membership
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 16}
+        balance: least_outstanding_requests
+  - id: refs
+    name: refs
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 6.0, p100: 6.0}
+    connections:
+      - target: namespace
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+        balance: least_outstanding_requests
+      - target: ref-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 12, idle_timeout_ms: 100, reuse: fifo}
+  - id: ancestry
+    name: ancestry
+    workers: 16
+    queue: {capacity: 32}
+    routes:
+      - id: walk
+        endpoint_name: walk
+        protocol: http1
+        latency_ms: {p0: 10.5, p100: 10.5}
+    connections:
+      - target: refs
+        protocol: http1
+        timeout_ms: 16
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 16}
+      - target: object-store
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 20, queue_capacity: 16, idle_timeout_ms: 100, reuse: fifo}
+  - id: trees
+    name: trees
+    workers: 12
+    queue: {capacity: 12}
+    routes:
+      - id: snapshot
+        endpoint_name: snapshot
+        protocol: http1
+        latency_ms: {p0: 18.0, p100: 18.0}
+      - id: negotiate
+        endpoint_name: negotiate
+        protocol: http1
+        latency_ms: {p0: 18.0, p100: 18.0}
+    connections:
+      - target: tree-walker
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: pack-index
+    name: pack-index
+    workers: 9
+    queue: {capacity: 8}
+    routes:
+      - id: bitmap
+        endpoint_name: bitmap
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: pack-store
+        protocol: postgres_simple
+        timeout_ms: 14
+        network_ms: 0.5
+        pool:
+          size: 12
+          queue_capacity: 9
+          idle_timeout_ms: 100
+          reuse: fifo
+          min_size: 2
+  - id: chunks
+    name: chunks
+    workers: 20
+    queue: {capacity: 40}
+    replicas: 2
+    routes:
+      - id: fetch
+        endpoint_name: fetch
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: object-store
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 20, idle_timeout_ms: 100, reuse: fifo}
+  - id: decompression
+    name: decompression
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: inflate
+        endpoint_name: inflate
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+    connections:
+      - target: chunks
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 24, queue_capacity: 12}
+        balance: least_outstanding_requests
+  - id: blobs
+    name: blobs
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: read
+        endpoint_name: read
+        protocol: http1
+        latency_ms: {p0: 5.5, p100: 5.5}
+    connections:
+      - target: decompression
+        protocol: http1
+        timeout_ms: 12
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: signatures
+    name: signatures
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: verify
+        endpoint_name: verify
+        protocol: http1
+        latency_ms: {p0: 13.5, p100: 13.5}
+    connections:
+      - target: keys
+        protocol: http1
+        timeout_ms: 20
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: attestations
+    name: attestations
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: seal
+        endpoint_name: seal
+        protocol: http1
+        latency_ms: {p0: 13.5, p100: 13.5}
+    connections:
+      - target: keys
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: keys
+    name: keys
+    workers: 8
+    queue: {capacity: 6}
+    routes:
+      - id: lookup
+        endpoint_name: lookup
+        protocol: http1
+        latency_ms: {p0: 12.5, p100: 12.5}
+      - id: sign
+        endpoint_name: sign
+        protocol: http1
+        latency_ms: {p0: 12.5, p100: 12.5}
+        on_disconnect: continue
+    connections:
+      - target: key-access
+        protocol: http1
+        timeout_ms: 17
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: key-access
+    name: key-access
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: lease
+        endpoint_name: lease
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: key-store
+        protocol: postgres_simple
+        timeout_ms: 14
+        network_ms: 0.5
+        pool:
+          size: 12
+          queue_capacity: 12
+          idle_timeout_ms: 100
+          reuse: fifo
+          min_size: 2
+      - target: auth-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 12, idle_timeout_ms: 100, reuse: fifo}
+  - id: quotas
+    name: quotas
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: reserve
+        endpoint_name: reserve
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+    connections:
+      - target: auth-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: audit
+    name: audit
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: record
+        endpoint_name: record
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+        on_disconnect: continue
+    connections:
+      - target: compliance-log
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: dispatch
+    name: dispatch
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: build
+        endpoint_name: build
+        protocol: http1
+        latency_ms: {p0: 63.5, p100: 63.5}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+        balance: least_outstanding_requests
+      - target: ci-plan
+        protocol: http1
+        timeout_ms: 120
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+        propagate_deadline: true
+      - target: runner
+        protocol: http1
+        timeout_ms: 17
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+      - target: workspace
+        protocol: http1
+        timeout_ms: 224
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+      - target: enqueue
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: ci-plan
+    name: ci-plan
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: prepare
+        endpoint_name: prepare
+        protocol: http1
+        latency_ms: {p0: 22.5, p100: 22.5}
+    connections:
+      - target: compiler
+        protocol: http1
+        timeout_ms: 44
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        propagate_deadline: true
+      - target: signatures
+        protocol: http1
+        timeout_ms: 23
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: compiler
+    name: compiler
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: expand
+        endpoint_name: expand
+        protocol: http1
+        latency_ms: {p0: 21.5, p100: 21.5}
+    connections:
+      - target: includes
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        propagate_deadline: true
+      - target: matrix
+        protocol: http1
+        timeout_ms: 12
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: includes
+    name: includes
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 12.5, p100: 12.5}
+    connections:
+      - target: template-store
+        protocol: postgres_simple
+        timeout_ms: 15
+        network_ms: 0.5
+        pool: {size: 16, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+        propagate_deadline: true
+        cancel_ms: 2
+      - target: template-source
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: template-source
+    name: template-source
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: ancestry
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+  - id: matrix
+    name: matrix
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: expand
+        endpoint_name: expand
+        protocol: http1
+        latency_ms: {p0: 7, p100: 7}
+    connections:
+      - target: rules
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: rules
+    name: rules
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: evaluate
+        endpoint_name: evaluate
+        protocol: http1
+        latency_ms: {p0: 6, p100: 6}
+  - id: runner
+    name: runner
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: match
+        endpoint_name: match
+        protocol: http1
+        latency_ms: {p0: 7.5, p100: 7.5}
+    connections:
+      - target: quotas
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: labels
+        protocol: http1
+        timeout_ms: 6
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: labels
+    name: labels
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: score
+        endpoint_name: score
+        protocol: http1
+        latency_ms: {p0: 3, p100: 3}
+  - id: workspace
+    name: workspace
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: materialize
+        endpoint_name: materialize
+        protocol: http1
+        latency_ms: {p0: 27.5, p100: 27.5}
+    connections:
+      - target: sparse-checkout
+        protocol: http1
+        timeout_ms: 203
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: checkout
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: checkout
+    name: checkout
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: overlay
+        endpoint_name: overlay
+        protocol: http1
+        latency_ms: {p0: 6.5, p100: 6.5}
+    connections:
+      - target: blobs
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: enqueue
+    name: enqueue
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: commit
+        endpoint_name: commit
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+        on_disconnect: continue
+    connections:
+      - target: job-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool:
+          size: 12
+          queue_capacity: 8
+          idle_timeout_ms: 100
+          reuse: fifo
+          min_size: 2
+  - id: release
+    name: release
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: publish
+        endpoint_name: publish
+        protocol: http1
+        latency_ms: {p0: 48.0, p100: 48.0}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: release-manifest
+        protocol: http1
+        timeout_ms: 55
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: publication
+        protocol: http1
+        timeout_ms: 21
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: release-manifest
+    name: release-manifest
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: assemble
+        endpoint_name: assemble
+        protocol: http1
+        latency_ms: {p0: 29.0, p100: 29.0}
+    connections:
+      - target: artifacts
+        protocol: http1
+        timeout_ms: 12
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: provenance
+        protocol: http1
+        timeout_ms: 40
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: notes
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: artifacts
+    name: artifacts
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+    connections:
+      - target: checksums
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: checksums
+    name: checksums
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: compare
+        endpoint_name: compare
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: artifact-catalog
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: provenance
+    name: provenance
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: build
+        endpoint_name: build
+        protocol: http1
+        latency_ms: {p0: 22.5, p100: 22.5}
+    connections:
+      - target: sbom
+        protocol: http1
+        timeout_ms: 10
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+      - target: predicate
+        protocol: http1
+        timeout_ms: 27
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: sbom
+    name: sbom
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: merge
+        endpoint_name: merge
+        protocol: http1
+        latency_ms: {p0: 5, p100: 5}
+    connections:
+      - target: licenses
+        protocol: http1
+        timeout_ms: 7
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: licenses
+    name: licenses
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: scan
+        endpoint_name: scan
+        protocol: http1
+        latency_ms: {p0: 4, p100: 4}
+  - id: predicate
+    name: predicate
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: encode
+        endpoint_name: encode
+        protocol: http1
+        latency_ms: {p0: 15.5, p100: 15.5}
+    connections:
+      - target: envelope
+        protocol: http1
+        timeout_ms: 24
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: envelope
+    name: envelope
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: sign
+        endpoint_name: sign
+        protocol: http1
+        latency_ms: {p0: 14.5, p100: 14.5}
+    connections:
+      - target: attestations
+        protocol: http1
+        timeout_ms: 21
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: notes
+    name: notes
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: render
+        endpoint_name: render
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: ancestry
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: publication
+    name: publication
+    workers: 3
+    queue: {capacity: 6}
+    routes:
+      - id: finalize
+        endpoint_name: finalize
+        protocol: http1
+        latency_ms: {p0: 9.0, p100: 9.0}
+    connections:
+      - target: tag
+        protocol: http1
+        timeout_ms: 10
+        network_ms: 1
+        pool: {size: 6, queue_capacity: 8}
+      - target: audit
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 6, queue_capacity: 8}
+  - id: tag
+    name: tag
+    workers: 3
+    queue: {capacity: 6}
+    routes:
+      - id: create
+        endpoint_name: create
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+        on_disconnect: continue
+    connections:
+      - target: ref-store
+        protocol: postgres_simple
+        timeout_ms: 7
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: clone
+    name: clone
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: fetch
+        endpoint_name: fetch
+        protocol: http1
+        latency_ms: {p0: 70.5, p100: 70.5}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: negotiation
+        protocol: http1
+        timeout_ms: 71
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: pack
+        protocol: http1
+        timeout_ms: 54
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: negotiation
+    name: negotiation
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 34.5, p100: 34.5}
+    connections:
+      - target: wants
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: haves
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: reachability
+        protocol: http1
+        timeout_ms: 40
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: wants
+    name: wants
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: parse
+        endpoint_name: parse
+        protocol: http1
+        latency_ms: {p0: 7.0, p100: 7.0}
+    connections:
+      - target: refs
+        protocol: http1
+        timeout_ms: 16
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: haves
+    name: haves
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: validate
+        endpoint_name: validate
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: ancestry
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: reachability
+    name: reachability
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: exclude
+        endpoint_name: exclude
+        protocol: http1
+        latency_ms: {p0: 21.0, p100: 21.0}
+    connections:
+      - target: frontier
+        protocol: http1
+        timeout_ms: 37
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: frontier
+    name: frontier
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: subtract
+        endpoint_name: subtract
+        protocol: http1
+        latency_ms: {p0: 20.0, p100: 20.0}
+    connections:
+      - target: bitmap-reader
+        protocol: http1
+        timeout_ms: 34
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: bitmap-reader
+    name: bitmap-reader
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: intersect
+        endpoint_name: intersect
+        protocol: http1
+        latency_ms: {p0: 19.0, p100: 19.0}
+    connections:
+      - target: trees
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: pack
+    name: pack
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: stream
+        endpoint_name: stream
+        protocol: http1
+        latency_ms: {p0: 26.0, p100: 26.0}
+    connections:
+      - target: pack-plan
+        protocol: http1
+        timeout_ms: 46
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: sideband
+        protocol: http1
+        timeout_ms: 5
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: pack-plan
+    name: pack-plan
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: select
+        endpoint_name: select
+        protocol: http1
+        latency_ms: {p0: 22.0, p100: 22.0}
+    connections:
+      - target: delta-bases
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+      - target: delta
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: delta-bases
+    name: delta-bases
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: sample
+        endpoint_name: sample
+        protocol: http1
+        latency_ms: {p0: 6.5, p100: 6.5}
+    connections:
+      - target: blobs
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: delta
+    name: delta
+    workers: 3
+    queue: {capacity: 6}
+    routes:
+      - id: compress
+        endpoint_name: compress
+        protocol: http1
+        latency_ms: {p0: 13.5, p100: 13.5}
+    connections:
+      - target: compression-budget
+        protocol: http1
+        timeout_ms: 11
+        network_ms: 1
+        pool: {size: 6, queue_capacity: 8}
+      - target: deflater
+        protocol: http1
+        timeout_ms: 11
+        network_ms: 1
+        pool: {size: 6, queue_capacity: 8}
+  - id: compression-budget
+    name: compression-budget
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: reserve
+        endpoint_name: reserve
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: quotas
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: deflater
+    name: deflater
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: encode
+        endpoint_name: encode
+        protocol: http1
+        latency_ms: {p0: 8, p100: 8}
+  - id: sideband
+    name: sideband
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: encode
+        endpoint_name: encode
+        protocol: http1
+        latency_ms: {p0: 2, p100: 2}
+  - id: push
+    name: push
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: receive
+        endpoint_name: receive
+        protocol: http1
+        latency_ms: {p0: 55.5, p100: 55.5}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: quarantine
+        protocol: http1
+        timeout_ms: 66
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: transaction
+        protocol: http1
+        timeout_ms: 30
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: quarantine
+    name: quarantine
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: inspect
+        endpoint_name: inspect
+        protocol: http1
+        latency_ms: {p0: 32.0, p100: 32.0}
+    connections:
+      - target: indexer
+        protocol: http1
+        timeout_ms: 29
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: hooks
+        protocol: http1
+        timeout_ms: 34
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: indexer
+    name: indexer
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: unpack
+        endpoint_name: unpack
+        protocol: http1
+        latency_ms: {p0: 13.5, p100: 13.5}
+    connections:
+      - target: thin-pack
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+      - target: fsck
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: thin-pack
+    name: thin-pack
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: repair
+        endpoint_name: repair
+        protocol: http1
+        latency_ms: {p0: 6.5, p100: 6.5}
+    connections:
+      - target: blobs
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: fsck
+    name: fsck
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: verify
+        endpoint_name: verify
+        protocol: http1
+        latency_ms: {p0: 5, p100: 5}
+  - id: hooks
+    name: hooks
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 16.5, p100: 16.5}
+    connections:
+      - target: branch-rules
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+      - target: secret-scan
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: branch-rules
+    name: branch-rules
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: enforce
+        endpoint_name: enforce
+        protocol: http1
+        latency_ms: {p0: 15.5, p100: 15.5}
+    connections:
+      - target: fast-forward
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: signer
+        protocol: http1
+        timeout_ms: 26
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: fast-forward
+    name: fast-forward
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: ancestry
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: signer
+    name: signer
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 14.5, p100: 14.5}
+    connections:
+      - target: signatures
+        protocol: http1
+        timeout_ms: 23
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: secret-scan
+    name: secret-scan
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: detect
+        endpoint_name: detect
+        protocol: http1
+        latency_ms: {p0: 6, p100: 6}
+  - id: transaction
+    name: transaction
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: update
+        endpoint_name: update
+        protocol: http1
+        latency_ms: {p0: 13.5, p100: 13.5}
+    connections:
+      - target: lfs
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: refs-write
+        protocol: http1
+        timeout_ms: 10
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: audit
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: lfs
+    name: lfs
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: validate
+        endpoint_name: validate
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: artifact-catalog
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: refs-write
+    name: refs-write
+    workers: 3
+    queue: {capacity: 6}
+    routes:
+      - id: commit
+        endpoint_name: commit
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+        on_disconnect: continue
+    connections:
+      - target: ref-store
+        protocol: postgres_simple
+        timeout_ms: 7
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: review
+    name: review
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: diff
+        endpoint_name: diff
+        protocol: http1
+        latency_ms: {p0: 63.5, p100: 63.5}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: merge-base
+        protocol: http1
+        timeout_ms: 28
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: diff-engine
+        protocol: http1
+        timeout_ms: 73
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: comments
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: merge-base
+    name: merge-base
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: find
+        endpoint_name: find
+        protocol: http1
+        latency_ms: {p0: 11.5, p100: 11.5}
+    connections:
+      - target: ancestry
+        protocol: http1
+        timeout_ms: 25
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: diff-engine
+    name: diff-engine
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: compute
+        endpoint_name: compute
+        protocol: http1
+        latency_ms: {p0: 37.5, p100: 37.5}
+    connections:
+      - target: rename-detect
+        protocol: http1
+        timeout_ms: 58
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: patch
+        protocol: http1
+        timeout_ms: 12
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: rename-detect
+    name: rename-detect
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: match
+        endpoint_name: match
+        protocol: http1
+        latency_ms: {p0: 28.5, p100: 28.5}
+    connections:
+      - target: path-pairs
+        protocol: http1
+        timeout_ms: 37
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+      - target: similarity
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: path-pairs
+    name: path-pairs
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: build
+        endpoint_name: build
+        protocol: http1
+        latency_ms: {p0: 20.0, p100: 20.0}
+    connections:
+      - target: directory
+        protocol: http1
+        timeout_ms: 34
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: directory
+    name: directory
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: walk
+        endpoint_name: walk
+        protocol: http1
+        latency_ms: {p0: 19.0, p100: 19.0}
+    connections:
+      - target: trees
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: similarity
+    name: similarity
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: compare
+        endpoint_name: compare
+        protocol: http1
+        latency_ms: {p0: 6.5, p100: 6.5}
+    connections:
+      - target: blobs
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: patch
+    name: patch
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: render
+        endpoint_name: render
+        protocol: http1
+        latency_ms: {p0: 7, p100: 7}
+    connections:
+      - target: highlight
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: highlight
+    name: highlight
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: lex
+        endpoint_name: lex
+        protocol: http1
+        latency_ms: {p0: 6, p100: 6}
+  - id: comments
+    name: comments
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: anchor
+        endpoint_name: anchor
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: review-store
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: install
+    name: install
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: pull
+        endpoint_name: pull
+        protocol: http1
+        latency_ms: {p0: 36.5, p100: 36.5}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+        balance: least_outstanding_requests
+      - target: dependency-graph
+        protocol: http1
+        timeout_ms: 43
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: layers
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: dependency-graph
+    name: dependency-graph
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: solve
+        endpoint_name: solve
+        protocol: http1
+        latency_ms: {p0: 21.0, p100: 21.0}
+    connections:
+      - target: semver
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: lockfile
+        protocol: http1
+        timeout_ms: 32
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: semver
+    name: semver
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: select
+        endpoint_name: select
+        protocol: http1
+        latency_ms: {p0: 2.5, p100: 2.5}
+    connections:
+      - target: dependency-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: lockfile
+    name: lockfile
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 16.5, p100: 16.5}
+    connections:
+      - target: integrity
+        protocol: http1
+        timeout_ms: 29
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: advisory
+        protocol: http1
+        timeout_ms: 11
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: integrity
+    name: integrity
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: verify
+        endpoint_name: verify
+        protocol: http1
+        latency_ms: {p0: 15.5, p100: 15.5}
+    connections:
+      - target: certificate
+        protocol: http1
+        timeout_ms: 26
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: certificate
+    name: certificate
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: check
+        endpoint_name: check
+        protocol: http1
+        latency_ms: {p0: 14.5, p100: 14.5}
+    connections:
+      - target: signatures
+        protocol: http1
+        timeout_ms: 23
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: advisory
+    name: advisory
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: match
+        endpoint_name: match
+        protocol: http1
+        latency_ms: {p0: 8, p100: 8}
+  - id: layers
+    name: layers
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: mount
+        endpoint_name: mount
+        protocol: http1
+        latency_ms: {p0: 5.5, p100: 5.5}
+    connections:
+      - target: layer
+        protocol: http1
+        timeout_ms: 12
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: layer
+    name: layer
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: verify
+        endpoint_name: verify
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+    connections:
+      - target: artifact-catalog
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 12, idle_timeout_ms: 100, reuse: fifo}
+      - target: chunks
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+        balance: least_outstanding_requests
+  - id: search
+    name: search
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: query
+        endpoint_name: query
+        protocol: http1
+        latency_ms: {p0: 51.0, p100: 51.0}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+        balance: least_outstanding_requests
+      - target: parser
+        protocol: http1
+        timeout_ms: 7
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: ranker
+        protocol: http1
+        timeout_ms: 20
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+      - target: snippets
+        protocol: http1
+        timeout_ms: 64
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: parser
+    name: parser
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: normalize
+        endpoint_name: normalize
+        protocol: http1
+        latency_ms: {p0: 4, p100: 4}
+  - id: ranker
+    name: ranker
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: merge
+        endpoint_name: merge
+        protocol: http1
+        latency_ms: {p0: 10.5, p100: 10.5}
+    connections:
+      - target: postings
+        protocol: http1
+        timeout_ms: 11
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: dedup
+        protocol: http1
+        timeout_ms: 6
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: postings
+    name: postings
+    workers: 10
+    queue: {capacity: 20}
+    replicas: 3
+    routes:
+      - id: query
+        endpoint_name: query
+        protocol: http1
+        latency_ms: {p0: 5.5, p100: 5.5}
+    connections:
+      - target: search-catalog
+        protocol: postgres_simple
+        timeout_ms: 8
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 10, idle_timeout_ms: 100, reuse: fifo}
+  - id: dedup
+    name: dedup
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: group
+        endpoint_name: group
+        protocol: http1
+        latency_ms: {p0: 3, p100: 3}
+  - id: snippets
+    name: snippets
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: render
+        endpoint_name: render
+        protocol: http1
+        latency_ms: {p0: 30.5, p100: 30.5}
+    connections:
+      - target: revision
+        protocol: http1
+        timeout_ms: 40
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: excerpt
+        protocol: http1
+        timeout_ms: 21
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: revision
+    name: revision
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: pin
+        endpoint_name: pin
+        protocol: http1
+        latency_ms: {p0: 21.0, p100: 21.0}
+    connections:
+      - target: symbol-map
+        protocol: http1
+        timeout_ms: 37
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: path-resolver
+    name: path-resolver
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: lookup
+        endpoint_name: lookup
+        protocol: http1
+        latency_ms: {p0: 19.0, p100: 19.0}
+    connections:
+      - target: trees
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+  - id: excerpt
+    name: excerpt
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: extract
+        endpoint_name: extract
+        protocol: http1
+        latency_ms: {p0: 7.5, p100: 7.5}
+    connections:
+      - target: line-reader
+        protocol: http1
+        timeout_ms: 18
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: line-reader
+    name: line-reader
+    workers: 10
+    queue: {capacity: 20}
+    routes:
+      - id: read
+        endpoint_name: read
+        protocol: http1
+        latency_ms: {p0: 6.5, p100: 6.5}
+    connections:
+      - target: blobs
+        protocol: http1
+        timeout_ms: 15
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 10}
+  - id: migration
+    name: migration
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: import
+        endpoint_name: import
+        protocol: http1
+        latency_ms: {p0: 52.0, p100: 52.0}
+    connections:
+      - target: policy
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+        balance: least_outstanding_requests
+      - target: forks
+        protocol: http1
+        timeout_ms: 22
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: authors
+        protocol: http1
+        timeout_ms: 14
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: copy-plan
+        protocol: http1
+        timeout_ms: 64
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: forks
+    name: forks
+    workers: 5
+    queue: {capacity: 10}
+    routes:
+      - id: inventory
+        endpoint_name: inventory
+        protocol: http1
+        latency_ms: {p0: 8.0, p100: 8.0}
+    connections:
+      - target: fork-heads
+        protocol: http1
+        timeout_ms: 19
+        network_ms: 1
+        pool: {size: 10, queue_capacity: 8}
+  - id: fork-heads
+    name: fork-heads
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: enumerate
+        endpoint_name: enumerate
+        protocol: http1
+        latency_ms: {p0: 7.0, p100: 7.0}
+    connections:
+      - target: refs
+        protocol: http1
+        timeout_ms: 16
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: authors
+    name: authors
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: translate
+        endpoint_name: translate
+        protocol: http1
+        latency_ms: {p0: 4.5, p100: 4.5}
+    connections:
+      - target: mapping
+        protocol: http1
+        timeout_ms: 11
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: mapping
+    name: mapping
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: resolve
+        endpoint_name: resolve
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: membership
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+        balance: least_outstanding_requests
+  - id: copy-plan
+    name: copy-plan
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: stage
+        endpoint_name: stage
+        protocol: http1
+        latency_ms: {p0: 34.0, p100: 34.0}
+    connections:
+      - target: exporter
+        protocol: http1
+        timeout_ms: 40
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+      - target: cursor
+        protocol: http1
+        timeout_ms: 21
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: exporter
+    name: exporter
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: manifest
+        endpoint_name: manifest
+        protocol: http1
+        latency_ms: {p0: 21.0, p100: 21.0}
+    connections:
+      - target: archive
+        protocol: http1
+        timeout_ms: 37
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: archive
+    name: archive
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: enumerate
+        endpoint_name: enumerate
+        protocol: http1
+        latency_ms: {p0: 20.0, p100: 20.0}
+    connections:
+      - target: submodules
+        protocol: http1
+        timeout_ms: 34
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: cursor
+    name: cursor
+    workers: 4
+    queue: {capacity: 8}
+    routes:
+      - id: save
+        endpoint_name: save
+        protocol: http1
+        latency_ms: {p0: 11.0, p100: 11.0}
+        on_disconnect: continue
+    connections:
+      - target: migration-store
+        protocol: postgres_simple
+        timeout_ms: 10
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+      - target: audit
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 8, queue_capacity: 8}
+  - id: tree-walker
+    name: tree-walker
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: enumerate
+        endpoint_name: enumerate
+        protocol: http1
+        latency_ms: {p0: 17.0, p100: 17.0}
+    connections:
+      - target: root-parser
+        protocol: http1
+        timeout_ms: 9
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+      - target: pack-index
+        protocol: http1
+        timeout_ms: 16
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 12}
+  - id: root-parser
+    name: root-parser
+    workers: 12
+    queue: {capacity: 24}
+    routes:
+      - id: decode
+        endpoint_name: decode
+        protocol: http1
+        latency_ms: {p0: 3.5, p100: 3.5}
+    connections:
+      - target: object-store
+        protocol: postgres_simple
+        timeout_ms: 6
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 12, idle_timeout_ms: 100, reuse: fifo}
+  - id: symbol-map
+    name: symbol-map
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: locate
+        endpoint_name: locate
+        protocol: http1
+        latency_ms: {p0: 20.0, p100: 20.0}
+    connections:
+      - target: path-resolver
+        protocol: http1
+        timeout_ms: 34
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: refs
+        protocol: http1
+        timeout_ms: 16
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+  - id: submodules
+    name: submodules
+    workers: 6
+    queue: {capacity: 12}
+    routes:
+      - id: pin
+        endpoint_name: pin
+        protocol: http1
+        latency_ms: {p0: 19.0, p100: 19.0}
+    connections:
+      - target: trees
+        protocol: http1
+        timeout_ms: 31
+        network_ms: 1
+        pool: {size: 12, queue_capacity: 8}
+      - target: dependency-store
+        protocol: postgres_simple
+        timeout_ms: 5
+        network_ms: 0.5
+        pool: {size: 12, queue_capacity: 8, idle_timeout_ms: 100, reuse: fifo}
+  - id: sparse-checkout
+    name: sparse-checkout
+    workers: 8
+    queue: {capacity: 16}
+    routes:
+      - id: plan
+        endpoint_name: plan
+        protocol: http1
+        latency_ms: {p0: 19.0, p100: 19.0}
+    connections:
+      - target: trees
+        protocol: http1
+        timeout_ms: 200
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}
+      - target: quotas
+        protocol: http1
+        timeout_ms: 8
+        network_ms: 1
+        pool: {size: 16, queue_capacity: 8}

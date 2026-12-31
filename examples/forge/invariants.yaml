@@ -1,0 +1,41 @@
+invariants:
+  - name: dispatch-completes
+    target: dispatch.build
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: release-completes
+    target: release.publish
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: clone-completes
+    target: clone.fetch
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: push-completes
+    target: push.receive
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: review-completes
+    target: review.diff
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: install-completes
+    target: install.pull
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: search-completes
+    target: search.query
+    metric: failures
+    window: 300ms
+    max: 0
+  - name: migration-completes
+    target: migration.import
+    metric: failures
+    window: 300ms
+    max: 0
