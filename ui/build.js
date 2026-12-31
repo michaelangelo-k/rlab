@@ -1,9 +1,10 @@
+import { asMs, dragRange, durationPs } from "./timing.js";
 // One editable copy per recording, kept only while this tab stays open.
 // Model changes are reversible. The recorded inputs are never mutated.
-import { displayText, operationName, cityName } from "./display.js";
-import { add, blank, change, describe, label } from "./fields.js";
+import { add, blank, change, configure, describe, label, availableProtocols } from "./fields.js";
 import { mapDraft, mountMap, ms } from "./layout.js";
 const documents = ["scene", "scenarios", "invariants"];
+const format = "rlab-studio-2";
 const actors = ["scene", "actors"],
   rules = ["invariants", "invariants"];
 const $ = (s) => document.querySelector(s);
@@ -14,7 +15,7 @@ const n = (v) => Number(v).toLocaleString("en-US");
 const node = (tag, text, cls = "") => {
   const el = document.createElement(tag);
   el.className = cls;
-  el.textContent = displayText(text);
+  el.textContent = text;
   return el;
 };
 function button(text, op, key = "") {
@@ -71,7 +72,10 @@ function lines(s) {
         width: Math.max(1, Math.min(w, 1000 - x)),
         selected: s.path.includes(key) && s.path[s.path.lastIndexOf(key) + 1] === i,
       };
-      if (key === "workload") lane.value = typeof r.rps === "object" ? "Variable rate" : n(r.rps) + " req/s";
+      if (key === "workload") {
+        lane.caption = r.id ?? "";
+        lane.value = typeof r.rps === "object" ? "Variable rate" : n(r.rps) + " req/s";
+      }
       if (key === "events")
         lane.value = r.extra_ms
           ? "+" + r.extra_ms + " ms"
@@ -97,7 +101,7 @@ function lines(s) {
       s.mode === "Invariants"
         ? "Each rule applies to one route across all replicas."
         : scenario
-          ? scenario.duration + " of traffic · Seed " + (scenario.seed || "0")
+          ? scenario.duration + " of traffic"
           : "Add a scenario to define traffic.",
     duration: scenario?.duration || "",
     lanes: rows,
@@ -164,10 +168,11 @@ export async function build({
 }) {
   const app = $("#app");
   const dialog = $("dialog");
-  const key = run.id;
+  configure(library.schema);
+  const key = run?.id ?? -1;
   const base = {
-    name: run.name.split(" · ")[0],
-    axes: Object.fromEntries(contents.graph.nodes.map((a) => [a.id, String(a.replicas)])),
+    name: run ? run.name.split(" · ")[0] : "Untitled",
+    axes: new Map(contents?.graph.nodes.map((a) => [a.actor_id, String(a.replicas)])),
     source: "",
     mode: "Scene",
     index: 0,
@@ -182,9 +187,10 @@ export async function build({
   const session = drafts.get(key);
   let s = session?.draft ?? {
     ...base,
-    axes: { ...base.axes },
-    docs: contents.docs,
-    baseline_scene: contents.baseline_scene,
+    axes: new Map(base.axes),
+    docs: contents?.docs,
+    baseline_scene: contents?.baseline_scene,
+    ...(!run ? { tree: blank(), source: "blank", dirty: true } : {}),
   };
   const longFields = new Map();
   let back = session?.back || [],
@@ -194,6 +200,7 @@ export async function build({
     advanced = false;
   const list = () => s.tree.scene.actors;
   const scenarios = () => s.tree.scenarios.scenarios;
+  const selected = (draft) => draft.tree?.scenarios.scenarios[draft.index]?.name ?? draft.scenario;
   const sc = () => ["scenarios", "scenarios", s.index];
   const section = () => (s.mode === "Scene" ? [...actors] : s.mode === "Scenarios" ? sc() : [...rules]);
   const current = () => at(s.tree, s.path);
@@ -248,9 +255,12 @@ export async function build({
       const name = i === 0 ? "actors" : k;
       if (!Array.isArray(data.tree[k]?.[name])) throw Error("Add the " + name + " list to " + k + ".yaml.");
     }
+    const name = selected(s);
     s.tree = data.tree;
     s.original = Object.fromEntries(documents.map((k) => [k, JSON.stringify(s.tree[k])]));
-    s.index = Math.max(0, Math.min(s.tree.scenarios.scenarios.length - 1, s.index));
+    const cases = s.tree.scenarios.scenarios;
+    s.scenario = name;
+    s.index = name == null || !cases.length ? 0 : cases.findIndex((v) => v.name === name);
   }
   async function changeMode(mode) {
     if (mode === s.mode) return;
@@ -289,17 +299,18 @@ export async function build({
     display();
   }
   function display() {
-    const grandstand = {
-      "grandstand-tickets": "Grandstand · Tickets",
-      "grandstand-streaming": "Grandstand · Streaming",
-    };
     const examples = [
-      ["", "From " + run.name],
+      ...(run ? [["", "From " + run.name]] : []),
       ["blank", "New empty model"],
-      ...library.examples.map((k) => [k, grandstand[k] ?? pretty(k.replaceAll("-", " "))]),
+      ...library.examples.map((k) => [k, pretty(k.replaceAll("-", " "))]),
       ["open", "Import model…"],
     ].map(([id, label]) => ({ id, label, note: "", value: "", bad: false }));
     app.innerHTML = render(13, { active: s.mode, source: s.source, examples });
+    if (!run)
+      app.querySelectorAll('[data-op="exit"]').forEach((el) => {
+        el.disabled = true;
+        if (!el.classList.contains("brand")) el.hidden = true;
+      });
     document.title = "RLab · " + s.name + " · " + s.mode;
     pendingVisual = null;
     app.querySelector("main").classList.toggle("source", s.mode === "Source");
@@ -329,7 +340,10 @@ export async function build({
     if (baseline) {
       side.replaceChildren(
         node("h2", "Baseline deployment"),
-        node("p", "RLab fits responses against this fixed scene. Unpin to fit against scene.yaml instead."),
+        node(
+          "p",
+          "RLab compares this deployment with your edits under the same traffic. It also fits measured responses against this deployment.",
+        ),
         button("Download baseline", "file"),
         button("Unpin baseline", "unpin"),
       );
@@ -351,11 +365,11 @@ export async function build({
       button("Download " + s.tab + ".yaml", "file"),
       node("p", "Export model saves all sources together. Use Import model to reopen that file."),
     );
-    if (s.tab === "scene" && !pinned && /\blatency_ms\b/.test(s.docs.scene))
+    if (s.tab === "scene" && !pinned)
       side.append(
         node(
           "p",
-          "Pin this deployment to fit measured responses against it while you edit the proposed deployment.",
+          "Pin this deployment and its replica counts to compare your changes under the same traffic.",
         ),
         button("Pin as baseline", "pin"),
       );
@@ -401,9 +415,7 @@ export async function build({
         let v = current()[f.key];
         if (f.type === "list")
           v = (v || []).map((obj, i) => {
-            const action = obj.endpoint_name ?? obj.operation_name;
-            const title = action && cityName(current().name)
-              ? operationName(current().name + "." + action) : label(s.tree, [...s.path, f.key, i]);
+            const title = label(s.tree, [...s.path, f.key, i]);
             return { title, note: hint(obj) };
           });
         return transform(f, v);
@@ -418,7 +430,7 @@ export async function build({
           type: "int",
           label: "Replicas this run",
           key: "@replicas",
-          value: s.axes[current().name] ?? span.min,
+          value: s.axes.get(current().id) ?? span.min,
           help: "Choose " + span.min + "–" + span.max + " replicas for this simulation.",
         }),
       );
@@ -443,13 +455,18 @@ export async function build({
     const el = $("#properties");
     const y = el.scrollTop;
     const data = fieldData();
-    if (data) {
+    if (s.mode === "Scenarios" && s.index < 0) {
+      el.replaceChildren(
+        node("h2", "Select a scenario"),
+        node("p", "The previous selection no longer exists."),
+      );
+    } else if (data) {
       el.innerHTML = render(12, data);
       const rm = el.querySelector("[data-op=remove]");
       const kind = s.path.at(-2);
       if (rm) {
         const singular = {
-          actors: current().type === "postgres" ? "database" : "service",
+          actors: "actor",
           invariants: "invariant",
           events: "event",
           workload: "traffic stream",
@@ -458,7 +475,6 @@ export async function build({
           routes: "route",
           operations: "operation",
           connections: "connection",
-          histogram: "bin",
           points: "point",
           scenarios: "scenario",
         };
@@ -476,42 +492,13 @@ export async function build({
         ),
       );
     }
-    if (s.path[1] === "actors" && s.path.length === 3 && current()?.type === "service") {
+    if (s.path[1] === "actors" && s.path.length === 3 && current()?.routes?.length) {
       const b = button("Send traffic →", "traffic");
       b.className = "quick";
       el.append(b);
     }
     if (s.path.at(-2) === "connections") {
-      const other = list().find((a) => a.name === current().target);
-      if (other?.type === "postgres") {
-        const source = list()[s.path[2]];
-        const count = (a) =>
-          typeof a.replicas === "object" ? s.axes[a.name] || a.replicas.min : a.replicas || "1";
-        const total = list().reduce(
-          (sum, a) =>
-            sum +
-            Number(count(a)) * Number(a.connections?.find((c) => c.target === other.name)?.pool?.size || 0),
-          0,
-        );
-        const limit = Number(count(other)) * Number(other.max_connections);
-        el.prepend(
-          node(
-            "p",
-            source.name +
-              " can open " +
-              count(source) +
-              " × " +
-              current().pool?.size +
-              " sessions. All configured pools allow " +
-              n(total) +
-              " of " +
-              n(limit) +
-              " available.",
-            "budget" + (total > limit ? " over" : ""),
-          ),
-        );
-      }
-      el.append(button("Add call to journey →", "use"));
+      if (list()[s.path[2]].routes?.length) el.append(button("Add call to journey →", "use"));
     }
     el.scrollTop = reset ? 0 : y;
   }
@@ -671,42 +658,27 @@ export async function build({
       preview();
     };
     name.oninput = preview;
-    apply.onclick = () => {
-      const key = field.value,
-        val = name.value.trim();
-      const format =
-        key === "min_samples"
-          ? "count"
-          : key === "window"
-            ? "time"
-            : key === "min"
-              ? "percent"
-              : ruleset[rows[0].index].metric === "latency"
-                ? "time"
-                : "count";
-      if (
-        (format === "count" &&
-          (!/^(0|[1-9]\d{0,19})$/.test(val) ||
-            BigInt(val) >= 2n ** 64n ||
-            (key === "min_samples" && val === "0"))) ||
-        (format === "time" && !ms(val)) ||
-        (format === "percent" && (!/^\d+(\.\d{1,4})?%$/.test(val) || parseFloat(val) > 100))
-      ) {
-        summary.textContent =
-          "Enter " +
-          {
-            count: key === "min_samples" ? "a positive whole number" : "a whole number",
-            time: "a duration such as 100ms",
-            percent: "a percentage such as 99.9%",
-          }[format] +
-          ".";
-        return;
+    apply.onclick = async () => {
+      const draft = structuredClone(s.tree);
+      for (const row of rows) change(draft, [...rules, row.index], field.value, name.value.trim());
+      name.disabled = field.disabled = apply.disabled = true;
+      summary.textContent = "Checking the edited model…";
+      try {
+        const { docs } = await query("write", { tree: draft, compact: true });
+        const { axes } = await query("model", { docs, describe: true });
+        const replicas = axes.map((a) => a.name + "=" + (s.axes.get(a.actor_id) ?? a.min));
+        await query("model", { docs, scenario: selected(s), replicas, validate: true });
+        if (!dialog.open || !dialog.contains(summary)) return;
+        mutate(() => {
+          s.tree = draft;
+        });
+        closeBox();
+        redraw();
+      } catch (error) {
+        summary.textContent = error.message;
+      } finally {
+        name.disabled = field.disabled = apply.disabled = false;
       }
-      mutate(() => {
-        for (const r of rows) change(s.tree, [...rules, r.index], key, val);
-      });
-      closeBox();
-      redraw();
     };
     field.onchange();
     cancel.onclick = closeBox;
@@ -808,7 +780,7 @@ export async function build({
               const path = [...actors, from, "connections"],
                 target = list()[to].name;
               const i = list()[from].connections?.findIndex((c) => c.target === target) ?? -1;
-              if (i !== -1) pick([...path, i]);
+              if (i !== -1 && !availableProtocols(list()[from], list()[to]).length) pick([...path, i]);
               else insert(path, target);
             } catch (e) {
               feedback(e.message, true);
@@ -822,8 +794,10 @@ export async function build({
         const choice = node("select", "");
         choice.id = "scenario";
         choice.setAttribute("aria-label", "Scenario");
+        if (s.index < 0) choice.add(new Option("Select a scenario…", "-1", false, true));
         scenarios().forEach((a, i) => choice.add(new Option(a.name, i, false, i === s.index)));
         tools.append(choice, button("+ Scenario", "new", "scenarios"));
+        if (s.index < 0) return board.replaceChildren();
         if (scenarios().length)
           tools.append(
             button("+ Traffic", "new", "workload"),
@@ -861,6 +835,7 @@ export async function build({
     pick(next);
   }
   function cross(action) {
+    if (s.index < 0) throw Error("Choose a scenario in Scenarios first.");
     const actor = list()[s.path[2]],
       edge = action === "use" ? current() : null;
     const route = actor.name + "." + actor.routes?.[0]?.endpoint_name;
@@ -877,7 +852,9 @@ export async function build({
         }
         const dest = list().find((a) => a.name === edge.target);
         if (!dest) throw Error("Choose a destination first.");
-        const targets = dest.routes ?? dest.operations ?? [];
+        const targets = [...(dest.routes ?? []), ...(dest.operations ?? [])].filter(
+          (r) => r.protocol === edge.protocol,
+        );
         const candidate = targets
           .map((r) => dest.name + "." + (r.endpoint_name || r.operation_name))
           .find((q) => q !== route);
@@ -915,7 +892,10 @@ export async function build({
       else delete owner[i];
       if (array && !owner.length && ["connections", "journeys", "calls", "events"].includes(path.at(-2)))
         delete at(s.tree, path.slice(0, -2))[path.at(-2)];
-      s.index = Math.max(0, Math.min(s.index, scenarios().length - 1));
+      if (array && path.length === 3 && path[0] === "scenarios") {
+        s.scenario = scenarios().length ? "" : undefined;
+        s.index = scenarios().length ? -1 : 0;
+      }
     });
     const a = section();
     if (!parent && s.mode !== "Scenarios" && at(s.tree, a)?.length) a.push(0);
@@ -928,6 +908,7 @@ export async function build({
     mutate(() => {
       a.splice(i + step, 0, a.splice(i, 1)[0]);
       s.path[s.path.length - 1] += step;
+      if (s.path.length === 3 && s.path[0] === "scenarios") s.index = s.path[2];
     });
     redraw();
   }
@@ -977,7 +958,10 @@ export async function build({
     const { scenarios: names, axes, workload = {} } = await query("model", { ...model, describe: true });
     const scenario = node("select", "");
     scenario.setAttribute("aria-label", "Run scenario");
-    names.forEach((v, i) => scenario.add(new Option(v, v, false, i === s.index)));
+    const activeName = selected(s);
+    if (!names.includes(activeName) && (names.length > 1 || activeName != null || s.index < 0))
+      scenario.add(new Option("Select a scenario…", "", false, true));
+    names.forEach((v) => scenario.add(new Option(v, v, false, v === activeName)));
     const name = node("input", "");
     name.maxLength = 80;
     const axisInputs = axes.map((a) => {
@@ -986,7 +970,8 @@ export async function build({
       f.dataset.axis = a.name;
       f.min = a.min;
       f.max = a.max;
-      f.value = s.axes[a.name] ?? a.min;
+      f.dataset.identity = a.actor_id;
+      f.value = s.axes.get(a.actor_id) ?? a.min;
       f.setAttribute("aria-label", a.name + " replicas");
       return f;
     });
@@ -1004,13 +989,8 @@ export async function build({
     const timeLabel = (t) => (t < 1000 ? n(t) + " ms" : n(t / 1000) + " s");
     const preview = node("div", "", "traffic-preview");
     preview.setAttribute("role", "status");
-    const preferences = new Map();
-    const detail = node("input", "");
-    detail.type = "checkbox";
-    detail.id = "individual";
     const params = () => ({
       ...model,
-      details: detail.checked,
       name: name.value.trim(),
       scenario: scenario.value,
       replicas: axisInputs.map((el) => el.dataset.axis + "=" + el.value),
@@ -1025,7 +1005,11 @@ export async function build({
     field("Scenario", scenario);
     if (model.baseline_scene !== undefined)
       axesBox.append(
-        node("div", "Calibration uses the pinned deployment in baseline_scene.yaml.", "recording-note"),
+        node(
+          "div",
+          "Compare this deployment with baseline_scene.yaml under the same traffic.",
+          "recording-note",
+        ),
       );
     axisInputs.forEach((a) => {
       field(a.dataset.axis + " replicas (" + a.min + "–" + a.max + ")", a);
@@ -1037,31 +1021,14 @@ export async function build({
     go.className = "primary push";
     cancel.className = "push";
     cancel.hidden = true;
-    const tracing = node("label", " Record individual operations for tracing");
-    tracing.prepend(detail);
-    const recording = node("div", "", "recording-note");
-    recording.id = "recording-note";
-    detail.setAttribute("aria-describedby", recording.id);
-    axesBox.append(tracing, recording);
     function showTraffic() {
-      const { requests, streams, duration_ms, large, grouped } = traffic();
+      const { streams, duration_ms } = traffic();
       preview.hidden = streams == null;
-      const amount =
-        requests == null
-          ? "Variable request rate"
-          : n(requests) + (requests === 1 ? " incoming request" : " incoming requests");
-      const interval = duration_ms == null ? "" : " · " + timeLabel(duration_ms);
-      preview.replaceChildren(
-        node("b", amount),
-        node("span", n(streams) + (streams === 1 ? " stream" : " streams") + interval),
-      );
-      detail.disabled = tracing.hidden = Boolean(grouped);
-      detail.checked =
-        !grouped && (preferences.get(scenario.value) ?? (!large && run.meta.mode === "detailed"));
-      recording.hidden = detail.checked;
-      recording.textContent = grouped
-        ? "Grouped events retain one traceable example per failure group and exact frames."
-        : "Group failures by route and millisecond. Trace the first request in each group.";
+      if (!preview.hidden)
+        preview.replaceChildren(
+          node("b", n(streams) + (streams === 1 ? " stream" : " streams")),
+          node("span", timeLabel(duration_ms) + " of traffic"),
+        );
     }
     showTraffic();
     const progressBar = node("progress", "");
@@ -1082,6 +1049,7 @@ export async function build({
       validation = 0,
       debounce;
     const check = async () => {
+      if (!scenario.value) return status("Select a scenario.", true);
       const p = params(),
         version = ++validation;
       status("Checking the configuration…");
@@ -1101,11 +1069,6 @@ export async function build({
     };
     axesBox.oninput = (e) => {
       if (e.target === name) return;
-      if (e.target === detail) {
-        preferences.set(scenario.value, detail.checked);
-        recording.hidden = detail.checked;
-        return;
-      }
       if (e.target === scenario) {
         auto();
         showTraffic();
@@ -1133,6 +1096,7 @@ export async function build({
         }
       }
       if (op !== "run" || active) return;
+      if (!scenario.value) return status("Select a scenario.", true);
       if (!name.value.trim()) return status("Name this recording.", true);
       validation++;
       clearTimeout(debounce);
@@ -1173,8 +1137,9 @@ export async function build({
       try {
         const result = await query("model", { ...args, ticket });
         active = null;
-        if (s.mode === "Source") s.index = names.indexOf(args.scenario);
-        axisInputs.forEach((f) => (s.axes[f.dataset.axis] = f.value));
+        s.scenario = args.scenario;
+        s.index = s.tree?.scenarios.scenarios.findIndex((v) => v.name === args.scenario) ?? -1;
+        axisInputs.forEach((f) => s.axes.set(f.dataset.identity, f.value));
         closeBox();
         teardown();
         await finish(result.id);
@@ -1196,7 +1161,7 @@ export async function build({
   async function load(source, file) {
     const next = {
       ...base,
-      axes: {},
+      axes: new Map(),
       source,
       name: source ? pretty(source.replaceAll("-", " ")) : base.name,
       dirty: true,
@@ -1208,23 +1173,24 @@ export async function build({
       if (file) {
         if (file.size > 32 * 1024 ** 2) throw Error("Choose a model below 32 MiB.");
         const pack = JSON.parse(await file.text());
-        if (pack.format !== "rlab-studio-1" || !documents.every((k) => typeof pack.docs?.[k] === "string"))
+        if (pack.format !== format || !documents.every((k) => typeof pack.docs?.[k] === "string"))
           throw Error("Choose a Studio model export.");
         next.name = String(pack.name).slice(0, 60);
         next.docs = pack.docs;
+        next.scenario = pack.scenario;
         if ("baseline_scene" in pack) {
           if (typeof pack.baseline_scene !== "string" || new Blob([pack.baseline_scene]).size > 4 * 1024 ** 2)
             throw Error("The baseline scene must be YAML or JSON text up to 4 MiB.");
           next.baseline_scene = pack.baseline_scene;
         }
-        next.axes = Object.fromEntries(
+        next.axes = new Map(
           Object.entries(pack.axes || {}).filter(([, v]) => typeof v === "string" && /^\d+$/.test(v)),
         );
         next.source = "open";
       } else next.docs = source ? await query("example", { name: source }) : contents.docs;
       await readDocs(next);
       if (!source) {
-        next.axes = { ...base.axes };
+        next.axes = new Map(base.axes);
         next.baseline_scene = contents.baseline_scene;
         next.dirty = false;
         next.index = Math.max(
@@ -1295,11 +1261,15 @@ export async function build({
         return sourceView();
       case "pin":
       case "unpin":
-        mutate(() => {
-          s.baseline_scene = op === "pin" ? s.docs.scene : undefined;
-          s.tab = op === "pin" ? "baseline_scene" : "scene";
+        return lock(async () => {
+          const pin =
+            op === "pin" ? await query("pin", { docs: s.docs, axes: Object.fromEntries(s.axes) }) : null;
+          mutate(() => {
+            s.baseline_scene = pin?.scene;
+            s.tab = pin ? "baseline_scene" : "scene";
+          });
+          sourceView();
         });
-        return sourceView();
       case "actor":
         return insert(actors, k);
       case "map-route":
@@ -1357,10 +1327,11 @@ export async function build({
             "experiment.rlab.json",
             JSON.stringify(
               {
-                format: "rlab-studio-1",
+                format,
                 name: s.name,
                 docs: await asDocs(),
-                axes: s.axes,
+                axes: Object.fromEntries(s.axes),
+                scenario: selected(s),
                 baseline_scene: s.baseline_scene,
               },
               null,
@@ -1424,17 +1395,12 @@ export async function build({
     advanced = !!$("#properties details")?.open;
     try {
       mutate(() => {
-        const x = current(),
-          old = x.name;
+        const x = current();
         if (k === "@replicas") {
           if (!/^\d+$/.test(val)) throw Error("Enter a replica count.");
-          s.axes[x.name] = val;
+          s.axes.set(x.id, val);
         } else {
           change(s.tree, path, k, val);
-          if (k === "name" && path[1] === "actors" && Object.hasOwn(s.axes, old)) {
-            s.axes[val] = s.axes[old];
-            delete s.axes[old];
-          }
         }
       });
     } catch (e) {
@@ -1444,8 +1410,15 @@ export async function build({
     if (pressing) pendingVisual = visual;
     else visual();
     // Keep the focus chain and pending pointer-up intact during text edits.
-    if (f.tagName === "SELECT" || k === "idle_timeout_ms") panel();
-    else $("#properties h2").textContent = displayText(label(s.tree, path));
+    if (
+      f.tagName === "SELECT" ||
+      k === "idle_timeout_ms" ||
+      k === "$percentile" ||
+      (path.at(-1) === "latency_ms" && val === "")
+    ) {
+      panel();
+      if (k === "$percentile") $("#properties [data-field='" + val + "']")?.focus();
+    } else $("#properties h2").textContent = label(s.tree, path);
   });
   app.onpointerdown = (e) => {
     pressing = true;
@@ -1453,23 +1426,17 @@ export async function build({
     if (!svg || busy || e.button !== 0) return;
     const rect = svg.getBoundingClientRect(),
       item = svg.closest("button").dataset;
-    const total = ms(scenarios()[s.index].duration);
-    if (!total || total > 86400000) return;
-    const snap = Math.max(1, Math.round(total / 200));
-    const tick = (x) =>
-      Math.min(total, Math.max(0, Math.round((((x - rect.left) / rect.width) * total) / snap) * snap));
-    const origin = tick(e.clientX);
-    function range(x) {
-      const start = Math.min(tick(x), origin, total - 1);
-      return [start, Math.max(1, Math.abs(tick(x) - origin))];
-    }
+    const total = durationPs(scenarios()[s.index].duration);
+    if (!total || !rect.width) return;
+    const position = (x) => (x - rect.left) / rect.width;
+    const range = (x) => dragRange(total, position(e.clientX), position(x));
     svg.setPointerCapture(e.pointerId);
     svg.onpointermove = (event) => {
       if (Math.abs(event.clientX - e.clientX) < 4) return;
       const [start, w] = range(event.clientX);
-      svg.firstChild.setAttribute("x", (1000 * start) / total);
-      svg.firstChild.setAttribute("width", (1000 * w) / total);
-      feedback(n(start) + " – " + n(start + w) + " ms");
+      svg.firstChild.setAttribute("x", (1000 * Number(start)) / Number(total));
+      svg.firstChild.setAttribute("width", (1000 * Number(w)) / Number(total));
+      feedback(asMs(start) + " – " + asMs(start + w) + " ms");
     };
     svg.onpointercancel = () => visual();
     svg.onpointerup = (event) => {
@@ -1478,8 +1445,8 @@ export async function build({
       const p = [...sc(), item.k, +item.n];
       mutate(() => {
         const row = at(s.tree, p);
-        row[item.k === "events" ? "at" : "start"] = start + "ms";
-        row.duration = w + "ms";
+        row[item.k === "events" ? "at" : "start"] = asMs(start) + "ms";
+        row.duration = asMs(w) + "ms";
       });
       pick(p);
     };
@@ -1502,7 +1469,8 @@ export async function build({
       info = error.message;
     }
   }
-  if (s.source) info = "Resumed " + s.name + " · Select From " + run.name + " to restore the recording.";
+  if (run && s.source)
+    info = "Resumed " + s.name + " · Select From " + run.name + " to restore the recording.";
   if (source && s.mode !== "Source") {
     try {
       s.docs = await asDocs();
@@ -1517,7 +1485,7 @@ export async function build({
     s.path = [...actors, list().findIndex((a) => a.name === focus)];
   }
   if (s.mode !== "Source" && rule) {
-    const found = s.tree.invariants.invariants.findIndex((r) => "user." + r.name + " " + r.target === rule);
+    const found = s.tree.invariants.invariants.findIndex((r) => r.name === rule);
     if (found >= 0) {
       s.mode = "Invariants";
       s.path = [...rules, found];

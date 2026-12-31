@@ -1,4 +1,16 @@
 invariants:
-  - {name: discovery, target: edge.home, metric: success_rate, window: 1s, min: 99.9%}
-  - {name: quotes, target: edge.quote, metric: success_rate, window: 1s, min: 99.9%}
-  - {name: directions, target: courier_gateway.directions, metric: success_rate, window: 1s, min: 99.9%}
+- name: discovery
+  target: edge.home
+  metric: success_rate
+  window: 1s
+  min: 99.9%
+- name: quotes
+  target: edge.quote
+  metric: success_rate
+  window: 1s
+  min: 99.9%
+- name: directions
+  target: courier_gateway.directions
+  metric: success_rate
+  window: 1s
+  min: 99.9%

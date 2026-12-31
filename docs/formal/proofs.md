@@ -63,14 +63,14 @@ The wait before attempt `j + 1` is bounded by
 | Linear | `min(c, j × d)` |
 | Exponential | `min(c, 2^(j−1) × d)` |
 
-Full jitter allows integer waits from zero through this bound. A caller
+Full jitter allows integer picosecond waits from zero through this bound. A caller
 waiting for a logical call spends at most
 
 $$
 B(m) = ma + \sum_{j=1}^{m-1} b(j)
 $$
 
-milliseconds from the launch of the first attempt through the last
+time units from the launch of the first attempt through the last
 response or expiry, assuming immediate timeout handling. A receiver can
 still be using resources after this interval.
 
@@ -135,18 +135,18 @@ Only a transition clearing the first bit can notify the caller. No
 transition sets a cleared bit again. By induction over deliveries this
 allows at most one terminal answer and at most one physical retirement
 per identity. A retry gets a fresh identity. The same argument applies
-one level up, even if several dependencies finish on the same tick.
+one level up, even if several dependencies finish at the same instant.
 Eventual completion also requires a run that advances through drain.
 
 An attempt with deadline `D` can accept a success only at `t < D`.
 The expiry phase closes the answer before callbacks at `D`. The preceding
-argument rules out success on every later tick. The equality case matters
+argument rules out success at any later instant. The equality case matters
 even when the two events were scheduled in the opposite order.
 
 For a receiver retiring at `r` after a caller stops at `d`, the interval
 `[start, r)` partitions into `[start, d)` and `[d, r)`. Hence a drained
 run's total operation time is the sum of caller-observed lifetimes plus
-all detached milliseconds. Even if an earlier attempt overlaps its retry,
+all detached durations. Even if an earlier attempt overlaps its retry,
 the identity counts both occupations exactly once. Queued work counts
 toward this total before it acquires a worker.
 
@@ -162,7 +162,7 @@ By induction on answers, the count reaches zero exactly when all copies
 have succeeded. Each distinct prerequisite can therefore discharge its
 dependency once. Applying the same argument to the number of unsatisfied
 prerequisites gives a unique eligibility instant, the latest success.
-All initial steps share the first dispatch tick, so a prerequisite
+All initial steps share the first dispatch time, so a prerequisite
 answer cannot precede dispatch. Induction over the topological order
 covers forks, joins and shared prerequisites. Equal completion times
 and declaration order do not change this eligibility formula for given
@@ -177,6 +177,74 @@ successful reply by `wᵢ + Bᵢ`. A copy waiting in a pool or a remote
 worker queue is covered by its attempt timer, so the bound holds for
 all required copies. It excludes any wait before initial dispatch and
 any local processing that continues after the last reply.
+
+## Why must a join wait for these waves?
+
+Consider any nonempty subset of mandatory jobs on the same resource in
+the [fixed calibration](specification.md#inferring-a-schedule). Between
+the first start in this subset and the last finish, `b` permits must
+supply at least `sum(t)` permit-picoseconds. The interval therefore
+lasts at least `ceil(sum(t)/b)` picoseconds. At least one permit also
+serves `ceil(N/b)` or more jobs, each holding it for at least `min(t)`.
+Take the larger bound. The first job starts no earlier than `min(r)`.
+The last job leaves at least `min(q)` more work. These three intervals
+are disjoint even if some jobs share prerequisites or successors.
+All minima and sums use the same subset.
+
+Induct forward over joins. Each prerequisite has a valid earliest
+dispatch by induction. The bound on their last reply therefore
+lower-bounds the next dispatch. Reverse induction on successors gives
+a valid remaining time after each reply. Both arguments start with
+an empty join. Combining the two bounds over all calls covers each
+mandatory path and contention between paths.
+
+Each tested prefix is a subset, so their maximum is valid. Jobs with
+equal timing triples stay adjacent under all three orders. Splitting
+copies into identical declarations with the same dependencies changes
+only prefixes inside such a block. Their minima stay fixed as copies
+accumulate, so the final prefix in the block dominates them. Sorting
+`n` steps and their `e` prerequisite edges across the joins costs
+`O((n + e) log(n + 1))` time and `O(n + e)` space. This tests necessary
+conditions for a successful join. Other subsets can impose tighter bounds.
+
+## Why do staggered siblings see opposite ranks?
+
+For draw u in [0, 2⁶⁴), flipping the high bit adds 2⁶³ modulo 2⁶⁴.
+The two values are half a rank space apart. Assign the first offset to
+the first variable copy and toggle after each variable copy. A group of
+n copies changes the next offset iff n is odd. By induction over groups,
+splitting one group into adjacent smaller groups preserves every offset.
+A fixed sibling takes no position. Newly variable siblings take positions
+after the original ones. An original position remains reserved when the
+corresponding operation becomes fixed or a branch is skipped. Hence those
+changes cannot shift other original positions.
+
+Induct down a corresponding path. The root receives the same rank.
+An existing variable site applies the same offset to the same inherited
+rank. If a fixed response in the original varies in the candidate,
+both deployments pass the same unmodified inherited rank to descendants.
+Retries restart from their own path and attempt keys. Thus any corresponding
+unchanged descendant retains its original draw. Changed dispatch times
+and contention can still affect its wait. This argument assumes a frozen
+staggered model on the original and the same call graph.
+
+The same inherited rank selects the wait and join bin. Let its cost be
+C and its rank interval be [a,b). The response curve Q is nondecreasing.
+The ordinary pairing has minimum Q(a). The shifted pairing has minimum
+Q(a XOR 2⁶³) unless the interval includes the wrap at 2⁶³, where it has
+minimum Q(0). Testing C against these minima suffices to rule out negative
+slack for the two pairings. A bin ending at the wrap excludes that point.
+At fixed admission and fixed cost, a pointwise increase from a constant
+response cannot advance the scheduled launch. Multiplication by a
+nonnegative dispatch fraction and rounding down preserve order.
+
+For two linear responses between 1 and 8 ms, aligned draws have a maximum
+with median 4.5 ms. The larger of two opposite uniform ranks is uniform
+over the upper half, so its median response is 6.25 ms. Adding 9 ms of
+sequential processing and a common 3.9 ms slowdown puts the two medians
+on opposite sides of 19 ms. The [paired test](../../tests/paired.rs)
+checks the resulting violation across split declarations and counted
+copies. The finite sample median can differ from the population median.
 
 ## What does a feasible calibration establish?
 
@@ -203,17 +271,18 @@ must evaluate the resulting baseline again.
 
 Even an exact fit leaves a choice of schedule. Suppose a parent
 responds in 100 ms and its only dependency takes 80 ms. Assume no
-other waits. The parent can dispatch immediately while doing 100 ms of
-local work. It can also spend 20 ms on local work before dispatch and
-wait for the reply. Both schedules yield the same baseline.
+other waits. The parent can dispatch immediately while a 100 ms
+processing timer runs. It can also spend 20 ms processing before
+dispatch and wait for the reply. Both schedules yield the same baseline.
 
 Hold the schedule fixed and increase the dependency to 100 ms.
-For an initial delay `d` and local duration `L`, a successful response
+For an initial delay `d` and processing timer `L`, a successful response
 would take `max(L,d + 100)` ms. The caller expires at 110 ms. For the
-following schedules the deadline decision follows without relying on
-any simulator output.
+following hypothetical schedules the timeout decision follows from
+this expression alone. The 9 ms row illustrates the threshold between
+the fitted hypotheses.
 
-| Delay before dispatch | Local duration | Baseline | Earliest complete reply after slowdown | Caller outcome |
+| Delay before dispatch | Processing timer | Baseline | Earliest complete reply after slowdown | Caller outcome |
 | ---: | ---: | ---: | ---: | --- |
 | 0 ms | 100 ms | 100 ms | 100 ms | Success |
 | 9 ms | 100 ms | 100 ms | 109 ms | Success |
@@ -227,28 +296,28 @@ the original schedule. A measurement of the interval from worker admission to
 dispatch would distinguish the four cases. The fraction of these
 schedules that time out has no interpretation as an incident probability.
 
-## Can sampling shift an exact histogram boundary?
+## Can sampling shift a supplied percentile boundary?
 
 Suppose half the recorded parent durations are 10 ms and half are
 50 ms. Its dependency always takes 5 ms, with no other wait. In the
-sequential schedule the correct local durations are 5 ms and 45 ms,
-selected by the same rank boundary as the parent. A particular seed
+sequential schedule the correct processing timers are 5 ms and 45 ms,
+selected by the same rank boundary as the parent. A particular repetition
 can produce 510 low draws out of 1,000. Replacing the rank boundary
 of 50% with the sample fraction of 51% would give those durations a
-different distribution under the next seed.
+different distribution in another run.
 
 The [fitted schedule](specification.md#inferring-a-schedule) stores one
 constant dependency estimate of 5 ms in this case. Each new draw
-selects the parent duration directly from its supplied histogram.
+selects the parent duration directly from its supplied percentiles.
 Subtracting the estimated 5 ms and then waiting for the actual 5 ms
 reconstructs that draw exactly, regardless of the fraction of low
 draws in the calibration sample. The argument relies on the constant
 cost. With variable estimates, the empirical breakpoints themselves
-can depend on the calibration seed.
+can depend on the internal draws used during fitting.
 
 ## What can a few percentiles tell us about a deadline?
 
-Let `M = 1,000,000` and `Q(k)` be nondecreasing for `1 ≤ k ≤ M`.
+Let `M = 10¹²` and `Q(k)` be nondecreasing for `1 ≤ k ≤ M`.
 A supplied knot `Q(a) < D` implies at least `a` ranks finish strictly
 before deadline `D`. A supplied knot `Q(b) ≥ D` implies that every rank
 from `b` onward reaches expiry. Taking the largest such `a` (or zero)
@@ -281,7 +350,7 @@ For four independent simultaneous calls with late probability `p`, the
 probability of at least one late reply is `1 − (1 − p)⁴`, by multiplying
 the four on-time probabilities and taking the complement. At `p = 0.008`
 this is about 3.16%. With perfectly correlated responses it would be
-0.8%. The formula predicts the parent tail only if local work and other
+0.8%. The formula predicts the parent tail only if processing and other
 delays stay within the bound and all four replies are required.
 
 ## Can an idle pool exhaust a database?
@@ -303,7 +372,9 @@ limit are distinct operations.
 For a client pool at a stable boundary write `L` for busy sessions and
 `I` for idle sessions. Their total is at most the pool size `C`. Reuse
 and return move one session between the sets, keeping their sum fixed.
-An ordinary open requires a free permit and no idle session. A warm open
+A normal open needs a free permit and room under the bound on total
+sessions. A least-outstanding client can open to a different endpoint
+while it still owns an idle connection elsewhere. A warm open
 requires `|L| + |I| < m ≤ C`. A failed open adds nothing, and retirement
 only lowers the total. These cases prove the upper bound by induction,
 including sessions retained during cancellation. The minimum `m` is a
@@ -311,36 +382,36 @@ target. A refusal or a retirement after the refill phase can leave fewer
 than `m` sessions.
 
 The idle and lifetime tests cover different intervals. A return resets
-the idle clock. It never changes the opening tick. Therefore no sequence
+the idle clock. It never changes the opening time. Therefore no sequence
 of reuses can make an over-age session eligible again after its lease
 ends. In particular a connection returning exactly on its lifetime limit
 must retire even if its idle age is zero.
 
 ## Which lists can be reordered without changing a run?
 
-Fix a valid model, its seed and the selected replica counts. Suppose we
-move the declaration of `data` before `api` in the scene. The
-[compilation rules](specification.md#from-declarations-to-a-compiled-scene)
-give `api` the same ID in both files. Its rank depends only on the set
-of service names. The database ID depends on the number of services
-and the rank of `data` among database names. Neither changes.
+An actor, a local route within it, a call site within a journey and a
+stream within a scenario each have a unique ID in that scope. Compilation
+sorts by those IDs, resolves display names and aliases to slots, and
+resolves prerequisites by local ID. A consistent rename and any permutation
+of these declarations leave the slots, transition operands and draw keys
+unchanged. Input text, report labels and recording fingerprints can change.
 
-The same argument applies to the ranks of local operations, connection
-targets, scenarios and numeric percentile thresholds. Duplicate names
-or ranks are rejected, so no tie depends on the input order. Each
-journey writes its calls into the unique slot for its resolved entry.
-References by alias lead to that same slot. Thus a permutation of these
-declarations preserves the compiled inputs to every step of the
-[replay argument](#why-should-replay-agree).
-
-This claim concerns simulation results. A recording preserves the
-original input text, so its fingerprint can change. Also, swapping
-two calls in a journey changes their step numbers. The proof does
-not apply to that change or to a permutation of workload streams.
+Adding a disconnected actor can shift slots. Map each old slot to the new
+slot of the same stable identity. Relative order among original actors is
+preserved, and each original draw uses the same logical address. Induct
+over transitions restricted to those actors. This argument assumes the
+new actor owns no resource shared with the old model and the experiment
+still fits the execution limits. A warm client of a shared database is
+connected even without workload. Splitting a constant event interval
+leaves one compiled interval and thus the same wakes at exactly the same
+times. The argument applies independently to each shared traffic pattern.
+Consequently matching objective windows cannot acquire a new failure
+solely because an equivalent description was used.
 
 ## Why should replay agree?
 
-Fix the compiled world, scenario, engine semantics, timing fit and seed.
+Fix the compiled world, scenario, engine semantics, timing fit and traffic pattern
+including its repetition and any targeted gap.
 Include the
 pending event order and all deterministic random state in the world.
 Equal states therefore select equal events, resolve ties identically,
@@ -356,7 +427,7 @@ strictly shorter remaining dependency paths. Each edge has bounded
 multiplicity and each logical call has bounded retries. Induction from
 the leaves gives a finite bound on the number of attempts per root. Each
 attempt has finitely many timer, queue and completion transitions, and
-each handoff consumes one queued entry. With finite arrivals per tick,
+each handoff consumes one queued entry. With finite arrivals at each time,
 even zero-duration work therefore reaches a stable frame in the model.
 Finite can still mean too large for a particular host.
 
@@ -382,13 +453,14 @@ is six service invocations and ten database operations per root. At
 
 Choose a population, such as requests admitted to one queue. For request
 `i` use the half-open lifetime `[aᵢ, dᵢ)`, where `aᵢ` is its admission
-tick and `dᵢ` its departure tick. A request still present at horizon
-`H` contributes only through `H`. Count `N(t)` after all transitions
-at tick `t`. Counting occupied request-milliseconds by column and then by
-row in the same request-by-time grid gives
+time and `dᵢ` its departure time. A request still present at horizon
+`H` contributes only through `H`. Partition the interval at event
+times `0 = t₀ < … < tₘ = H`. Count `N(t)` after settlement at `t`.
+Each rectangle of height one and width `tⱼ₊₁ − tⱼ` belongs to one
+live request. Summing by interval and then by request gives
 
 $$
-\sum_{t=0}^{H-1} N(t)
+\sum_{j=0}^{m-1} N(t_j)(t_{j+1} - t_j)
 = \sum_{i : a_i < H} \left(\min(d_i,H) - a_i\right).
 $$
 
@@ -400,19 +472,19 @@ holds even during a burst. It needs no assumption of steady traffic.
 
 ## Can a retry elsewhere shift a request's latency draw?
 
-Fix the seed, stream and request ordinal. Their [external request key](specification.md#deterministic-draws)
+Fix the repetition, stream and request ordinal. Their [external request key](specification.md#deterministic-draws)
 is a pure function of those three values. Suppose corresponding parents
 have the same key. At the same step, selected copy and attempt number,
 the inputs to the child-key function agree, so its outputs agree.
 Induction on path length gives equal keys and hence equal draws for
-network delays and directly specified local work at corresponding attempts.
+network delay and retry jitter at corresponding attempts.
 For a calibrated route, also fix the timing hypothesis and the branch
-positions it uses to derive a child's draw. Corresponding parent draws
+identities it uses to derive a child's draw. Corresponding parent draws
 then produce corresponding child draws by the same induction.
 The workload rate uses a separate
 function of stream and window, so an extra attempt cannot shift the next
 external request's ordinal. This argument covers matching logical paths
-only. A different route order can change the keys. A different admission
+only. Changing a call identity can change its key. A different admission
 time can change which event applies to the same draw.
 
 ## Which deployments did we actually test?
@@ -428,12 +500,21 @@ are exactly `k` distinct ranks in range. This proves cardinality without
 assuming a statistically representative sample.
 
 For the [session sums](specification.md#session-capacity-before-execution),
-all client coefficients are nonnegative. Increasing a client count cannot
-reduce the sum of pool ceilings. Reducing the database count cannot
-increase aggregate capacity. The largest possible configured excess
-`B − C` is therefore attained with all free client counts at their maxima
-and the database count at its minimum. This argument applies equally to
-`A − C`. Actual failures need not be monotone. A routing cursor, a pinned
+let `pᵢ` be either the full pool size or the warm minimum, with zero
+for clients without a pool to database `d`. The excess equals
+
+$$
+\sum_{i \ne d} n_i p_i + n_d (p_d - L).
+$$
+
+Every coefficient outside the database
+term is nonnegative, so each such client can be set to its maximum.
+The database term is largest at the upper endpoint if `p_d > L`, and
+at the lower endpoint if `p_d ≤ L`. At equality both endpoints work.
+This calculation keeps a database's own pool and server count on one
+axis. When `a_d ≤ L < b_d`, the maximum of `A − C` can occur at a
+different endpoint from the maximum of `B − C`. Check both separately.
+Actual failures need not be monotone. A routing cursor, a pinned
 session or a changed queue can shift which replica sees the next open.
 
 ## Why preserve call sites when drawing a graph?
@@ -460,7 +541,7 @@ would fail this property. If the first interval has 100 one-millisecond
 responses and the second has one 500 ms response, the combined p99 is
 the 100th order statistic, still 1 ms.
 
-Sums and tick counts add. Extrema take the minimum or maximum and equal
+Time integrals and interval durations add. Extrema take the minimum or maximum and equal
 peaks retain the earlier timestamp. The last value comes from `B`.
 A full episode can cross the boundary exactly when the last sample of `A`
 and the first sample of `B` are both full. Count both intervals' episodes
@@ -472,22 +553,28 @@ its intermediate samples follows from these statistics.
 ## Why can a resumed inspection match a direct replay?
 
 Fix an accepted deployment, input scenario, frozen timing fit, selected
-seed, rules and engine semantics.
-Let `S(c)` be the state after processing all ticks strictly before `c`.
+traffic pattern and repetition, rules and engine semantics.
+Let `S(c)` be the state after processing all events strictly before `c`.
 Suppose the checkpoint codec and loader preserve that state, including the
 order of tied timers, identities and all accumulated reporting data.
 Suppose also that observing the simulation cannot change its transitions.
-At the first resumed tick the states agree by the checkpoint hypothesis.
+The first resumed pre-state agrees by the checkpoint hypothesis.
 The [determinism argument](#why-should-replay-agree) gives equal actions,
-outputs and next states. Induction through tick `t` gives equal states
+outputs and next states. Induction through time `t` gives equal states
 after `t`. The ordered sample of failures at `t` agrees as well because
-both executions process that tick, even when `c = t`. Projecting the
+both executions settle that instant, even when `c = t`. Projecting the
 live operations, resource owners, counters and eligible objective windows
 then produces equal reports.
 
+In a partial run, both paths obtain the exclusion set from the selected
+study evidence. It is constant across frames. Restricting the route keys
+to the complement of a fixed set commutes with joining adjacent buckets
+because buckets combine separately for each key. Consequently both paths
+omit an excluded route and retain a simulated route with zero starts.
+
 This proof makes the codec and observation assumptions explicit. Merely
 reconstructing resource counts cannot establish them. Consider two
-workers with identical queues and one expiry due on the next tick.
+workers with identical queues and one pending expiry.
 Omitting the expiry from one state changes who acquires the worker.
 [The CLI checks](../../tests/recordings.rs) compare reports across paths
 to catch such omissions within their tested scenarios.
@@ -502,63 +589,108 @@ root has launched and no operation in its tree remains live, the trace
 is complete. A caller outcome alone cannot establish that condition
 because a detached receiver may still be running.
 
+## Why can a shared worker limit change only one deployment?
+
+For a deployment with normal capacity `c`, a worker limit `k` on
+`[a,b)` gives capacity `k` inside the interval and `c` outside it, in the
+absence of other limits. Joining adjacent intervals with the same `k`
+preserves this function, including at the join. With `k = c`, neither
+boundary changes capacity. No additional worker grant can become due
+solely because either boundary was processed.
+
+For a second deployment with normal capacity `d ≠ k`, skipping the
+same limit would change the function. Therefore the two event calendars
+can legitimately differ under an identical disturbance. The
+[recording comparison](../architecture/recording.md#matching-saved-runs)
+reconstructs the merged intervals from scheduled and skipped limits
+together. The [paired test](../../tests/comparison.rs) also checks that
+extending the shared limit on only one side prevents a match.
+
 ## Can an idle replica be omitted from sustained-pressure checks?
 
-Worker capacity is positive. At the end of settlement, a worker waiter
-requires every usable worker to be occupied. A caller waiting for an
-outbound pool still owns a worker on the source replica. Cancellation
-of a parent removes its waiting outbound calls before settlement ends.
-Consequently a replica with zero occupied workers has neither type of
-waiting request. Its sustained worker and queue counters must reset to
-zero. Visiting the first idle frame performs this reset. Subsequent
-idle frames leave all three kinds of counters zero until admission
-marks the replica for sampling again. This optimization does not apply
-to open sessions, which can remain idle for many frames.
+Let `P(t)` be the threshold predicate on a resource after all transitions
+at `t`. Its truth value can change only when its usage or effective
+capacity changes. Each such transition marks the resource for evaluation.
+A change from false to true starts a pending alarm at `t + D`. A change
+back before the alarm removes it. If no such change occurs the scheduler
+must visit the alarm time, even in a quiet interval. It fires before any
+release due at that time. The completed alarm cannot fire again until a
+transition to false and back to true. This proves one firing per maximal
+qualifying interval of length at least `D` within the simulated horizon.
+
+If a checkpoint or gauge boundary splits a constant interval, the two
+integrals add to the same value. Neither part mutates the predicate,
+deadline, queue order or pool refill time. Thus observations alone
+cannot introduce or remove a pressure finding. The
+[executor checks](../../src/world/execution_tests.rs) exercise an exact
+one-second release, a one-picosecond perturbation on either side and a
+checkpoint inside a dormant interval.
+
+## Why count outstanding requests at dispatch?
+
+For one client replica, protocol and destination address let `D` count
+dispatched attempts and `F` count those whose caller has received a result
+or stopped waiting. Initially both are zero. Dispatch increments `D` and
+the local outstanding counter together. Only the first transition ending a
+dispatched caller's wait increments `F`. The two-bit argument above rules
+out another decrement by the eventual retirement of detached work. Thus
+the local counter equals `D − F` and stays nonnegative. It excludes both
+idle sessions and requests still waiting for a lease.
+
+With three continuously eligible addresses, room for every dispatch and no
+replies yet, selecting a minimum ensures the largest and smallest counts
+differ by at most one. A minimum increment cannot increase that difference
+past one. The sum after fifteen dispatches is fifteen, forcing five on
+each address. The proof does not require the servers to have received
+the messages. It applies to each client separately and does not imply
+balanced server queues across multiple clients.
+
+## What does a worker envelope establish?
+
+Suppose a single worker pool starts free, has `W` workers and holds each
+admission for at most `h > 0`. It receives only the arrivals counted by
+the envelope. If at most `W` arrivals fall in every interval `(t−h,t]`,
+then none of those arrivals needs to wait. By induction assume earlier
+arrivals started immediately. At time `t`, every arrival through `t−h`
+has already released its worker. Remaining earlier arrivals number at
+most `W−1`, since the window includes the current arrival. A worker
+is free. Between arrivals the window count can only fall. Checking the
+bound at arrivals suffices. The premises exclude competing internal
+traffic or a later reduction in worker capacity. A certificate applies
+to the tested traffic pattern. An observed peak does not bound other
+possible bursts.
 
 ## Exact fanout summaries
 
-Fix a compiled [eligible scenario](../architecture/execution-fidelity.md#when-the-summary-path-applies).
-For `n` leaves, the reference executor counts `n+1` replicas, `n` pools,
-one stream and no events. Its frame weight is therefore `2(n+1)`, the
-same as two units per calendar in the fanout executor. Both apply the
-same [limit](specification.md#world-and-clock) before each tick.
+Fix a compiled [eligible scenario](specification.md#exact-summary-execution)
+with `w−1` leaves. At arrival `t`, the maximum of all predicted root
+release times seen so far is at least the new root's own release time.
+Expiring an entry only at that running maximum can retain too many roots,
+never too few. The strict headroom check against this upper bound
+therefore protects every worker and pool capacity, since each root owns
+at most one operation at each route. If a duration can reach an expiry,
+a dispatch would be delayed or capacity might bind, restart the general
+executor. A direct simulation can still succeed in such a case.
 
-Let R be the ceiling of the fixed rate divided by 1,000. At most R
-requests arrive in a tick. Each positive duration is at most D, so after
-releases each route can hold at most RD operations including new arrivals.
-The planner checks worker headroom, the total live bound and each later
-pool's capacity using these bounds. There are no late events, deadlines
-that can fire, retries or competing clients that could alter a completion.
-The transient bound `RD(n+1) + 1` must stay below 500,000 so the
-[cleanup argument](#reclaiming-a-stale-timer) still applies.
+Induct on ordered arrivals. Initially no operation is live. Subtract
+all releases through the next arrival. The general executor also
+completes that work before admitting the arrival. Uncontended workers
+and leases permit every leaf to start immediately, using the same
+logical draws for each call and attempt. All leaves have positive
+duration and the root waits for all of them. The instantaneous peak
+can therefore increase by exactly `w` on this admission. Each leaf
+releases at its sampled completion. The root releases at the maximum
+of its own timer and all leaf completions. These are precisely the
+release counts entered by the summary. The induction preserves all
+future counts and their timestamps.
 
-Induct on tick boundaries. Initially both executions have empty calendars.
-If their live sets agree by route and release time, subtracting today's
-releases gives the same free slots before arrivals. Each admission takes
-one first-pool lease and every subsequent leaf succeeds. A rejected
-parent fails on its first call and starts no more children. Consequently
-the successful parents form the same prefix of the arrivals. Per-parent
-draws give identical releases, including the last child each parent waits
-for. Positive durations at most D cannot alias the current slot in a
-ring of D+1 cells. This reestablishes the induction hypothesis.
-
-Each admitted root starts `n+1` operations and each rejection starts
-two. The reference count increases one at a time without decreasing,
-so the first batch whose cumulative count reaches or exceeds 10 billion
-contains start 10 billion. Reporting that start and the batch tick
-gives the same error even if the batch would overshoot the limit.
-
-All new roots exist before launches begin. The greatest live count
-occurs after the last successful launch or during the first rejection,
-when all rejected roots still exist and one failed attempt has been
-allocated. Each subsequent rejection removes one root. This gives
-the [transient peak formula](specification.md#exact-summary-execution).
-Only an acquisition can enter saturation. With no same-tick releases
-among admissions, positive admission and equality with capacity count
-exactly that transition. Summing releases and histogram bins proves the
-reported counts and successful order statistics. Each duration d covers
-d settled frames, proving the lifetime check. The argument concerns
-summaries. No frame or trace can be recovered from those counts alone.
+Summing the same durations gives identical lifetime. The occupancy
+identity supplies the second integral. When all durations equal a fixed
+`H`, replacing `w` equal releases with one of weight `w` preserves the
+same counts, peak and per-route percentiles. The strict headroom test
+also excludes any runtime saturation or timeout finding. Static checks
+still apply. These arguments concern summary reports only. A complete
+trace requires execution of the individual operations.
 
 ## Reclaiming a stale timer
 
@@ -569,10 +701,11 @@ preserves the relative order of callbacks that can still change state.
 Wakes without a request ID remain in the queue. The scheduler charges
 the records inspected, independently of the size of the remaining queue.
 
-For eligible fanout each live operation has at most a work event and a
-deadline. Even allowing one extra launch per operation, fewer than
-1.5 million live records can remain at a scan against the two-million
-pending limit. Thus at least a quarter of scanned records are stale at
+For eligible fanout the summary restricts the overlap bound times
+the number of routes to less than one eighth of the pending limit.
+A live operation can require a work event and an expiry. Allowing
+one extra immediate launch or delivery per operation still accounts
+for fewer than three eighths of the pending limit. Thus at least a quarter of scanned records are stale at
 reclamation under pressure. A completed child can leave one stale deadline.
 Charging four records per start covers those scans. This gives a
 40 billion record ceiling for 10 billion starts. The general scheduler

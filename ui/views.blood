@@ -27,7 +27,7 @@ pub struct Violation {
     name: str
     evidence: str
     occurrences: u64
-    first_ms: Option<u64>
+    first_ps: Option<u64>
 }
 
 @derive(std.Json)
@@ -36,6 +36,7 @@ pub struct Findings {
     failed_requests: u64
     violations: Vec<Violation>
     insufficient: Vec<str>
+    omissions: str
     inapplicable: Vec<str>
     routes: Vec<Item>
     events: Vec<Event>
@@ -46,10 +47,11 @@ pub struct Findings {
 pub fn findings(f: Findings) -> str {
     let title = "${num(f.failed_requests)} of ${num(f.requests)} requests failed"
     let intro = if f.insufficient.is_empty() { "External replies across the full run. Each downstream attempt is counted separately below." } else { "Insufficient evidence for some checks. Inspect the missing observations below." }
-    let h = "<article class='failures'><h1>$title</h1><p>$intro</p><details><summary>Failed checks · ${num(f.violations.len())}</summary>"
+    if !f.omissions.is_empty() { intro = "${f.omissions}. Counts include simulated routes only." }
+    let h = "<article class='failures'><h1>$title</h1><p>${esc(intro)}</p><details><summary>Failed checks · ${num(f.violations.len())}</summary>"
     for v in f.violations {
         let count = if v.occurrences == 1 { "1 occurrence" } else { "${num(v.occurrences)} occurrences" }
-        let time = if v.first_ms is .Some(t) { "${num(t)} ms" } else { "Configuration" }
+        let time = if v.first_ps is .Some(t) { "${show_ms(t)} ms" } else { "Configuration" }
         let id = v.name.clone()
         h.push(row(Item {id, label: v.name.replace("_"," "), note: "${v.evidence}\n$count · ${v.name}", value: time, bad: true}, "finding"))
     }
@@ -68,7 +70,7 @@ pub fn findings(f: Findings) -> str {
     h.push("</div>")
     for e in f.events {
         let root = if e.root is .Some(request) { "$request" } else { "" }
-        h.push(row(Item {id: "${e.tick_ms}:${e.target}:$root", label: e.target, note: if root.is_empty() { "${e.kind} × ${num(e.count)}" } else { "${e.kind} · Request #$root" }, value: "${num(e.tick_ms)} ms", bad: false}, "event"))
+        h.push(row(Item {id: "${at_ms(e.tick_ps)}:${e.target}:$root", label: e.target, note: if root.is_empty() { "${e.kind} × ${num(e.count)}" } else { "${e.kind} · Request #$root" }, value: "${show_ms(e.tick_ps)} ms", bad: false}, "event"))
     }
     if f.events.is_empty() { h.push(empty("No events recorded for this selection.")) }
     h.push("</section></article>")
@@ -78,40 +80,40 @@ pub fn findings(f: Findings) -> str {
 @derive(std.Json)
 pub struct Stream {
     route: str
+    label: str
     min_rps: u64
     max_rps: u64
-    start_ms: u64
-    end_ms: u64
-    deadline_ms: Option<u64>
+    start_ps: u64
+    end_ps: u64
+    timeout_ps: Option<u64>
 }
 
 @derive(std.Json)
 pub struct Scenario {
     name: str
-    duration: u64
-    seed: str
+    duration_ps: u64
     streams: Vec<Stream>
     calls: Vec<Item>
     route: str
 }
 
 pub fn scenario(s: Scenario) -> str {
-    let h = "<article class='scenario'><h1>${esc(s.name)}</h1><p>${num(s.duration)} ms of load · Seed ${esc(s.seed)} · Overlapping streams add traffic.</p>"
+    let h = "<article class='scenario'><h1>${esc(s.name)}</h1><p>${show_ms(s.duration_ps)} ms of load · Overlapping streams add traffic.</p>"
     h.push("<div class='row journey-name'><h2>${esc(s.route)}</h2>")
     h.push(link(Link { action:"route", value:s.route.clone(), label:"Dependencies ↗", cls:"push" }))
     h.push(link(Link { action:"service", value:s.route.split(".")[0].clone(), label:"Service ↗", cls:"" }))
     h.push("</div>")
     if s.calls.is_empty() { h.push(empty("No calls from this route.")) }
-    else { h.push(section(Section {title:"Calls in declaration order",action:"journey",rows:s.calls.clone()})) }
+    else { h.push(section(Section {title:"Downstream calls",action:"journey",rows:s.calls.clone()})) }
     h.push("<section><h3>Offered traffic · ${num(s.streams.len())} streams</h3>")
-    h.push("<div class='scale'><span>Journey</span><div><span>0 ms</span><span>${num(s.duration/2)} ms</span><span>${num(s.duration)} ms</span></div><span>Rate</span></div>")
+    h.push("<div class='scale'><span>Journey</span><div><span>0 ms</span><span>${show_ms(s.duration_ps/2)} ms</span><span>${show_ms(s.duration_ps)} ms</span></div><span>Rate</span></div>")
     for w in s.streams {
-        let x = w.start_ms*1000/s.duration
-        let width = (w.end_ms-w.start_ms)*1000/s.duration
+        let x = (w.start_ps.to_f64()/s.duration_ps.to_f64()*1000.0).to_u64()
+        let width = ((w.end_ps-w.start_ps).to_f64()/s.duration_ps.to_f64()*1000.0).to_u64()
         let rate = if w.min_rps == w.max_rps { num(w.max_rps) } else { "${num(w.min_rps)}–${num(w.max_rps)}" }
-        let deadline = if w.deadline_ms is .Some(d) { "${num(d)} ms deadline" } else { "No caller deadline" }
+        let timeout = if w.timeout_ps is .Some(d) { "${show_ms(d)} ms timeout" } else { "No caller timeout" }
         let highlight = if s.route == w.route { " active" } else { "" }
-        h.push("<button class='item stream$highlight' data-do='journey' data-value='${esc(w.route)}'><span class='copy'><b>${esc(w.route)}</b><span>${num(w.start_ms)}–${num(w.end_ms)} ms · $deadline</span></span><svg viewBox='0 0 1000 16' preserveAspectRatio='none'><rect x='$x' width='$width' height='16'/></svg><span class='datum'>$rate req/s</span></button>")
+        h.push("<button class='item stream$highlight' data-do='journey' data-value='${esc(w.route)}'><span class='copy'><b>${esc(w.label)}</b><span>${show_ms(w.start_ps)}–${show_ms(w.end_ps)} ms · $timeout</span></span><svg viewBox='0 0 1000 16' preserveAspectRatio='none'><rect x='$x' width='$width' height='16'/></svg><span class='datum'>$rate req/s</span></button>")
     }
     if s.streams.is_empty() { h.push(empty("No matching traffic.")) }
     h.push("</section></article>")

@@ -14,6 +14,29 @@ pub fn num(n: u64) -> str {
     r
 }
 
+// Coordinates enter Blood as integer picoseconds. Navigation sends
+// decimal milliseconds to the host without grouping separators.
+priv fn millis(ps:u64, grouped:bool) -> str {
+    let n = ps / 1000000000
+    let whole = if grouped { num(n) } else { "$n" }
+    let fraction = ps % 1000000000
+    if fraction == 0 { return whole }
+    let digits = "${1000000000+fraction}"
+    let end = digits.len()
+    while digits.byte(end-1) == 48 { end -= 1 }
+    "$whole.${digits[1..end]}"
+}
+
+priv fn at_ms(ps:u64) -> str { millis(ps, false) }
+priv fn show_ms(ps:u64) -> str { millis(ps, true) }
+
+test "fractional times stay navigable and separate from event counts" {
+    assert show_ms(1234750000000) == "1,234.75"
+    assert at_ms(1234750000000) == "1234.75"
+    assert at_ms(1) == "0.000000001"
+    assert show_ms(0) == "0"
+}
+
 pub fn pair(k: str, v: str) -> str {
     "<div class='pair'><span>${esc(k)}</span><b>${esc(v)}</b></div>"
 }
@@ -58,7 +81,6 @@ priv fn view(which: u32, data: str) -> str fails { std.json.Bad } {
         18 => catalog_view(std.json.decode<Catalog>(data)?)
         19 => impact_view(std.json.decode<Impact>(data)?)
         20 => totals(std.json.decode<RunSummary>(data)?)
-        21 => losses(std.json.decode<Losses>(data)?)
         22 => spans(std.json.decode<Spans>(data)?)
         23 => system_view(std.json.decode<SystemView>(data)?)
         24 => strips(std.json.decode<Strips>(data)?)
@@ -72,6 +94,7 @@ priv fn view(which: u32, data: str) -> str fails { std.json.Bad } {
         32 => failure_window(std.json.decode<FailureWindow>(data)?)
         33 => request_summary(std.json.decode<RequestSummary>(data)?)
         34 => request_controls(std.json.decode<RequestControls>(data)?)
+        35 => paired_view(std.json.decode<PairedCheck>(data)?)
         _ => ""
     }
 }

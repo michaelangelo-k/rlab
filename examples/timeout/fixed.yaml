@@ -1,0 +1,23 @@
+actors:
+  - id: api
+    name: api
+    workers: 64
+    routes:
+      - id: submit
+        endpoint_name: submit
+        protocol: http1
+        latency_ms: {p0: 4, p100: 4}
+    connections:
+      - target: orders
+        protocol: http1
+        timeout_ms: 8
+        pool: {size: 64}
+  - id: orders
+    name: orders
+    workers: 64
+    routes:
+      - id: write
+        endpoint_name: write
+        protocol: http1
+        latency_ms: {p0: 4, p100: 4}
+        on_disconnect: continue

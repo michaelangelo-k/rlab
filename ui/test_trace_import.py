@@ -37,7 +37,7 @@ class TraceImportTest(unittest.TestCase):
         return subprocess.run(
             [
                 sys.executable,
-                Path(__file__).with_name("trace_import.py"),
+                Path(__file__).parent / "adapters/trace_import.py",
                 source,
                 self.output,
                 *args,

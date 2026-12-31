@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
@@ -16,8 +18,8 @@ class Row(TypedDict):
 
 
 class Series(TypedDict):
-    width: int
-    duration: int
+    width: float
+    duration: float
     rows: list[Row]
 
 
@@ -26,11 +28,16 @@ def _points(
 ) -> Iterator[Object]:
     # Release the decoded page before fetching the next one.
     queries = [
-        ("metrics.query", dict(metric="route.rps", status=status, **bounds))
-        for status in statuses
+        ("metrics.query", dict(metric="route.rps", status=status, **bounds)) for status in statuses
     ]
     for result in workspace.exchange(("recording.open", {"path": path}), *queries)[1:]:
         yield from result["data"]["points"]
+
+
+def bucket_count(duration: float, width: float) -> int:
+    # Use the decimal values returned by Rust. Rounding the binary float
+    # quotient up can invent a last bucket at an exact boundary.
+    return math.ceil(Decimal(str(duration)) / Decimal(str(width)))
 
 
 def series(workspace: Workspace, key: int) -> Series:
@@ -43,10 +50,10 @@ def series(workspace: Workspace, key: int) -> Series:
 
     # route.rps emits one point per matching route and status, even for
     # idle routes. Skip empty HTTP redirect series when no route can redirect.
-    http = sum(len(n["routes"]) for n in nodes if n["kind"] == "service")
+    http = sum(d["protocol"] == "http1" for n in nodes for d in n["declarations"])
     statuses = {"2xx": http}
-    actors = contents["resolved"].get("actors")
-    if actors is None or any(
+    actors = contents["resolved"]["actors"]
+    if any(
         route.get("response_class") == "3xx"
         for actor in actors
         for route in actor.get("routes", [])
@@ -57,28 +64,25 @@ def series(workspace: Workspace, key: int) -> Series:
     if any(r["failures"] for r in report.values()):
         statuses["failed"] = len(report)
     # Keep the native 180 samples plus a short drain at full resolution.
-    width = (
-        bucket
-        if duration <= 200 * bucket
-        else ((duration - 1) // (bucket * 180) + 1) * bucket
-    )
-    bins = (duration - 1) // width + 1
-    rows = {
-        n["id"]: Row(name=n["id"], calls=[0] * bins, failed=[0] * bins) for n in nodes
-    }
+    native = bucket_count(duration, bucket)
+    width = bucket if native <= 200 else round(math.ceil(native / 180) * bucket, 9)
+    bins = bucket_count(duration, width)
+    rows = {n["id"]: Row(name=n["id"], calls=[0] * bins, failed=[0] * bins) for n in nodes}
 
     # Stay below the API's 100,000-point limit and bound JSON decoding
     # across all statuses. Only the very last bucket may be short.
-    page_ms = (60_000 // sum(statuses.values())) * width
-    for start in range(0, duration, page_ms):
+    page_bins = max(1, 60_000 // sum(statuses.values()))
+    for start in range(0, bins, page_bins):
         bounds = {
-            "from_ms": start,
-            "to_ms": min(start + page_ms, duration),
+            "from_ms": round(start * width, 9),
+            **(
+                {"to_ms": round((start + page_bins) * width, 9)} if start + page_bins < bins else {}
+            ),
             "bucket_ms": width,
         }
         for point in _points(workspace, run["path"], statuses, bounds):
             row = rows[point["service"]]
-            i = point["start_ms"] // width
+            i = round(point["start_ms"] / width)
             row["calls"][i] += point["count"]
             if point["status"] == "failed":
                 row["failed"][i] += point["count"]
@@ -86,10 +90,6 @@ def series(workspace: Workspace, key: int) -> Series:
     for node in nodes:
         row = rows[node["id"]]
         for field, metric in (("calls", "completed"), ("failed", "failures")):
-            if sum(row[field]) != sum(
-                report[route][metric] for route in node["routes"]
-            ):
-                raise ValueError(
-                    f"Recorded {field} disagree with the report for {node['id']}."
-                )
+            if sum(row[field]) != sum(report[route][metric] for route in node["routes"]):
+                raise ValueError(f"Recorded {field} disagree with the report for {node['id']}.")
     return Series(width=width, duration=duration, rows=list(rows.values()))

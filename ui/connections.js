@@ -1,6 +1,7 @@
 // Preserve every client configuration. No conversion between configured
 // operation counts and sample traffic, even when both layers share actors.
 export const pairId = (a, b) => JSON.stringify([a, b]);
+export const poolId = (e) => JSON.stringify([e.source, e.target, e.protocol]);
 export const keyFor = (edge) => pairId(edge.source, edge.target);
 export function connections(edges) {
   const links = new Map();

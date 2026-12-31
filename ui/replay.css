@@ -370,25 +370,6 @@ button[data-do=intervals] {margin-top:20px;font-size:13px}
 #outcome .volume span:last-child {font:500 13px/1.35 var(--mono);letter-spacing:-.3px}
 #outcome .volume .failed {color:var(--red)}
 #clock {width:9ch}
-.blast {min-width:0}
-.loss-head {display:flex;gap:8px;align-items:center;font-size:13px}
-.loss-head strong {font-weight:560;font-size:17px}
-.loss-head button {padding:3px 8px}
-.blast p {font-size:13px;margin:6px 0 14px;max-width:none}
-.loss-grid {min-width:650px;font-variant-numeric:tabular-nums}
-.loss-row,.loss-labels {display:grid;width:100%;grid-template-columns:1.55fr 1.15fr .55fr 1.4fr .7fr;align-items:center;gap:12px;padding:8px 10px;text-align:right}
-.loss-row {border-radius:0;border:0;border-bottom:1px solid var(--line);font-size:13px;white-space:normal;overflow-wrap:anywhere}
-.loss-row b {font-weight:550}
-.loss-row small {display:block;color:var(--dim);font-size:11px;margin-top:3px}
-.loss-row strong {color:var(--red)}
-.loss-row:hover {background:#f5f5fc}
-.loss-labels {font-size:12px;position:sticky;top:0;background:#f7f7fa;color:var(--dim)}
-.loss-grid :is(span:first-child,span:nth-child(2)) {text-align:left}
-@media(max-width:720px) {
- .loss-grid {min-width:0}
- .loss-row,.loss-labels {grid-template-columns:1fr .5fr 1fr;gap:5px;padding-inline:4px;font-size:12px}
- .loss-grid :is(span:nth-child(2),span:last-child) {display:none}
-}
 @media(max-width:956px){
  .phone-volume {display:block;border:0;background:none;color:var(--ink);font-weight:550;font-size:13px;font-variant-numeric:tabular-nums;padding:0 0 3px}
  #headline:has(.phone-volume) .eyebrow {display:none}

@@ -1,157 +1,43 @@
-# How rlab compiles the service graph
+# Compilation and identity
 
-A receiving operation declares what protocol it accepts. A client
-declares how it calls that destination, including the pool and timeout.
-A journey describes which operations the client calls for a particular
-workload. Keeping those declarations separate allows several routes to
-share a connection pool while issuing different sequences of calls.
+Compile a [scene](../manual/scene.md), [scenarios](../manual/scenarios.md)
+and [invariants](../manual/invariants.md) into one model. The parser rejects
+ambiguous types, duplicates, unknown fields and invalid references. Labels
+resolve references. Stable IDs identify behavior. Array indices address
+the storage of this compilation only. Preserve the mapping to user labels
+for diagnostics, graphs, recordings and explanations.
 
-## A complete input
+The compiler sorts independently declared entities by stable ID, resolves
+prerequisites and drops unreachable steps from execution. Keep declarations
+for graph inspection. Adjacent equal effects are continuous. A disabled
+call cannot consume a draw or reserve a result. An idle client with a warm
+pool still owns real capacity. The executable dependency graph and the
+resource graph answer different questions.
 
-The API below must authenticate a request, read from a database, and
-then ask a second service to write an audit record. The API's connections
-describe only the available clients. The `after` clauses in the
-scenario establish the order of the three operations.
+One actor may serve HTTP and PostgreSQL on shared workers. A connection is
+identified by caller, destination and protocol. A request is identified by
+its incoming stream and ordinal, then call, copy and attempt through the
+tree.
+See the [compiler](../../src/input.rs) and [identity controls](../../src/world/identity_tests.rs).
 
-### scene.yaml
+## Addressing a draw
 
-```yaml
-actors:
-  - type: service
-    name: api
-    workers: 64
-    routes:
-      - endpoint_name: get
-        protocol: http1
-        local_work_ms: 1
-    connections:
-      - target: auth
-        protocol: http1
-        timeout_ms: 50
-        pool: {size: 32}
-      - target: data
-        protocol: postgres_simple
-        timeout_ms: 50
-        pool: {size: 32}
-      - target: audit
-        protocol: http1
-        timeout_ms: 50
-        pool: {size: 32}
-  - type: service
-    name: auth
-    workers: 32
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: audit
-    workers: 32
-    routes:
-      - {endpoint_name: write, protocol: http1, local_work_ms: 1}
-  - type: postgres
-    name: data
-    workers: 32
-    max_connections: 64
-    operations:
-      - {operation_name: read, protocol: postgres_simple, local_work_ms: 8}
-```
+RLab uses [indexed SplitMix64](../../src/world.rs) to compute draws
+from keys and counters. Distinct purposes use separate draws. A retry
+in one branch cannot consume a draw reserved for a sibling.
+[Salmon et al.](https://thesalmons.org/john/random123/papers/random123sc11.pdf)
+describe the general principle of counter-based generation.
 
-### scenarios.yaml
+A traffic pattern repetition supplies the internal index. A stream's stable
+identity and its request ordinal address a root. Even counters address
+arrivals and odd counters address changes of rate. Each selected copy and
+attempt extends its parent's key using the call ID. The
+[transition specification](../formal/specification.md#deterministic-draws)
+gives the formulas. The logical request identity used to compare results is
+separate. A draw value cannot serve as a unique identity.
 
-```yaml
-scenarios:
-  - name: outage
-    duration: 1s
-    workload:
-      - {journey: api.get, rps: 1000, deadline_ms: 250}
-    journeys:
-      - entry: api.get
-        calls:
-          - {target: auth.check, id: check}
-          - {target: data.read, id: read, after: [check]}
-          - {target: audit.write, after: [read]}
-    events:
-      - {at: 500ms, duration: 100ms, target: auth, unavailable_replicas: 1}
-```
-
-### invariants.yaml
-
-```yaml
-invariants:
-  - {name: availability, target: api.get, metric: failures, max: 0, window: 1s}
-```
-
-The caller references `data.read` in the scenario. The declaration
-`operation_name: read` defines that operation on `data`. The client
-policy comes from `api.connections` where `target` is `data`. Every
-route on an API replica shares this client. Each other API replica
-creates an independent copy of the pool.
-
-## Compile once for each selected deployment
-
-```mermaid
-sequenceDiagram
-    participant A as api::Study
-    participant S as input::scene
-    participant J as input::scenarios
-    participant I as invariant::Rules
-    A->>S: Decode resolved scene and assign actor and route IDs
-    S->>S: Check each client against its destination
-    alt Missing declaration or protocol mismatch
-        S-->>A: Input error with field context
-    else Valid scene
-        S-->>A: Typed actors and routes
-        A->>J: Resolve entries, steps, prerequisites and events
-        J->>J: Reject cycles in either graph
-        J-->>A: Compiled scenarios or input error
-        opt Valid scenarios
-            A->>I: Resolve objective targets and load base rules
-            I-->>A: Rules or input error
-        end
-    end
-```
-
-[Replica selection](../../src/experiment/grid.rs) locates ranges by
-actor name and list position. The application resolves each selected
-count before [input::parse](../../src/input.rs) builds a model. Each
-document may be YAML or JSON. The decoder rejects unknown or duplicate
-fields, and the loader rejects conflicting names and missing references.
-
-[The scene compiler](../../src/input/scene.rs) uses the `type` tag
-to distinguish service routes from database operations. A service
-route requires an `endpoint_name` and an operation requires an
-`operation_name`. Both require a protocol, including an entry route
-that receives only direct workload traffic. Changing the client's
-protocol for `data` to `http1` fails before any traffic runs, even
-if the scenario never calls that client.
-
-[The scenario compiler](../../src/input/scenarios.rs) resolves two graphs.
-The first connects routes. The second connects steps within one route.
-In this example, a call from `auth.check` back to `api.get` would create
-a cycle in the first graph. Making `check` depend on `read` would
-create a cycle in the second. Rejecting both prevents recursive calls
-and prerequisites that can never be satisfied.
-
-Actors receive indices in service name order followed by database name
-order. Within a replica the compiler orders operations by local name and
-clients by destination. The input order of streams and calls is retained
-because it distinguishes random draws. [Graph projection](../../src/presentation.rs)
-uses the compiled indices to emit qualified names and declaration types.
-The same graph drives both `rlab describe` and recorded inspections.
-
-## Check the result
-
-With the three files above in one directory, run the following commands.
-
-```sh
-rlab describe scene.yaml scenarios.yaml --journey api.get --format mermaid
-rlab run scene.yaml scenarios.yaml invariants.yaml --validate-only
-rlab run scene.yaml scenarios.yaml invariants.yaml --json
-```
-
-The client budgets total 150 ms, which fits the 250 ms deadline.
-The scenario temporarily removes the only authentication replica.
-The 100 requests arriving from tick 500 through tick 599 receive
-failures. Neither dependent call can launch for them. The 900 remaining
-requests each execute one read and one write. The
-[execution model](execution.md) explains why an error at the first
-step prevents both later attempts.
+Numeric tokens pass through [exact decimal parsing](../../src/input/decimals.rs)
+before replica substitution or RPC conversion. The YAML syntax check retains
+types and rejects duplicate keys. Revisiting the original tokens keeps a
+picosecond after three hours distinguishable from a timeout. The
+[transport controls](../../tests/rpc.rs) run this boundary in both encodings.

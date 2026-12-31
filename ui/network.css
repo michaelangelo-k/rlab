@@ -212,36 +212,3 @@ button.net-row:hover>svg,button.net-row:focus-visible>svg {fill:#e1e8fa}
 .net-map .net-fan .tag {pointer-events:bounding-box}
 .net-time b span {padding-left:12px;font-weight:400}
 @container(max-width:440px){.net-time b span{display:none}}
-
-/* A role identifies the service within a city. Keep both lines visible and
-   reserve the same row height in the virtualized activity list. */
-.net-city {font-size:12px;line-height:1.5;color:var(--muted);margin-bottom:2px}
-#net-panel.city-services .net-row b,
-#net-panel.city-services .net-row b span {
-  white-space:normal;overflow-wrap:anywhere;line-height:1.32;text-overflow:clip;
-}
-#net-panel.city-services .net-row b {
-  font:550 13px/1.35 -apple-system,BlinkMacSystemFont,Arial,sans-serif;
-}
-#net-panel.city-services .net-row b span {margin-top:2px}
-#net-panel.city-services .net-row b:has(i) {position:relative;padding-left:14px}
-#net-panel.city-services .net-row i {position:absolute;left:0;top:5px}
-#net-panel.city-services .net-row>span {font-size:11.5px}
-#net-panel.city-services .net-endpoints button {line-height:1.25}
-#net-panel.city-services .service-evidence select {font-family:inherit;font-size:13px}
-#rack.city-services {--service:clamp(155px,16cqw,208px)}
-.network #rack.city-services .signal {height:34px}
-#rack.city-services .signal b {
-  font:550 12px/1.26 -apple-system,BlinkMacSystemFont,Arial,sans-serif;
-}
-#rack.city-services .signal small {display:block;color:var(--muted);font-size:11px;font-weight:450}
-@container(max-width:640px) {
-  #rack.city-services {--service:132px}
-  #rack.city-services .signal b {font-size:11.5px;padding-left:9px}
-}
-@container(max-width:535px) {
-  #rack.city-services .time-plot {grid-template-columns:var(--service) var(--peer) minmax(0,1fr) var(--rest) var(--metric)}
-}
-#net-rail.city-services .net-fan .fan-title {font:600 14px -apple-system,BlinkMacSystemFont,Arial,sans-serif}
-#net-rail.city-services .net-fan .fan-city {font:12px -apple-system,BlinkMacSystemFont,Arial,sans-serif;fill:var(--muted)}
-#net-rail.city-services .net-fan .tag text:not(.volume) {font:12px -apple-system,BlinkMacSystemFont,Arial,sans-serif}

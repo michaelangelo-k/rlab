@@ -1,396 +1,869 @@
 actors:
-  - type: service
-    name: storefront
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: results, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: search
-        protocol: http1
-        timeout_ms: 90
-        pool: {size: 96}
-        balance: round_robin
-      - {target: facets, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: promotions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: ads, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: recommendations, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-
-  # Compare fixed deployments. The existing ceiling is 12.
-  - type: service
-    name: search
-    replicas: {min: 8, max: 18}
-    workers: 30
-    routes:
-      - {endpoint_name: find, protocol: http1, local_work_ms: 4}
-    connections:
-      - target: catalog
-        protocol: postgres_simple
-        timeout_ms: 35
-        # Every search replica maintains this many sessions, including idle ones.
-        pool: {size: 22, min_size: 20}
-      - {target: synonyms, protocol: http1, timeout_ms: 40, pool: {size: 96}}
-      - {target: index, protocol: http1, timeout_ms: 40, pool: {size: 96}}
-      - {target: visibility, protocol: http1, timeout_ms: 40, pool: {size: 96}}
-  - type: service
-    name: checkout
-    replicas: 4
-    workers: 64
-    routes:
-      - {endpoint_name: quote, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: catalog
-        protocol: postgres_simple
-        timeout_ms: 50
-        pool: {size: 34}
-      - {target: basket, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: fraud, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: tax, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: shipping, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: facets
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: build, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: promotions
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: ads
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: offer, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: recommendations
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: suggest, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: synonyms
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: expand, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: index
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: visibility
-    replicas: 9
-    workers: 96
-    routes:
-      - {endpoint_name: filter, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: basket
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 4}
-      - {endpoint_name: write, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: fraud
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: assess, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: tax
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: estimate, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: shipping
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: cost, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: details
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: show, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: inventory, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: variants, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: reviews, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: media, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: descriptions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: sizechart, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: promotions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: recommendations, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: inventory
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: available, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: variants
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: reviews
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: latest, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: media
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: images, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: descriptions
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: copy, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: sizechart
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: cart
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: add, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: basket, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: reservations, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: inventory, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: limits, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: loyalty, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: coupons, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: reservations
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: hold, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: limits
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: loyalty
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: balance, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: coupons
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: dispatch
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: track, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: carrier, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: parcels, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: shipments, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: addresses, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: deliverytime, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: proof, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: carrier
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: status, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: parcels
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: locate, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: shipments
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: addresses
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: resolve, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: deliverytime
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: estimate, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: proof
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: account
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: open, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: identity, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: tokens, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: sessions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: profiles, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: preferences, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: consent, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: identity
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: verify, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: tokens
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: create, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: sessions
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: load, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: profiles
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: load, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: preferences
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: consent
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: orders
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: receipts, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: returns, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: invoices, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: refunds, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: payments, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: shipments, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: receipts
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: fetch, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: returns
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: status, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: invoices
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
-  - type: service
-    name: refunds
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: pending, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: payments
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: history, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: suggestions
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: type, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: spelling, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: trending, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: completions, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: categories, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: brands, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-      - {target: synonyms, protocol: http1, timeout_ms: 90, pool: {size: 96}}
-  - type: service
-    name: spelling
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: correct, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: trending
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: terms, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: completions
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: categories
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 5}
-  - type: service
-    name: brands
-    replicas: 5
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 4}
-
-  - type: postgres
-    name: catalog
-    max_connections: 400
-    workers: 400
-    operations:
-      - {operation_name: find, protocol: postgres_simple, local_work_ms: 4}
-      - {operation_name: price, protocol: postgres_simple, local_work_ms: 20}
+- id: storefront
+  name: storefront
+  replicas: 12
+  workers: 128
+  routes:
+  - id: results
+    endpoint_name: results
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: search
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+    balance: round_robin
+  - target: facets
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: promotions
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: ads
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: recommendations
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: search
+  name: search
+  replicas:
+    min: 8
+    max: 18
+  workers: 30
+  routes:
+  - id: find
+    endpoint_name: find
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: catalog
+    protocol: postgres_simple
+    timeout_ms: 35
+    pool:
+      size: 22
+      min_size: 20
+  - target: synonyms
+    protocol: http1
+    timeout_ms: 40
+    pool:
+      size: 96
+  - target: index
+    protocol: http1
+    timeout_ms: 40
+    pool:
+      size: 96
+  - target: visibility
+    protocol: http1
+    timeout_ms: 40
+    pool:
+      size: 96
+- id: checkout
+  name: checkout
+  replicas: 4
+  workers: 64
+  routes:
+  - id: quote
+    endpoint_name: quote
+    protocol: http1
+    latency_ms:
+      p0: 20
+      p100: 20
+  connections:
+  - target: catalog
+    protocol: postgres_simple
+    timeout_ms: 50
+    pool:
+      size: 34
+  - target: basket
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: fraud
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: tax
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: shipping
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: facets
+  name: facets
+  replicas: 9
+  workers: 96
+  routes:
+  - id: build
+    endpoint_name: build
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: promotions
+  name: promotions
+  replicas: 9
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: ads
+  name: ads
+  replicas: 9
+  workers: 96
+  routes:
+  - id: offer
+    endpoint_name: offer
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: recommendations
+  name: recommendations
+  replicas: 9
+  workers: 96
+  routes:
+  - id: suggest
+    endpoint_name: suggest
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: synonyms
+  name: synonyms
+  replicas: 9
+  workers: 96
+  routes:
+  - id: expand
+    endpoint_name: expand
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: index
+  name: index
+  replicas: 9
+  workers: 96
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: visibility
+  name: visibility
+  replicas: 9
+  workers: 96
+  routes:
+  - id: filter
+    endpoint_name: filter
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: basket
+  name: basket
+  replicas: 5
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  - id: write
+    endpoint_name: write
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: fraud
+  name: fraud
+  replicas: 5
+  workers: 96
+  routes:
+  - id: assess
+    endpoint_name: assess
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: tax
+  name: tax
+  replicas: 5
+  workers: 96
+  routes:
+  - id: estimate
+    endpoint_name: estimate
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: shipping
+  name: shipping
+  replicas: 5
+  workers: 96
+  routes:
+  - id: cost
+    endpoint_name: cost
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: details
+  name: details
+  replicas: 5
+  workers: 96
+  routes:
+  - id: show
+    endpoint_name: show
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: inventory
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: variants
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: reviews
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: media
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: descriptions
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: sizechart
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: promotions
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: recommendations
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: inventory
+  name: inventory
+  replicas: 5
+  workers: 96
+  routes:
+  - id: available
+    endpoint_name: available
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: variants
+  name: variants
+  replicas: 5
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: reviews
+  name: reviews
+  replicas: 5
+  workers: 96
+  routes:
+  - id: latest
+    endpoint_name: latest
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: media
+  name: media
+  replicas: 5
+  workers: 96
+  routes:
+  - id: images
+    endpoint_name: images
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: descriptions
+  name: descriptions
+  replicas: 5
+  workers: 96
+  routes:
+  - id: copy
+    endpoint_name: copy
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: sizechart
+  name: sizechart
+  replicas: 5
+  workers: 96
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: cart
+  name: cart
+  replicas: 5
+  workers: 96
+  routes:
+  - id: add
+    endpoint_name: add
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: basket
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: reservations
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: inventory
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: limits
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: loyalty
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: coupons
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: reservations
+  name: reservations
+  replicas: 5
+  workers: 96
+  routes:
+  - id: hold
+    endpoint_name: hold
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: limits
+  name: limits
+  replicas: 5
+  workers: 96
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: loyalty
+  name: loyalty
+  replicas: 5
+  workers: 96
+  routes:
+  - id: balance
+    endpoint_name: balance
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: coupons
+  name: coupons
+  replicas: 5
+  workers: 96
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: dispatch
+  name: dispatch
+  replicas: 5
+  workers: 96
+  routes:
+  - id: track
+    endpoint_name: track
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: carrier
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: parcels
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: shipments
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: addresses
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: deliverytime
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: proof
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: carrier
+  name: carrier
+  replicas: 5
+  workers: 96
+  routes:
+  - id: status
+    endpoint_name: status
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: parcels
+  name: parcels
+  replicas: 5
+  workers: 96
+  routes:
+  - id: locate
+    endpoint_name: locate
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: shipments
+  name: shipments
+  replicas: 5
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: addresses
+  name: addresses
+  replicas: 5
+  workers: 96
+  routes:
+  - id: resolve
+    endpoint_name: resolve
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: deliverytime
+  name: deliverytime
+  replicas: 5
+  workers: 96
+  routes:
+  - id: estimate
+    endpoint_name: estimate
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: proof
+  name: proof
+  replicas: 5
+  workers: 96
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: account
+  name: account
+  replicas: 5
+  workers: 96
+  routes:
+  - id: open
+    endpoint_name: open
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: identity
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: tokens
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: sessions
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: profiles
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: preferences
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: consent
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: identity
+  name: identity
+  replicas: 5
+  workers: 96
+  routes:
+  - id: verify
+    endpoint_name: verify
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: tokens
+  name: tokens
+  replicas: 5
+  workers: 96
+  routes:
+  - id: create
+    endpoint_name: create
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: sessions
+  name: sessions
+  replicas: 5
+  workers: 96
+  routes:
+  - id: load
+    endpoint_name: load
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: profiles
+  name: profiles
+  replicas: 5
+  workers: 96
+  routes:
+  - id: load
+    endpoint_name: load
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: preferences
+  name: preferences
+  replicas: 5
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: consent
+  name: consent
+  replicas: 5
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: orders
+  name: orders
+  replicas: 5
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: receipts
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: returns
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: invoices
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: refunds
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: payments
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: shipments
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: receipts
+  name: receipts
+  replicas: 5
+  workers: 96
+  routes:
+  - id: fetch
+    endpoint_name: fetch
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: returns
+  name: returns
+  replicas: 5
+  workers: 96
+  routes:
+  - id: status
+    endpoint_name: status
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: invoices
+  name: invoices
+  replicas: 5
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: refunds
+  name: refunds
+  replicas: 5
+  workers: 96
+  routes:
+  - id: pending
+    endpoint_name: pending
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: payments
+  name: payments
+  replicas: 5
+  workers: 96
+  routes:
+  - id: history
+    endpoint_name: history
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: suggestions
+  name: suggestions
+  replicas: 5
+  workers: 96
+  routes:
+  - id: type
+    endpoint_name: type
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: spelling
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: trending
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: completions
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: categories
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: brands
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+  - target: synonyms
+    protocol: http1
+    timeout_ms: 90
+    pool:
+      size: 96
+- id: spelling
+  name: spelling
+  replicas: 5
+  workers: 96
+  routes:
+  - id: correct
+    endpoint_name: correct
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: trending
+  name: trending
+  replicas: 5
+  workers: 96
+  routes:
+  - id: terms
+    endpoint_name: terms
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: completions
+  name: completions
+  replicas: 5
+  workers: 96
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: categories
+  name: categories
+  replicas: 5
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+- id: brands
+  name: brands
+  replicas: 5
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: catalog
+  name: catalog
+  max_connections: 400
+  workers: 400
+  operations:
+  - id: find
+    operation_name: find
+    protocol: postgres_simple
+    latency_ms:
+      p0: 4
+      p100: 4
+  - id: price
+    operation_name: price
+    protocol: postgres_simple
+    latency_ms:
+      p0: 20
+      p100: 20

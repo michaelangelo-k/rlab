@@ -78,8 +78,52 @@ fn count(actor: &Actor, counts: &Counts) -> u64 {
 
 pub(crate) fn capacity(
     model: &Model,
+    counts: &Counts,
+    reports: Option<&[Value]>,
+) -> BTreeMap<String, Capacity> {
+    calculate(model, counts, counts, Demand::Full, reports)
+}
+
+enum Demand {
+    Full,
+    Minimum,
+}
+
+// Each witness describes one possible deployment. Combining a pool
+// minimum from one deployment with the limit from another is invalid.
+pub(super) struct Bounds {
+    full: BTreeMap<String, Capacity>,
+    minimums: BTreeMap<String, Capacity>,
+}
+
+impl Bounds {
+    pub(super) fn new(model: &Model, high: &Counts, low: &Counts) -> Self {
+        Self {
+            full: calculate(model, high, low, Demand::Full, None),
+            minimums: calculate(model, high, low, Demand::Minimum, None),
+        }
+    }
+
+    pub(super) fn checks(&self) -> impl Iterator<Item = (&String, &Capacity)> {
+        self.full.iter().map(|(name, full)| {
+            let warm = &self.minimums[name];
+            (
+                name,
+                if warm.unsatisfiable_minimums {
+                    warm
+                } else {
+                    full
+                },
+            )
+        })
+    }
+}
+
+fn calculate(
+    model: &Model,
     clients: &Counts,
     servers: &Counts,
+    demand: Demand,
     reports: Option<&[Value]>,
 ) -> BTreeMap<String, Capacity> {
     let mut result = BTreeMap::new();
@@ -88,12 +132,27 @@ pub(crate) fn capacity(
             continue;
         };
         let per_replica_limit = limit as u64;
+        // A self-client and its server move along the same replica axis.
+        // Maximize excess = other + n * (self_pool - server_limit)
+        // separately for the configured pool size and its warm minimum.
+        let self_pool = db
+            .connections
+            .iter()
+            .find(|c| {
+                c.protocol == crate::input::Protocol::PostgresSimple
+                    && model.actors[c.target].id == db.id
+            })
+            .map_or(0, |c| match demand {
+                Demand::Full => c.pool.size,
+                Demand::Minimum => c.pool.min_size,
+            });
+        let replicas = count(db, if self_pool > limit { clients } else { servers });
         result.insert(
             db.name.clone(),
             Capacity {
                 clients: BTreeMap::new(),
-                replicas: count(db, servers),
-                session_limit: per_replica_limit * count(db, servers),
+                replicas,
+                session_limit: per_replica_limit * replicas,
                 per_replica_limit,
                 minimum_sessions: 0,
                 pool_ceiling: 0,
@@ -107,9 +166,16 @@ pub(crate) fn capacity(
     }
     for actor in &model.actors {
         for conn in &actor.connections {
+            if conn.protocol != crate::input::Protocol::PostgresSimple {
+                continue;
+            }
             if let Some(db) = result.get_mut(model.actors[conn.target].name.as_str()) {
                 let pool = Pool {
-                    replicas: count(actor, clients),
+                    replicas: if actor.id == model.actors[conn.target].id {
+                        db.replicas
+                    } else {
+                        count(actor, clients)
+                    },
                     min_size: conn.pool.min_size as u64,
                     size: conn.pool.size as u64,
                 };
@@ -145,17 +211,22 @@ impl Plan {
     pub(super) fn capacity_summary(&self) -> Value {
         let low = self.grid.corner(false);
         let high = self.grid.corner(true);
-        let min = capacity(&self.model, &low, &low, None);
-        let max = capacity(&self.model, &high, &high, None);
+        let min = capacity(&self.model, &low, None);
+        let max = capacity(&self.model, &high, None);
         let worst = &self.worst_case_capacity;
         let mut result = json!({});
         for (db, at_min) in min {
-            result[&db] = json!({"at_min":at_min,"at_max":max[&db],"worst_case":worst[&db]});
+            result[&db] = json!({
+                "at_min": at_min,
+                "at_max": max[&db],
+                "worst_case": worst.full[&db],
+                "worst_case_minimums": worst.minimums[&db],
+            });
         }
         result
     }
 
     pub(super) fn point_capacity(&self, counts: &Counts, reports: Option<&[Value]>) -> Value {
-        json!(capacity(&self.model, counts, counts, reports))
+        json!(capacity(&self.model, counts, reports))
     }
 }

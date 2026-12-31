@@ -118,3 +118,13 @@ test("reject mixed requests, aggregate rows and conflicting identities", () => {
   }
   assert.throws(() => requestTrace({ events, requests: [...requests, { id: 8, parent: 4 }] }, graph));
 });
+
+test("fractional milliseconds preserve order and identity within a displayed interval", () => {
+  const events = [event(1, "web", 1.01, "start"), event(1, "web", 1.11, "2xx")];
+  const data = { events, requests: [{ id: "1", parent: null, attempt: 1 }] };
+  const trace = requestTrace(data, graph);
+  assert.deepEqual([trace.start, trace.end], [1.01, 1.11]);
+  assert.throws(() =>
+    requestTrace({ ...data, events: [events[0], { ...events[1], tick_ms: Infinity }] }, graph),
+  );
+});

@@ -1,1288 +1,2822 @@
 actors:
-  # Public reverse proxy, mobile gateway and shared identity
-  - type: service
-    name: edge
-    replicas: 24
-    workers: 256
-    routes:
-      - {endpoint_name: home, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: quote, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: menu, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: cart, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: track, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: mobile, protocol: http1, timeout_ms: 325, propagate_deadline: true, network_ms: 1, pool: {size: 128}}
-  - type: service
-    name: mobile
-    replicas: 20
-    workers: 256
-    routes:
-      - {endpoint_name: home, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: quote, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: menu, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: cart, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: track, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: sessions, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: discovery, protocol: http1, timeout_ms: 309, propagate_deadline: true, network_ms: 1, pool: {size: 128}}
-      - {target: checkout, protocol: http1, timeout_ms: 241, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: menu, protocol: http1, timeout_ms: 35, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: cart, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: tracking, protocol: http1, timeout_ms: 42, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: sessions
-    replicas: 16
-    workers: 96
-    routes:
-      - {endpoint_name: verify, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: accounts_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: identity
-    replicas: 12
-    workers: 96
-    routes:
-      - endpoint_name: account
-        protocol: http1
-        # The slowest 1% of requests need 7 ms of local processing (p100).
-        # RLab simulates the time spent on downstream calls separately.
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - target: accounts_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-      - {target: consent, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: consent
-    replicas: 8
-    workers: 64
-    routes:
-      - {endpoint_name: flags, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: accounts_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: address_book
-    replicas: 10
-    workers: 80
-    routes:
-      - {endpoint_name: default, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: accounts_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-      - {target: geocoder, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: geocoder
-    replicas: 8
-    workers: 64
-    routes:
-      - {endpoint_name: locate, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: regions_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: market
-    replicas: 8
-    workers: 64
-    routes:
-      - {endpoint_name: resolve, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: zones, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: zones
-    replicas: 8
-    workers: 64
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: regions_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-
-  # Find eligible stores and rank a shelf. These lookups are batched.
-  - type: service
-    name: discovery
-    replicas: 16
-    workers: 180
-    routes:
-      - {endpoint_name: feed, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: identity, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: address_book, protocol: http1, timeout_ms: 26, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: market, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: shelf, protocol: http1, timeout_ms: 264, propagate_deadline: true, network_ms: 1, pool: {size: 128}}
-  - type: service
-    name: shelf
-    replicas: 12
-    workers: 180
-    routes:
-      - {endpoint_name: nearby, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: candidates, protocol: http1, timeout_ms: 31, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: ranker, protocol: http1, timeout_ms: 38, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: sponsored, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: cards, protocol: http1, timeout_ms: 192, propagate_deadline: true, network_ms: 1, pool: {size: 256}}
-  - type: service
-    name: candidates
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: fetch, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: geo_index, protocol: http1, timeout_ms: 12, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: availability, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: delivery_area, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: geo_index
-    replicas: 8
-    workers: 80
-    routes:
-      - endpoint_name: cells
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 3}
-            - {percentile: p99, value: 5}
-            - {percentile: p100, value: 9}
-  - type: service
-    name: availability
-    replicas: 10
-    workers: 96
-    routes:
-      - {endpoint_name: batch, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: hours, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: store_status, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: hours
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: open, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: merchants_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: store_status
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: active, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: merchants_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: delivery_area
-    replicas: 8
-    workers: 64
-    routes:
-      - {endpoint_name: contains, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: regions_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: ranker
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: score, protocol: http1, local_work_ms: 4}
-    connections:
-      - {target: preferences, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: order_history, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: features, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: affinity, protocol: http1, timeout_ms: 12, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: explore, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: preferences
-    replicas: 6
-    workers: 64
-    routes:
-      - {endpoint_name: taste, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: ranking_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: order_history
-    replicas: 6
-    workers: 80
-    routes:
-      - endpoint_name: recent
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - target: orders_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: features
-    replicas: 8
-    workers: 80
-    routes:
-      - endpoint_name: batch
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - target: ranking_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: affinity
-    replicas: 6
-    workers: 64
-    routes:
-      - endpoint_name: predict
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 3}
-            - {percentile: p99, value: 5}
-            - {percentile: p100, value: 9}
-  - type: service
-    name: explore
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: diversify, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: sponsored
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: auction, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: campaigns, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: budget, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: relevance, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: campaigns
-    replicas: 6
-    workers: 64
-    routes:
-      - {endpoint_name: eligible, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: ads_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: budget
-    replicas: 6
-    workers: 64
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: ads_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: relevance
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: match, protocol: http1, local_work_ms: 2}
-
-  # Each visible restaurant gets its own card and delivery estimate.
-  - type: service
-    name: cards
-    replicas: 16
-    workers: 192
-    routes:
-      - {endpoint_name: build, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: storefront, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: offers, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: fee_preview, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: favorites, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: promise, protocol: http1, timeout_ms: 189, propagate_deadline: true, network_ms: 1, pool: {size: 256}}
-  - type: service
-    name: storefront
-    replicas: 16
-    workers: 192
-    routes:
-      - {endpoint_name: summary, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: details, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: merchant, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: images, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: ratings, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: badges, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: cuisine, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: reviews, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: availability, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: merchant
-    replicas: 16
-    workers: 128
-    routes:
-      - {endpoint_name: profile, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: merchants_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: images
-    replicas: 8
-    workers: 128
-    routes:
-      - endpoint_name: sign
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-  - type: service
-    name: ratings
-    replicas: 10
-    workers: 96
-    routes:
-      - endpoint_name: summary
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - target: reviews_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: reviews
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: recent, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: reviews_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: badges
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 1}
-  - type: service
-    name: cuisine
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: labels, protocol: http1, local_work_ms: 1}
-  - type: service
-    name: offers
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: best, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: membership, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: coupons, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: membership
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: tier, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: loyalty_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: coupons
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: applicable, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: offers_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: fee_preview
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: amount, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: tariffs, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: tariffs
-    replicas: 10
-    workers: 96
-    routes:
-      - {endpoint_name: lookup, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: pricing_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: favorites
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: saved, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: loyalty_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-
-  # Store previews, firm quotes and courier directions share the maps proxy.
-  - type: service
-    name: promise
-    replicas: 16
-    workers: 192
-    routes:
-      - {endpoint_name: preview, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: prep, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: supply, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: eta, protocol: http1, timeout_ms: 186, propagate_deadline: true, network_ms: 1, pool: {size: 256}}
-  - type: service
-    name: prep
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: predict, protocol: http1, local_work_ms: 4}
-    connections:
-      - {target: kitchen, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: kitchen
-    replicas: 10
-    workers: 128
-    routes:
-      - endpoint_name: backlog
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - target: kitchen_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: supply
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: nearby, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: fleet, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: fleet
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: count, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: drivers_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 48}
-  - type: service
-    name: eta
-    replicas: 16
-    workers: 192
-    routes:
-      - {endpoint_name: estimate, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: weather, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: travel, protocol: http1, timeout_ms: 183, propagate_deadline: true, network_ms: 1, pool: {size: 256}}
-  - type: service
-    name: weather
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: local, protocol: http1, local_work_ms: 2}
-
-  # Home cards. The timer includes transit and waiting for a worker.
-  - type: service
-    name: travel
-    replicas: 12
-    workers: 192
-    routes:
-      - endpoint_name: minutes
-        protocol: http1
-        local_work_ms: 1
-    connections:
-      - target: maps_proxy
-        protocol: http1
-        timeout_ms: 180
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 256}
-        balance: least_loaded
-
-  # Checkout. The timer includes transit and waiting for a worker.
-  - type: service
-    name: dispatch
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: guarantee, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: maps_proxy
-        protocol: http1
-        timeout_ms: 32
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 256}
-        balance: least_loaded
-
-  # Courier navigation. The timer includes transit and waiting for a worker.
-  - type: service
-    name: navigation
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: instructions, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: maps_proxy
-        protocol: http1
-        timeout_ms: 95
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 256}
-        balance: least_loaded
-
-  # One worker slot per outstanding route, shared across all three callers.
-  - type: service
-    name: maps_proxy
-    replicas: 4
-    workers: 96
-    queue: {capacity: 640, discipline: fifo}
-    routes:
-      - {endpoint_name: route, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: router, protocol: http1, timeout_ms: 28, propagate_deadline: true, network_ms: 1, pool: {size: 128}}
-  - type: service
-    name: router
-    replicas: 16
-    workers: 128
-    routes:
-      - {endpoint_name: path, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: road_graph, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: closures, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: road_cost, protocol: http1, timeout_ms: 25, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: road_graph
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: tiles, protocol: http1, local_work_ms: 3}
-  - type: service
-    name: closures
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: incidents, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: roads_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 48}}
-  - type: service
-    name: road_cost
-    replicas: 16
-    workers: 128
-    routes:
-      - {endpoint_name: weights, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: speeds, protocol: http1, timeout_ms: 22, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: speeds
-    replicas: 16
-    workers: 128
-    routes:
-      - {endpoint_name: current, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: speed_db, protocol: postgres_simple, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-
-  # Checkout prepares the final quote. It does not charge a card.
-  - type: service
-    name: checkout
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: preview, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: basket, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: address_book, protocol: http1, timeout_ms: 26, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: payment_options, protocol: http1, timeout_ms: 22, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: validation, protocol: http1, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: delivery, protocol: http1, timeout_ms: 126, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: pricing, protocol: http1, timeout_ms: 80, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: basket
-    replicas: 10
-    workers: 96
-    routes:
-      - {endpoint_name: read, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: add, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: carts_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: validation
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: stock, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: modifiers, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: restrictions, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: availability, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: stock
-    replicas: 10
-    workers: 128
-    routes:
-      - endpoint_name: batch
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - {target: menu_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: modifiers
-    replicas: 8
-    workers: 80
-    routes:
-      - {endpoint_name: validate, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: menu_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: restrictions
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: apply, protocol: http1, local_work_ms: 1}
-  - type: service
-    name: delivery
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: slot, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: supply, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: slots, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: prep, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: dispatch, protocol: http1, timeout_ms: 123, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: slots
-    replicas: 8
-    workers: 96
-    routes:
-      - endpoint_name: available
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - {target: slots_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: pricing
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: final, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: subtotal, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: discounts, protocol: http1, timeout_ms: 32, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: fees, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: tax, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: subtotal
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: items, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: catalog, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: discounts
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: apply, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: credits, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: offers, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: credits
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: balance, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: loyalty_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: tax
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: total, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: jurisdiction, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - target: pricing_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: jurisdiction
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: resolve, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: zones, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: fees
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: final, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: tariffs, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: membership, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: payment_options
-    replicas: 6
-    workers: 96
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: wallet, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: risk, protocol: http1, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: wallet
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: instruments, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: wallet_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: risk
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: screen, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: device, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: identity, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: device
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: trusted, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: accounts_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-
-  # Menu views and basket edits also use the catalog.
-  - type: service
-    name: menu
-    replicas: 12
-    workers: 128
-    routes:
-      - {endpoint_name: display, protocol: http1, local_work_ms: 2}
-    connections:
-      - {target: storefront, protocol: http1, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: catalog, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: dietary, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: upsell, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: offers, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: catalog
-    replicas: 8
-    workers: 128
-    routes:
-      - endpoint_name: sections
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-      - endpoint_name: prices
-        protocol: http1
-        local_work_ms:
-          points:
-            - {percentile: p95, value: 1}
-            - {percentile: p99, value: 3}
-            - {percentile: p100, value: 7}
-    connections:
-      - {target: items, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: images, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: stock, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: menu_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: items
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: details, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: menu_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: dietary
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: labels, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: allergens, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: nutrition, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: allergens
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: list, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: diet_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: nutrition
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: facts, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: diet_db, protocol: postgres_simple, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 20}}
-  - type: service
-    name: upsell
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: pairs, protocol: http1, local_work_ms: 2}
-  - type: service
-    name: cart
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: update, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: limits, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: stock, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: modifiers, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: substitutes, protocol: http1, timeout_ms: 10, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: basket, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: limits
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: check, protocol: http1, local_work_ms: 1}
-  - type: service
-    name: substitutes
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: choices, protocol: http1, local_work_ms: 1}
-
-  # Tracking, courier navigation and the restaurant order screen
-  - type: service
-    name: tracking
-    replicas: 10
-    workers: 128
-    routes:
-      - {endpoint_name: status, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: orders, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: assignment, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: locations, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: progress, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: orders
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: state, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: pending, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: orders_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: assignment
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: courier, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: dispatch_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: locations
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: latest, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: drivers_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: progress
-    replicas: 6
-    workers: 96
-    routes:
-      - {endpoint_name: stage, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: handoff, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: handoff
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: pickup, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: kitchen_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: courier_gateway
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: directions, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: driver_session, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: itinerary, protocol: http1, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: locations, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: navigation, protocol: http1, timeout_ms: 98, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: driver_session
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: verify, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: drivers_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-  - type: service
-    name: itinerary
-    replicas: 6
-    workers: 96
-    routes:
-      - {endpoint_name: stops, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: dispatch_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-      - {target: dropoff, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: dropoff
-    replicas: 6
-    workers: 96
-    routes:
-      - {endpoint_name: entrance, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: geocoder, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: merchant_gateway
-    replicas: 8
-    workers: 128
-    routes:
-      - {endpoint_name: inbox, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: staff, protocol: http1, timeout_ms: 19, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: tickets, protocol: http1, timeout_ms: 29, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: staff
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: authorize, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: identity, protocol: http1, timeout_ms: 16, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: tickets
-    replicas: 8
-    workers: 96
-    routes:
-      - {endpoint_name: open, protocol: http1, local_work_ms: 1}
-    connections:
-      - {target: orders, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: kitchen, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-      - {target: station, protocol: http1, timeout_ms: 13, propagate_deadline: true, network_ms: 1, pool: {size: 64}}
-  - type: service
-    name: station
-    replicas: 6
-    workers: 80
-    routes:
-      - {endpoint_name: group, protocol: http1, local_work_ms: 1}
-    connections:
-      - target: kitchen_db
-        protocol: postgres_simple
-        timeout_ms: 10
-        propagate_deadline: true
-        network_ms: 1
-        pool: {size: 20}
-
-  - type: postgres
-    name: accounts_db
-    workers: 160
-    max_connections: 1056
-    operations:
-      - {operation_name: session, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: account, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: consent, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: address, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: device, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: regions_db
-    workers: 128
-    max_connections: 480
-    operations:
-      - {operation_name: zone, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: area, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: merchants_db
-    workers: 192
-    max_connections: 1056
-    operations:
-      - {operation_name: schedule, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: status, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: store, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: orders_db
-    workers: 224
-    max_connections: 448
-    operations:
-      - {operation_name: recent, protocol: postgres_simple, local_work_ms: 3}
-      - {operation_name: state, protocol: postgres_simple, local_work_ms: 3}
-      - {operation_name: inbox, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: ranking_db
-    workers: 128
-    max_connections: 288
-    operations:
-      - {operation_name: taste, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: attributes, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: ads_db
-    workers: 96
-    max_connections: 256
-    operations:
-      - {operation_name: audience, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: spend, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: reviews_db
-    workers: 160
-    max_connections: 640
-    operations:
-      - {operation_name: aggregate, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: text, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: loyalty_db
-    workers: 192
-    max_connections: 992
-    operations:
-      - {operation_name: membership, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: saved, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: credit, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: offers_db
-    workers: 152
-    max_connections: 384
-    operations:
-      - {operation_name: discounts, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: pricing_db
-    workers: 160
-    max_connections: 640
-    operations:
-      - {operation_name: tariff, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: tax, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: kitchen_db
-    workers: 144
-    max_connections: 736
-    operations:
-      - {operation_name: queue, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: pickup, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: stations, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: drivers_db
-    workers: 192
-    max_connections: 672
-    operations:
-      - {operation_name: supply, protocol: postgres_simple, local_work_ms: 3}
-      - {operation_name: position, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: driver, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: roads_db
-    workers: 160
-    max_connections: 384
-    operations:
-      - {operation_name: closed, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: speed_db
-    workers: 640
-    max_connections: 1280
-    operations:
-      - {operation_name: read, protocol: postgres_simple, local_work_ms: 4}
-  - type: postgres
-    name: carts_db
-    workers: 128
-    max_connections: 256
-    operations:
-      - {operation_name: load, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: update, protocol: postgres_simple, local_work_ms: 4}
-  - type: postgres
-    name: menu_db
-    workers: 224
-    max_connections: 704
-    operations:
-      - {operation_name: stock, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: price, protocol: postgres_simple, local_work_ms: 3}
-      - {operation_name: details, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: modifiers, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: slots_db
-    workers: 96
-    max_connections: 192
-    operations:
-      - {operation_name: slots, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: wallet_db
-    workers: 80
-    max_connections: 160
-    operations:
-      - {operation_name: tokens, protocol: postgres_simple, local_work_ms: 3}
-  - type: postgres
-    name: diet_db
-    workers: 80
-    max_connections: 256
-    operations:
-      - {operation_name: allergens, protocol: postgres_simple, local_work_ms: 2}
-      - {operation_name: nutrition, protocol: postgres_simple, local_work_ms: 2}
-  - type: postgres
-    name: dispatch_db
-    workers: 112
-    max_connections: 288
-    operations:
-      - {operation_name: assignment, protocol: postgres_simple, local_work_ms: 3}
-      - {operation_name: stops, protocol: postgres_simple, local_work_ms: 3}
+- id: edge
+  name: edge
+  replicas: 24
+  workers: 256
+  routes:
+  - id: home
+    endpoint_name: home
+    protocol: http1
+    latency_ms:
+      p0: 56
+      p100: 56
+  - id: quote
+    endpoint_name: quote
+    protocol: http1
+    latency_ms:
+      p0: 55
+      p100: 55
+  - id: menu
+    endpoint_name: menu
+    protocol: http1
+    latency_ms:
+      p0: 16
+      p100: 16
+  - id: cart
+    endpoint_name: cart
+    protocol: http1
+    latency_ms:
+      p0: 16
+      p100: 16
+  - id: track
+    endpoint_name: track
+    protocol: http1
+    latency_ms:
+      p0: 20
+      p100: 20
+  connections:
+  - target: mobile
+    protocol: http1
+    timeout_ms: 325
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 128
+- id: mobile
+  name: mobile
+  replicas: 20
+  workers: 256
+  routes:
+  - id: home
+    endpoint_name: home
+    protocol: http1
+    latency_ms:
+      p0: 55
+      p100: 55
+  - id: quote
+    endpoint_name: quote
+    protocol: http1
+    latency_ms:
+      p0: 54
+      p100: 54
+  - id: menu
+    endpoint_name: menu
+    protocol: http1
+    latency_ms:
+      p0: 15
+      p100: 15
+  - id: cart
+    endpoint_name: cart
+    protocol: http1
+    latency_ms:
+      p0: 15
+      p100: 15
+  - id: track
+    endpoint_name: track
+    protocol: http1
+    latency_ms:
+      p0: 19
+      p100: 19
+  connections:
+  - target: sessions
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: discovery
+    protocol: http1
+    timeout_ms: 309
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 128
+  - target: checkout
+    protocol: http1
+    timeout_ms: 241
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: menu
+    protocol: http1
+    timeout_ms: 35
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: cart
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: tracking
+    protocol: http1
+    timeout_ms: 42
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: sessions
+  name: sessions
+  replicas: 16
+  workers: 96
+  routes:
+  - id: verify
+    endpoint_name: verify
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: accounts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: identity
+  name: identity
+  replicas: 12
+  workers: 96
+  routes:
+  - id: account
+    endpoint_name: account
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p95: 4
+      p99: 6
+      p100: 10
+  connections:
+  - target: accounts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+  - target: consent
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: consent
+  name: consent
+  replicas: 8
+  workers: 64
+  routes:
+  - id: flags
+    endpoint_name: flags
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: accounts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: address_book
+  name: address_book
+  replicas: 10
+  workers: 80
+  routes:
+  - id: default
+    endpoint_name: default
+    protocol: http1
+    latency_ms:
+      p0: 7
+      p100: 7
+  connections:
+  - target: accounts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+  - target: geocoder
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: geocoder
+  name: geocoder
+  replicas: 8
+  workers: 64
+  routes:
+  - id: locate
+    endpoint_name: locate
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: regions_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: market
+  name: market
+  replicas: 8
+  workers: 64
+  routes:
+  - id: resolve
+    endpoint_name: resolve
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: zones
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: zones
+  name: zones
+  replicas: 8
+  workers: 64
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: regions_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: discovery
+  name: discovery
+  replicas: 16
+  workers: 180
+  routes:
+  - id: feed
+    endpoint_name: feed
+    protocol: http1
+    latency_ms:
+      p0: 50
+      p100: 50
+  connections:
+  - target: identity
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: address_book
+    protocol: http1
+    timeout_ms: 26
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: market
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: shelf
+    protocol: http1
+    timeout_ms: 264
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 128
+- id: shelf
+  name: shelf
+  replicas: 12
+  workers: 180
+  routes:
+  - id: nearby
+    endpoint_name: nearby
+    protocol: http1
+    latency_ms:
+      p0: 36
+      p100: 36
+  connections:
+  - target: candidates
+    protocol: http1
+    timeout_ms: 31
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: ranker
+    protocol: http1
+    timeout_ms: 38
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: sponsored
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: cards
+    protocol: http1
+    timeout_ms: 192
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+- id: candidates
+  name: candidates
+  replicas: 10
+  workers: 128
+  routes:
+  - id: fetch
+    endpoint_name: fetch
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: geo_index
+    protocol: http1
+    timeout_ms: 12
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: availability
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: delivery_area
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: geo_index
+  name: geo_index
+  replicas: 8
+  workers: 80
+  routes:
+  - id: cells
+    endpoint_name: cells
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+- id: availability
+  name: availability
+  replicas: 10
+  workers: 96
+  routes:
+  - id: batch
+    endpoint_name: batch
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: hours
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: store_status
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: hours
+  name: hours
+  replicas: 6
+  workers: 80
+  routes:
+  - id: open
+    endpoint_name: open
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: merchants_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: store_status
+  name: store_status
+  replicas: 8
+  workers: 80
+  routes:
+  - id: active
+    endpoint_name: active
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: merchants_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: delivery_area
+  name: delivery_area
+  replicas: 8
+  workers: 64
+  routes:
+  - id: contains
+    endpoint_name: contains
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: regions_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: ranker
+  name: ranker
+  replicas: 8
+  workers: 128
+  routes:
+  - id: score
+    endpoint_name: score
+    protocol: http1
+    latency_ms:
+      p0: 12
+      p100: 12
+  connections:
+  - target: preferences
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: order_history
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: features
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: affinity
+    protocol: http1
+    timeout_ms: 12
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: explore
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: preferences
+  name: preferences
+  replicas: 6
+  workers: 64
+  routes:
+  - id: taste
+    endpoint_name: taste
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: ranking_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: order_history
+  name: order_history
+  replicas: 6
+  workers: 80
+  routes:
+  - id: recent
+    endpoint_name: recent
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p95: 4
+      p99: 6
+      p100: 10
+  connections:
+  - target: orders_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: features
+  name: features
+  replicas: 8
+  workers: 80
+  routes:
+  - id: batch
+    endpoint_name: batch
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+  connections:
+  - target: ranking_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: affinity
+  name: affinity
+  replicas: 6
+  workers: 64
+  routes:
+  - id: predict
+    endpoint_name: predict
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+- id: explore
+  name: explore
+  replicas: 8
+  workers: 80
+  routes:
+  - id: diversify
+    endpoint_name: diversify
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: sponsored
+  name: sponsored
+  replicas: 8
+  workers: 80
+  routes:
+  - id: auction
+    endpoint_name: auction
+    protocol: http1
+    latency_ms:
+      p0: 8
+      p100: 8
+  connections:
+  - target: campaigns
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: budget
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: relevance
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: campaigns
+  name: campaigns
+  replicas: 6
+  workers: 64
+  routes:
+  - id: eligible
+    endpoint_name: eligible
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: ads_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: budget
+  name: budget
+  replicas: 6
+  workers: 64
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: ads_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: relevance
+  name: relevance
+  replicas: 8
+  workers: 80
+  routes:
+  - id: match
+    endpoint_name: match
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: cards
+  name: cards
+  replicas: 16
+  workers: 192
+  routes:
+  - id: build
+    endpoint_name: build
+    protocol: http1
+    latency_ms:
+      p0: 12
+      p100: 12
+  connections:
+  - target: storefront
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: offers
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: fee_preview
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: favorites
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: promise
+    protocol: http1
+    timeout_ms: 189
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+- id: storefront
+  name: storefront
+  replicas: 16
+  workers: 192
+  routes:
+  - id: summary
+    endpoint_name: summary
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  - id: details
+    endpoint_name: details
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: merchant
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: images
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: ratings
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: badges
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: cuisine
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: reviews
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: availability
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: merchant
+  name: merchant
+  replicas: 16
+  workers: 128
+  routes:
+  - id: profile
+    endpoint_name: profile
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: merchants_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: images
+  name: images
+  replicas: 8
+  workers: 128
+  routes:
+  - id: sign
+    endpoint_name: sign
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p95: 1
+      p99: 3
+      p100: 7
+- id: ratings
+  name: ratings
+  replicas: 10
+  workers: 96
+  routes:
+  - id: summary
+    endpoint_name: summary
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+  connections:
+  - target: reviews_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: reviews
+  name: reviews
+  replicas: 8
+  workers: 80
+  routes:
+  - id: recent
+    endpoint_name: recent
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: reviews_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: badges
+  name: badges
+  replicas: 8
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p100: 1
+- id: cuisine
+  name: cuisine
+  replicas: 8
+  workers: 96
+  routes:
+  - id: labels
+    endpoint_name: labels
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p100: 1
+- id: offers
+  name: offers
+  replicas: 12
+  workers: 128
+  routes:
+  - id: best
+    endpoint_name: best
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: membership
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: coupons
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: membership
+  name: membership
+  replicas: 10
+  workers: 128
+  routes:
+  - id: tier
+    endpoint_name: tier
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: loyalty_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: coupons
+  name: coupons
+  replicas: 8
+  workers: 128
+  routes:
+  - id: applicable
+    endpoint_name: applicable
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: offers_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: fee_preview
+  name: fee_preview
+  replicas: 10
+  workers: 128
+  routes:
+  - id: amount
+    endpoint_name: amount
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: tariffs
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: tariffs
+  name: tariffs
+  replicas: 10
+  workers: 96
+  routes:
+  - id: lookup
+    endpoint_name: lookup
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: pricing_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: favorites
+  name: favorites
+  replicas: 8
+  workers: 96
+  routes:
+  - id: saved
+    endpoint_name: saved
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: loyalty_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: promise
+  name: promise
+  replicas: 16
+  workers: 192
+  routes:
+  - id: preview
+    endpoint_name: preview
+    protocol: http1
+    latency_ms:
+      p0: 11
+      p100: 11
+  connections:
+  - target: prep
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: supply
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: eta
+    protocol: http1
+    timeout_ms: 186
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+- id: prep
+  name: prep
+  replicas: 12
+  workers: 128
+  routes:
+  - id: predict
+    endpoint_name: predict
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: kitchen
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: kitchen
+  name: kitchen
+  replicas: 10
+  workers: 128
+  routes:
+  - id: backlog
+    endpoint_name: backlog
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+  connections:
+  - target: kitchen_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: supply
+  name: supply
+  replicas: 12
+  workers: 128
+  routes:
+  - id: nearby
+    endpoint_name: nearby
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: fleet
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: fleet
+  name: fleet
+  replicas: 8
+  workers: 128
+  routes:
+  - id: count
+    endpoint_name: count
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: drivers_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: eta
+  name: eta
+  replicas: 16
+  workers: 192
+  routes:
+  - id: estimate
+    endpoint_name: estimate
+    protocol: http1
+    latency_ms:
+      p0: 10
+      p100: 10
+  connections:
+  - target: weather
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: travel
+    protocol: http1
+    timeout_ms: 183
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+- id: weather
+  name: weather
+  replicas: 8
+  workers: 96
+  routes:
+  - id: local
+    endpoint_name: local
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: travel
+  name: travel
+  replicas: 12
+  workers: 192
+  routes:
+  - id: minutes
+    endpoint_name: minutes
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: maps_proxy
+    protocol: http1
+    timeout_ms: 180
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+    balance: least_outstanding_requests
+- id: dispatch
+  name: dispatch
+  replicas: 8
+  workers: 128
+  routes:
+  - id: guarantee
+    endpoint_name: guarantee
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: maps_proxy
+    protocol: http1
+    timeout_ms: 32
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+    balance: least_outstanding_requests
+- id: navigation
+  name: navigation
+  replicas: 8
+  workers: 128
+  routes:
+  - id: instructions
+    endpoint_name: instructions
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: maps_proxy
+    protocol: http1
+    timeout_ms: 95
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 256
+    balance: least_outstanding_requests
+- id: maps_proxy
+  name: maps_proxy
+  replicas: 4
+  workers: 96
+  queue:
+    capacity: 640
+    discipline: fifo
+  routes:
+  - id: route
+    endpoint_name: route
+    protocol: http1
+    latency_ms:
+      p0: 8
+      p100: 8
+  connections:
+  - target: router
+    protocol: http1
+    timeout_ms: 28
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 128
+- id: router
+  name: router
+  replicas: 16
+  workers: 128
+  routes:
+  - id: path
+    endpoint_name: path
+    protocol: http1
+    latency_ms:
+      p0: 7
+      p100: 7
+  connections:
+  - target: road_graph
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: closures
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: road_cost
+    protocol: http1
+    timeout_ms: 25
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: road_graph
+  name: road_graph
+  replicas: 8
+  workers: 128
+  routes:
+  - id: tiles
+    endpoint_name: tiles
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: closures
+  name: closures
+  replicas: 8
+  workers: 128
+  routes:
+  - id: incidents
+    endpoint_name: incidents
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: roads_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 48
+- id: road_cost
+  name: road_cost
+  replicas: 16
+  workers: 128
+  routes:
+  - id: weights
+    endpoint_name: weights
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p100: 6
+  connections:
+  - target: speeds
+    protocol: http1
+    timeout_ms: 22
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: speeds
+  name: speeds
+  replicas: 16
+  workers: 128
+  routes:
+  - id: current
+    endpoint_name: current
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: speed_db
+    protocol: postgres_simple
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: checkout
+  name: checkout
+  replicas: 12
+  workers: 128
+  routes:
+  - id: preview
+    endpoint_name: preview
+    protocol: http1
+    latency_ms:
+      p0: 49
+      p100: 49
+  connections:
+  - target: basket
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: address_book
+    protocol: http1
+    timeout_ms: 26
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: payment_options
+    protocol: http1
+    timeout_ms: 22
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: validation
+    protocol: http1
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: delivery
+    protocol: http1
+    timeout_ms: 126
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: pricing
+    protocol: http1
+    timeout_ms: 80
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: basket
+  name: basket
+  replicas: 10
+  workers: 96
+  routes:
+  - id: read
+    endpoint_name: read
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: add
+    endpoint_name: add
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: carts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: validation
+  name: validation
+  replicas: 8
+  workers: 128
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: stock
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: modifiers
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: restrictions
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: availability
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: stock
+  name: stock
+  replicas: 10
+  workers: 128
+  routes:
+  - id: batch
+    endpoint_name: batch
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p95: 3
+      p99: 5
+      p100: 9
+  connections:
+  - target: menu_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: modifiers
+  name: modifiers
+  replicas: 8
+  workers: 80
+  routes:
+  - id: validate
+    endpoint_name: validate
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: menu_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: restrictions
+  name: restrictions
+  replicas: 6
+  workers: 80
+  routes:
+  - id: apply
+    endpoint_name: apply
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p100: 1
+- id: delivery
+  name: delivery
+  replicas: 8
+  workers: 128
+  routes:
+  - id: slot
+    endpoint_name: slot
+    protocol: http1
+    latency_ms:
+      p0: 10
+      p100: 10
+  connections:
+  - target: supply
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: slots
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: prep
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: dispatch
+    protocol: http1
+    timeout_ms: 123
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: slots
+  name: slots
+  replicas: 8
+  workers: 96
+  routes:
+  - id: available
+    endpoint_name: available
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p95: 4
+      p99: 6
+      p100: 10
+  connections:
+  - target: slots_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: pricing
+  name: pricing
+  replicas: 8
+  workers: 128
+  routes:
+  - id: final
+    endpoint_name: final
+    protocol: http1
+    latency_ms:
+      p0: 27
+      p100: 27
+  connections:
+  - target: subtotal
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: discounts
+    protocol: http1
+    timeout_ms: 32
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: fees
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: tax
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: subtotal
+  name: subtotal
+  replicas: 8
+  workers: 96
+  routes:
+  - id: items
+    endpoint_name: items
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: catalog
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: discounts
+  name: discounts
+  replicas: 8
+  workers: 96
+  routes:
+  - id: apply
+    endpoint_name: apply
+    protocol: http1
+    latency_ms:
+      p0: 10
+      p100: 10
+  connections:
+  - target: credits
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: offers
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: credits
+  name: credits
+  replicas: 6
+  workers: 80
+  routes:
+  - id: balance
+    endpoint_name: balance
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: loyalty_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: tax
+  name: tax
+  replicas: 8
+  workers: 96
+  routes:
+  - id: total
+    endpoint_name: total
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: jurisdiction
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: pricing_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: jurisdiction
+  name: jurisdiction
+  replicas: 6
+  workers: 80
+  routes:
+  - id: resolve
+    endpoint_name: resolve
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: zones
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: fees
+  name: fees
+  replicas: 6
+  workers: 80
+  routes:
+  - id: final
+    endpoint_name: final
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: tariffs
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: membership
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: payment_options
+  name: payment_options
+  replicas: 6
+  workers: 96
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 6
+      p100: 6
+  connections:
+  - target: wallet
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: risk
+    protocol: http1
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: wallet
+  name: wallet
+  replicas: 6
+  workers: 80
+  routes:
+  - id: instruments
+    endpoint_name: instruments
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: wallet_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: risk
+  name: risk
+  replicas: 6
+  workers: 80
+  routes:
+  - id: screen
+    endpoint_name: screen
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: device
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: identity
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: device
+  name: device
+  replicas: 6
+  workers: 80
+  routes:
+  - id: trusted
+    endpoint_name: trusted
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: accounts_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: menu
+  name: menu
+  replicas: 12
+  workers: 128
+  routes:
+  - id: display
+    endpoint_name: display
+    protocol: http1
+    latency_ms:
+      p0: 10
+      p100: 10
+  connections:
+  - target: storefront
+    protocol: http1
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: catalog
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: dietary
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: upsell
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: offers
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: catalog
+  name: catalog
+  replicas: 8
+  workers: 128
+  routes:
+  - id: sections
+    endpoint_name: sections
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p95: 4
+      p99: 6
+      p100: 10
+  - id: prices
+    endpoint_name: prices
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p95: 4
+      p99: 6
+      p100: 10
+  connections:
+  - target: items
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: images
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: stock
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: menu_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: items
+  name: items
+  replicas: 8
+  workers: 128
+  routes:
+  - id: details
+    endpoint_name: details
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: menu_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: dietary
+  name: dietary
+  replicas: 6
+  workers: 80
+  routes:
+  - id: labels
+    endpoint_name: labels
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: allergens
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: nutrition
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: allergens
+  name: allergens
+  replicas: 6
+  workers: 80
+  routes:
+  - id: list
+    endpoint_name: list
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: diet_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: nutrition
+  name: nutrition
+  replicas: 6
+  workers: 80
+  routes:
+  - id: facts
+    endpoint_name: facts
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: diet_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: upsell
+  name: upsell
+  replicas: 8
+  workers: 96
+  routes:
+  - id: pairs
+    endpoint_name: pairs
+    protocol: http1
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: cart
+  name: cart
+  replicas: 10
+  workers: 128
+  routes:
+  - id: update
+    endpoint_name: update
+    protocol: http1
+    latency_ms:
+      p0: 10
+      p100: 10
+  connections:
+  - target: limits
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: stock
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: modifiers
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: substitutes
+    protocol: http1
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: basket
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: limits
+  name: limits
+  replicas: 6
+  workers: 80
+  routes:
+  - id: check
+    endpoint_name: check
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p100: 1
+- id: substitutes
+  name: substitutes
+  replicas: 6
+  workers: 80
+  routes:
+  - id: choices
+    endpoint_name: choices
+    protocol: http1
+    latency_ms:
+      p0: 1
+      p100: 1
+- id: tracking
+  name: tracking
+  replicas: 10
+  workers: 128
+  routes:
+  - id: status
+    endpoint_name: status
+    protocol: http1
+    latency_ms:
+      p0: 14
+      p100: 14
+  connections:
+  - target: orders
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: assignment
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: locations
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: progress
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: orders
+  name: orders
+  replicas: 8
+  workers: 128
+  routes:
+  - id: state
+    endpoint_name: state
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  - id: pending
+    endpoint_name: pending
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: orders_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: assignment
+  name: assignment
+  replicas: 8
+  workers: 128
+  routes:
+  - id: courier
+    endpoint_name: courier
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: dispatch_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: locations
+  name: locations
+  replicas: 8
+  workers: 128
+  routes:
+  - id: latest
+    endpoint_name: latest
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: drivers_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: progress
+  name: progress
+  replicas: 6
+  workers: 96
+  routes:
+  - id: stage
+    endpoint_name: stage
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: handoff
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: handoff
+  name: handoff
+  replicas: 6
+  workers: 80
+  routes:
+  - id: pickup
+    endpoint_name: pickup
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: kitchen_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: courier_gateway
+  name: courier_gateway
+  replicas: 8
+  workers: 128
+  routes:
+  - id: directions
+    endpoint_name: directions
+    protocol: http1
+    latency_ms:
+      p0: 20
+      p100: 20
+  connections:
+  - target: driver_session
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: itinerary
+    protocol: http1
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: locations
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: navigation
+    protocol: http1
+    timeout_ms: 98
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: driver_session
+  name: driver_session
+  replicas: 6
+  workers: 80
+  routes:
+  - id: verify
+    endpoint_name: verify
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: drivers_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: itinerary
+  name: itinerary
+  replicas: 6
+  workers: 96
+  routes:
+  - id: stops
+    endpoint_name: stops
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: dispatch_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+  - target: dropoff
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: dropoff
+  name: dropoff
+  replicas: 6
+  workers: 96
+  routes:
+  - id: entrance
+    endpoint_name: entrance
+    protocol: http1
+    latency_ms:
+      p0: 4
+      p100: 4
+  connections:
+  - target: geocoder
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: merchant_gateway
+  name: merchant_gateway
+  replicas: 8
+  workers: 128
+  routes:
+  - id: inbox
+    endpoint_name: inbox
+    protocol: http1
+    latency_ms:
+      p0: 16
+      p100: 16
+  connections:
+  - target: staff
+    protocol: http1
+    timeout_ms: 19
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: tickets
+    protocol: http1
+    timeout_ms: 29
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: staff
+  name: staff
+  replicas: 6
+  workers: 80
+  routes:
+  - id: authorize
+    endpoint_name: authorize
+    protocol: http1
+    latency_ms:
+      p0: 5
+      p100: 5
+  connections:
+  - target: identity
+    protocol: http1
+    timeout_ms: 16
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: tickets
+  name: tickets
+  replicas: 8
+  workers: 96
+  routes:
+  - id: open
+    endpoint_name: open
+    protocol: http1
+    latency_ms:
+      p0: 9
+      p100: 9
+  connections:
+  - target: orders
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: kitchen
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+  - target: station
+    protocol: http1
+    timeout_ms: 13
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 64
+- id: station
+  name: station
+  replicas: 6
+  workers: 80
+  routes:
+  - id: group
+    endpoint_name: group
+    protocol: http1
+    latency_ms:
+      p0: 3
+      p100: 3
+  connections:
+  - target: kitchen_db
+    protocol: postgres_simple
+    timeout_ms: 10
+    propagate_deadline: true
+    network_ms: 1
+    pool:
+      size: 20
+- id: accounts_db
+  name: accounts_db
+  workers: 160
+  max_connections: 1056
+  operations:
+  - id: session
+    operation_name: session
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: account
+    operation_name: account
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: consent
+    operation_name: consent
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: address
+    operation_name: address
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: device
+    operation_name: device
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: regions_db
+  name: regions_db
+  workers: 128
+  max_connections: 480
+  operations:
+  - id: zone
+    operation_name: zone
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: area
+    operation_name: area
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: merchants_db
+  name: merchants_db
+  workers: 192
+  max_connections: 1056
+  operations:
+  - id: schedule
+    operation_name: schedule
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: status
+    operation_name: status
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: store
+    operation_name: store
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: orders_db
+  name: orders_db
+  workers: 224
+  max_connections: 448
+  operations:
+  - id: recent
+    operation_name: recent
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: state
+    operation_name: state
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: inbox
+    operation_name: inbox
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: ranking_db
+  name: ranking_db
+  workers: 128
+  max_connections: 288
+  operations:
+  - id: taste
+    operation_name: taste
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: attributes
+    operation_name: attributes
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: ads_db
+  name: ads_db
+  workers: 96
+  max_connections: 256
+  operations:
+  - id: audience
+    operation_name: audience
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: spend
+    operation_name: spend
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: reviews_db
+  name: reviews_db
+  workers: 160
+  max_connections: 640
+  operations:
+  - id: aggregate
+    operation_name: aggregate
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: text
+    operation_name: text
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: loyalty_db
+  name: loyalty_db
+  workers: 192
+  max_connections: 992
+  operations:
+  - id: membership
+    operation_name: membership
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: saved
+    operation_name: saved
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: credit
+    operation_name: credit
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: offers_db
+  name: offers_db
+  workers: 152
+  max_connections: 384
+  operations:
+  - id: discounts
+    operation_name: discounts
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: pricing_db
+  name: pricing_db
+  workers: 160
+  max_connections: 640
+  operations:
+  - id: tariff
+    operation_name: tariff
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: tax
+    operation_name: tax
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: kitchen_db
+  name: kitchen_db
+  workers: 144
+  max_connections: 736
+  operations:
+  - id: queue
+    operation_name: queue
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: pickup
+    operation_name: pickup
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: stations
+    operation_name: stations
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: drivers_db
+  name: drivers_db
+  workers: 192
+  max_connections: 672
+  operations:
+  - id: supply
+    operation_name: supply
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: position
+    operation_name: position
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: driver
+    operation_name: driver
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: roads_db
+  name: roads_db
+  workers: 160
+  max_connections: 384
+  operations:
+  - id: closed
+    operation_name: closed
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: speed_db
+  name: speed_db
+  workers: 640
+  max_connections: 1280
+  operations:
+  - id: read
+    operation_name: read
+    protocol: postgres_simple
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: carts_db
+  name: carts_db
+  workers: 128
+  max_connections: 256
+  operations:
+  - id: load
+    operation_name: load
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: update
+    operation_name: update
+    protocol: postgres_simple
+    latency_ms:
+      p0: 4
+      p100: 4
+- id: menu_db
+  name: menu_db
+  workers: 224
+  max_connections: 704
+  operations:
+  - id: stock
+    operation_name: stock
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: price
+    operation_name: price
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: details
+    operation_name: details
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: modifiers
+    operation_name: modifiers
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: slots_db
+  name: slots_db
+  workers: 96
+  max_connections: 192
+  operations:
+  - id: slots
+    operation_name: slots
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: wallet_db
+  name: wallet_db
+  workers: 80
+  max_connections: 160
+  operations:
+  - id: tokens
+    operation_name: tokens
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+- id: diet_db
+  name: diet_db
+  workers: 80
+  max_connections: 256
+  operations:
+  - id: allergens
+    operation_name: allergens
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+  - id: nutrition
+    operation_name: nutrition
+    protocol: postgres_simple
+    latency_ms:
+      p0: 2
+      p100: 2
+- id: dispatch_db
+  name: dispatch_db
+  workers: 112
+  max_connections: 288
+  operations:
+  - id: assignment
+    operation_name: assignment
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3
+  - id: stops
+    operation_name: stops
+    protocol: postgres_simple
+    latency_ms:
+      p0: 3
+      p100: 3

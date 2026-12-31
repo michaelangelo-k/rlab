@@ -3,7 +3,6 @@ import test from "node:test";
 import { planMap, neighborhood, adjacent, mapDraft } from "./layout.js";
 
 const service = (name, ...targets) => ({
-  type: "service",
   name,
   connections: targets.map((target) => ({ target, protocol: "http1" })),
 });
@@ -26,9 +25,15 @@ test("fitting a long chain packs every actor and keeps ports on their own faces"
   const height = Math.max(...all.devices.map((d) => d.y));
   assert.ok(width / height > 1 && width / height < 2);
   assert.equal(new Set(all.devices.map((d) => d.x + ":" + d.y)).size, 782);
-  assert.deepEqual(all.wires.map((w) => [w.source, w.target]), actors.slice(1).map((_, i) => [i, i + 1]));
+  assert.deepEqual(
+    all.wires.map((w) => [w.source, w.target]),
+    actors.slice(1).map((_, i) => [i, i + 1]),
+  );
   const focused = planMap(actors, 577, true);
-  assert.deepEqual(focused.devices.map((d) => d.id), [576, 577, 578]);
+  assert.deepEqual(
+    focused.devices.map((d) => d.id),
+    [576, 577, 578],
+  );
   const [a, b] = focused.devices;
   assert.ok(focused.wires[0].path.startsWith(`M${a.x + 70} ${a.y}`));
   assert.ok(focused.wires[0].path.endsWith(` ${b.x - 70} ${b.y}`));
@@ -37,8 +42,8 @@ test("fitting a long chain packs every actor and keeps ports on their own faces"
 test("isolated demand aligns aliases and sums simultaneous rates only", () => {
   const actors = Array.from({ length: 64 }, (_, i) => service("s" + i));
   actors[42].routes = [
-    { endpoint_name: "get", local_work_ms: "0" },
-    { endpoint_name: "post", latency_ms: "19" },
+    { endpoint_name: "get", latency_ms: { p89: "1", p100: "2" } },
+    { endpoint_name: "post", latency_ms: { p99: "19" } },
   ];
   const scenario = {
     name: "test",
@@ -60,8 +65,20 @@ test("isolated demand aligns aliases and sums simultaneous rates only", () => {
     { at: 2000, rate: 19 },
     { at: 4000, rate: 0 },
   ]);
-  assert.deepEqual(demand.rows.map((r) => [r.load.peak, r.rules]), [[30, 0], [19, 1]]);
-  assert.deepEqual(demand.rows.map((r) => [r.timing, r.value]), [["Local work", "0 ms"], ["Measured", "19 ms"]]);
+  assert.deepEqual(
+    demand.rows.map((r) => [r.load.peak, r.rules]),
+    [
+      [30, 0],
+      [19, 1],
+    ],
+  );
+  assert.deepEqual(
+    demand.rows.map((r) => [r.timing, r.value]),
+    [
+      ["Response time", "2 percentiles"],
+      ["Response time", "1 percentiles"],
+    ],
+  );
   scenario.workload[2].rps = { window: "1s", points: [{ percentile: "p100", value: "30" }] };
   assert.equal(plan().demand.load.note, "Variable rate");
   assert.equal(plan().demand.rows[0].load.peak, 30);
@@ -69,7 +86,7 @@ test("isolated demand aligns aliases and sums simultaneous rates only", () => {
 });
 
 test("the selected database shows both callers to its left, in original actor coordinates", () => {
-  const catalog = { type: "postgres", name: "catalog", max_connections: "400" };
+  const catalog = { operations: [{}], name: "catalog", max_connections: "400" };
   const callers = ["search", "checkout"].map((name) => ({
     ...service(name),
     connections: [{ target: "catalog", protocol: "postgres_simple" }],
@@ -177,4 +194,39 @@ test("arrow navigation stays in the same row or column where possible", () => {
   assert.equal(adjacent(devices, 3, "ArrowLeft"), 8);
   assert.equal(adjacent(devices, 3, "ArrowRight"), 7);
   assert.equal(adjacent(devices, 8, "ArrowLeft"), 8);
+});
+
+test("every supported duration unit projects to the same millisecond axis", async () => {
+  const { ms } = await import("./layout.js");
+  assert.deepEqual(
+    ["4000us", "4000µs", "10ns", "1ps", "1h", "4ms", "0.004s"].map(ms),
+    [4, 4, 0.00001, 0.000000001, 3600000, 4, 4],
+  );
+});
+
+test("duration drag stays in a sub-millisecond scenario, including its last picosecond", async () => {
+  const { durationPs, asMs, dragRange } = await import("./timing.js");
+  const total = durationPs("250us");
+  assert.deepEqual(dragRange(total, 0.8, 0.2).map(asMs), ["0.05", "0.15"]);
+  assert.deepEqual(dragRange(total, 0.25, 1).map(asMs), ["0.0625", "0.1875"]);
+  assert.deepEqual(dragRange(1n, 1, 0.9).map(asMs), ["0", "0.000000001"]);
+});
+
+test("the WebAssembly boundary preserves fractional time, pagination and readings", async () => {
+  const { drawing } = await import("./timing.js");
+  assert.deepEqual(JSON.parse(drawing(16, { end: 10, p99_ms: 0.125 })), { end: 10, p99_ps: 125000000 });
+  assert.deepEqual(JSON.parse(drawing(7, { tick: 4.75, step: 0.25, values: [0.125] })), {
+    tick_ps: 4750000000,
+    step_ps: 250000000,
+    values: [0.125],
+  });
+});
+
+test("duration exponents project to integral coordinates without a floating-point conversion", async () => {
+  const { durationPs } = await import("./timing.js");
+  assert.equal(durationPs("4E3us"), 4000000000n);
+  assert.equal(durationPs("1e-9ms"), 1n);
+  assert.equal(durationPs("0.001us"), 1000n);
+  assert.equal(durationPs("1e-3ps"), null);
+  assert.equal(durationPs("1e1000000ms"), null);
 });

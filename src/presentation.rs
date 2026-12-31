@@ -13,6 +13,7 @@ pub use render::render;
 
 #[derive(Serialize, Deserialize)]
 struct Graph {
+    scenario_info: BTreeMap<String, Value>,
     scenarios: Vec<String>,
     journey: Option<String>,
     service: Option<String>,
@@ -23,13 +24,15 @@ struct Graph {
 
 #[derive(Serialize, Deserialize)]
 struct Workload {
+    id: String,
+    route_id: String,
     scenario: String,
     route: String,
-    start_ms: u64,
-    end_ms: u64,
+    start_ps: u64,
+    end_ps: u64,
     min_rps: u64,
     max_rps: u64,
-    deadline_ms: Option<u64>,
+    timeout_ps: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +57,8 @@ enum Receiver {
 
 #[derive(Serialize, Deserialize)]
 struct Node {
+    actor_id: String,
+    route_ids: Vec<String>,
     id: String,
     kind: String,
     replicas: Replicas,
@@ -71,15 +76,17 @@ struct Pool {
     size: usize,
     min_size: usize,
     queue_capacity: usize,
-    acquire_timeout_ms: u64,
+    acquire_timeout_ps: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Edge {
+    source_id: String,
+    target_id: String,
     source: String,
     target: String,
     protocol: String,
-    timeout_ms: u64,
+    timeout_ps: u64,
     max_attempts: usize,
     balance: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +96,9 @@ struct Edge {
 
 #[derive(Serialize, Deserialize)]
 struct Site {
+    id: String,
+    source_route_id: String,
+    target_route_id: String,
     scenario: String,
     source_route: String,
     target_route: String,
@@ -116,13 +126,15 @@ impl Projection {
                 todo.push_back(stream.entry);
                 if focus.is_none_or(|id| model.routes[stream.entry].actor == id) {
                     self.workload.push(Workload {
+                        id: stream.id.clone(),
+                        route_id: model.routes[stream.entry].id.clone(),
                         scenario: s.name.clone(),
                         route: model.routes[stream.entry].name.clone(),
                         min_rps: stream.rps.min(),
                         max_rps: stream.rps.max(),
-                        start_ms: stream.start_ms,
-                        end_ms: stream.end_ms,
-                        deadline_ms: stream.deadline_ms,
+                        start_ps: stream.start_ps,
+                        end_ps: stream.end_ps,
+                        timeout_ps: stream.timeout_ps,
                     });
                 }
             }
@@ -139,13 +151,14 @@ impl Projection {
                 if focus.is_none_or(|id| src.actor == id) {
                     self.routes.insert(route);
                 }
-                let mut after = vec![Vec::new(); s.calls[route].len()];
-                for (i, gate) in s.gates[route].iter().enumerate() {
+                let (calls, ids, gates) = s.declared_steps(route);
+                let mut after = vec![Vec::new(); calls.len()];
+                for (i, gate) in gates.iter().enumerate() {
                     for &j in &gate.unlocks {
                         after[j].push(i)
                     }
                 }
-                for (i, call) in s.calls[route].iter().enumerate() {
+                for (i, call) in calls.iter().enumerate() {
                     todo.push_back(call.target);
                     let dst = &model.routes[call.target];
                     if focus.is_some_and(|id| src.actor != id && dst.actor != id) {
@@ -160,6 +173,9 @@ impl Projection {
                             vec![]
                         })
                         .push(Site {
+                            id: ids[i].clone(),
+                            source_route_id: src.id.clone(),
+                            target_route_id: dst.id.clone(),
                             scenario: s.name.clone(),
                             source_route: src.name.clone(),
                             target_route: dst.name.clone(),
@@ -244,11 +260,13 @@ pub(crate) fn project(
     if view.routes.is_empty() {
         return Err("selected service is outside this journey".into());
     }
+    let mut route_ids = vec![Vec::new(); model.actors.len()];
     let mut routes = vec![Vec::new(); model.actors.len()];
     let mut declarations: Vec<Vec<Receiver>> = model.actors.iter().map(|_| Vec::new()).collect();
     let mut visible = BTreeSet::new();
     for &r in &view.routes {
         let route = &model.routes[r];
+        route_ids[route.actor].push(route.id.clone());
         routes[route.actor].push(route.name.clone());
         let local = route.name.split_once('.').unwrap().1.to_owned();
         let protocol = route.protocol();
@@ -283,6 +301,8 @@ pub(crate) fn project(
             let a = &model.actors[source];
             let c = &a.connections[index];
             Edge {
+                source_id: a.id.clone(),
+                target_id: model.actors[c.target].id.clone(),
                 source: a.name.clone(),
                 target: model.actors[c.target].name.clone(),
                 protocol: match c.protocol {
@@ -293,16 +313,16 @@ pub(crate) fn project(
                 balance: match c.balance {
                     Balance::RoundRobin => "round_robin",
                     Balance::Random => "random",
-                    Balance::LeastLoaded => "least_loaded",
+                    Balance::LeastOutstandingRequests => "least_outstanding_requests",
                 }
                 .into(),
-                timeout_ms: c.timeout_ms,
+                timeout_ps: c.timeout_ps,
                 max_attempts: c.retry.max_attempts,
                 pool: include_pools.then_some(Pool {
                     size: c.pool.size,
                     min_size: c.pool.min_size,
                     queue_capacity: c.pool.queue.capacity,
-                    acquire_timeout_ms: c.pool.acquire_timeout_ms,
+                    acquire_timeout_ps: c.pool.acquire_timeout_ps,
                 }),
                 calls: view.calls.remove(&(source, index)).unwrap_or_default(),
             }
@@ -329,8 +349,17 @@ pub(crate) fn project(
             vec![]
         };
         nodes.push(Node {
+            actor_id: a.id.clone(),
+            route_ids: std::mem::take(&mut route_ids[index]),
             id: a.name.clone(),
-            kind: if a.is_database() {
+            kind: if a.is_database()
+                && model
+                    .routes
+                    .iter()
+                    .any(|r| r.actor == index && r.protocol() == Protocol::Http1)
+            {
+                "mixed"
+            } else if a.is_database() {
                 "database"
             } else {
                 "service"
@@ -345,6 +374,16 @@ pub(crate) fn project(
         });
     }
     serde_json::to_value(Graph {
+        scenario_info: model
+            .scenarios
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    serde_json::json!({"duration_ps":s.duration_ps,"streams":s.workload.len()}),
+                )
+            })
+            .collect(),
         scenarios: view.scenarios,
         journey: journey.map(str::to_string),
         service: service.map(str::to_string),

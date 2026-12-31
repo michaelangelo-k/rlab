@@ -1,16 +1,34 @@
-//! Convert three kinds of names (actors, routes, journeys) to stable indices
-//! before the kernel starts. Scenario call lists are indexed by global route.
+//! Resolve labels to dense indices for execution. Stable IDs address draws
+//! and comparisons across compilations, even when those indices change.
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_yaml_ng::Value;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod decimals;
 mod scenarios;
 mod scene;
 pub(crate) mod timing;
 
-pub use timing::{Distribution, Retry, duration_ms};
+pub use timing::{Distribution, Retry, duration_ps};
 
-const DAY: u64 = 86_400_000;
+pub const MS: u64 = 1_000_000_000;
+pub const SECOND: u64 = 1000 * MS;
+pub const RANKS: u64 = 1_000_000_000_000;
+pub const DAY: u64 = 86_400 * SECOND;
+/// Exact decimal milliseconds, including time totals wider than a timestamp.
+pub fn ms(ps: impl Into<u128>) -> String {
+    let ps = ps.into();
+    let unit = u128::from(MS);
+    let whole = ps / unit;
+    let fraction = ps % unit;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    format!("{whole}.{fraction:09}")
+        .trim_end_matches('0')
+        .to_owned()
+}
 const MILLION: u64 = 1_000_000;
 
 #[derive(Debug, Clone)]
@@ -18,37 +36,27 @@ pub struct Model {
     pub actors: Vec<Actor>,
     pub routes: Vec<Route>,
     pub scenarios: Vec<Scenario>,
-    pub calibration: crate::calibration::Options,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
+    pub id: String,
     pub name: String,
     pub replicas: usize,
     pub workers: usize,
     pub queue: Queue,
-    kind: ActorKind,
+    max_connections: Option<usize>,
     pub connections: Vec<Connection>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ActorKind {
-    Service,
-    Postgres { max_connections: usize },
 }
 
 impl Actor {
     pub fn is_database(&self) -> bool {
-        matches!(self.kind, ActorKind::Postgres { .. })
+        self.max_connections.is_some()
     }
     pub fn max_connections(&self) -> Option<usize> {
-        match self.kind {
-            ActorKind::Service => None,
-            ActorKind::Postgres { max_connections } => Some(max_connections),
-        }
+        self.max_connections
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Queue {
@@ -65,17 +73,18 @@ pub enum Discipline {
     Lifo,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    pub id: String,
     pub name: String,
     pub actor: usize,
     pub latency: Distribution,
-    pub measurement: Option<timing::Measurement>,
+    pub measurement: timing::Measurement,
     pub on_disconnect: Disconnect,
     exchange: Exchange,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exchange {
     Http1 { response_class: HttpClass },
     PostgresSimple,
@@ -104,29 +113,55 @@ pub enum Disconnect {
     Continue,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
+    pub key: u64,
     pub target: usize,
     pub protocol: Protocol,
     pub pool: Pool,
-    pub timeout_ms: u64,
+    pub timeout_ps: u64,
     pub retry: Retry,
     pub balance: Balance,
-    pub dns_ttl_ms: Option<u64>,
-    pub network_ms: Distribution,
+    pub dns_ttl_ps: Option<u64>,
+    pub network_ps: Distribution,
     pub propagate_deadline: bool,
-    pub cancel_ms: u64,
+    pub cancel_ps: u64,
 }
 
 impl Connection {
-    pub fn attempt_budget_ms(&self) -> u64 {
+    fn qualify(&self, m: &Model, mut label: String) -> String {
+        let a = &m.actors[self.target];
+        if a.is_database()
+            && m.routes
+                .iter()
+                .any(|r| r.actor == self.target && r.protocol() == Protocol::Http1)
+        {
+            label.push_str(match self.protocol {
+                Protocol::Http1 => "#http1",
+                Protocol::PostgresSimple => "#postgres_simple",
+            });
+        }
+        label
+    }
+    pub fn target_label(&self, m: &Model) -> String {
+        self.qualify(m, m.actors[self.target].name.clone())
+    }
+    pub fn target_identity(&self, m: &Model) -> String {
+        format!(
+            "{}#{}",
+            m.actors[self.target].id,
+            crate::observation::protocol(self.protocol)
+        )
+    }
+
+    pub fn attempt_budget_ps(&self) -> u64 {
         let n = self.retry.max_attempts;
-        let backoff: u64 = (1..n).map(|k| self.retry.delay_ms(k, u64::MAX)).sum();
-        self.timeout_ms * n as u64 + backoff
+        let backoff: u64 = (1..n).map(|k| self.retry.delay_ps(k, u64::MAX)).sum();
+        self.timeout_ps * n as u64 + backoff
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     Http1,
@@ -139,19 +174,52 @@ pub enum Balance {
     #[default]
     RoundRobin,
     Random,
-    LeastLoaded,
+    LeastOutstandingRequests,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct Pool {
     pub size: usize,
     pub min_size: usize,
-    pub idle_timeout_ms: Option<u64>,
-    pub max_lifetime_ms: Option<u64>,
+    pub idle_timeout_ps: Option<u64>,
+    pub max_lifetime_ps: Option<u64>,
     pub idle_eviction: IdleEviction,
     pub reuse: Discipline,
     pub queue: Queue,
-    pub acquire_timeout_ms: u64,
+    pub acquire_timeout_ps: u64,
+}
+
+impl Pool {
+    // The graph shows the declared acquire timeout even for a pool
+    // without waiters. Only a queued request can start that timer.
+    fn policy(self) -> impl Eq {
+        let Self {
+            size,
+            min_size,
+            idle_timeout_ps,
+            max_lifetime_ps,
+            idle_eviction,
+            reuse,
+            queue,
+            acquire_timeout_ps,
+        } = self;
+        (
+            size,
+            min_size,
+            idle_timeout_ps,
+            max_lifetime_ps,
+            idle_eviction,
+            reuse,
+            queue,
+            (queue.capacity > 0).then_some(acquire_timeout_ps),
+        )
+    }
+}
+
+impl PartialEq for Pool {
+    fn eq(&self, other: &Self) -> bool {
+        self.policy() == other.policy()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -164,57 +232,94 @@ pub enum IdleEviction {
 
 #[derive(Debug, Clone)]
 pub struct Scenario {
+    pub pattern: crate::traffic::Pattern,
+    pub burst_gap_ps: Option<u64>,
+    pub compare: bool,
     pub name: String,
-    pub duration_ms: u64,
+    pub duration_ps: u64,
     pub seed: u64,
     pub timing: Option<crate::calibration::Fit>,
     pub workload: Vec<Stream>,
     // Qualified entries and explicit aliases for graph queries, even for empty journeys.
     pub entries: BTreeMap<String, usize>,
+    // Keep the original declarations for graph queries only on routes
+    // whose executable steps differ from their structural graph.
+    declarations: BTreeMap<usize, DeclaredSteps>,
     pub calls: Vec<Vec<Call>>,
+    pub call_ids: Vec<Vec<String>>,
     // Empty for ordinary fanout. Otherwise one gate per call declaration.
     pub gates: Vec<Vec<Gate>>,
     pub events: Vec<Event>,
+    // A worker limit at normal capacity needs no scheduled transition.
+    // The same declared limit can reduce capacity in another deployment.
+    skipped_worker_limits: Vec<Event>,
 }
 
 #[derive(Debug, Clone)]
-pub struct Stream {
-    pub entry: usize,
-    pub rps: Distribution,
-    pub window_ms: u64,
-    pub deadline_ms: Option<u64>,
-    pub start_ms: u64,
-    pub end_ms: u64,
+struct DeclaredSteps {
+    calls: Vec<Call>,
+    ids: Vec<String>,
+    gates: Vec<Gate>,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl Scenario {
+    pub(crate) fn comparison_events(&self) -> impl Iterator<Item = &Event> {
+        self.events.iter().chain(&self.skipped_worker_limits)
+    }
+
+    pub fn declared_steps(&self, route: usize) -> (&[Call], &[String], &[Gate]) {
+        match self.declarations.get(&route) {
+            Some(d) => (&d.calls, &d.ids, &d.gates),
+            None => (
+                &self.calls[route],
+                &self.call_ids[route],
+                &self.gates[route],
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    pub id: String,
+    pub key: u64,
+    pub entry: usize,
+    pub rps: Distribution,
+    pub window_ps: u64,
+    pub timeout_ps: Option<u64>,
+    pub start_ps: u64,
+    pub end_ps: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Call {
+    pub key: u64,
     pub target: usize,
     pub connection: usize,
     pub count: usize,
     pub probability_ppm: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gate {
     pub prerequisites: usize,
     pub unlocks: Vec<usize>,
-    pub budget_before_ms: u64,
+    pub budget_before_ps: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
     pub actor: usize,
-    pub start_ms: u64,
-    pub end_ms: u64,
+    pub start_ps: u64,
+    pub end_ps: u64,
     pub effect: Effect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 pub enum Effect {
     UnavailableReplicas(usize),
     LatencyMultiplier(u64),
-    ExtraMs(u64),
+    ExtraPs(u64),
     Workers(usize),
 }
 
@@ -224,15 +329,64 @@ pub fn parse(scene: &str, scenarios: &str) -> Result<Model, String> {
 
 pub(crate) fn compile(scene: &str, scenarios: &str, baseline_only: bool) -> Result<Model, String> {
     let (actors, routes) = scene::parse(scene).map_err(|e| format!("scene: {e}"))?;
-    let (scenarios, calibration) = scenarios::parse(scenarios, &actors, &routes, baseline_only)
+    finish(actors, routes, scenarios, baseline_only)
+}
+
+/// Scene-local references have already been resolved. Bind the shared
+/// scenarios and checks in the candidate's vocabulary, even for name swaps.
+pub(crate) fn compile_baseline(
+    scene: &str,
+    scenarios: &str,
+    candidate: &Model,
+    baseline_only: bool,
+) -> Result<Model, String> {
+    let (mut actors, mut routes) =
+        scene::parse(scene).map_err(|e| format!("baseline_scene: {e}"))?;
+    let actor_names: BTreeMap<_, _> = candidate.actors.iter().map(|a| (&a.id, &a.name)).collect();
+    let route_names: BTreeMap<_, _> = candidate.routes.iter().map(|r| (&r.id, &r.name)).collect();
+    // Reserve the entire candidate vocabulary, even for IDs missing in
+    // this scene. '@' cannot occur in a declared name, so a baseline-only
+    // resource can never satisfy a shared reference by accident.
+    let claimed: BTreeSet<_> = actor_names
+        .values()
+        .chain(route_names.values())
+        .copied()
+        .collect();
+    for a in &mut actors {
+        if let Some(name) = actor_names.get(&a.id) {
+            a.name.clone_from(name);
+        } else if claimed.contains(&a.name) {
+            a.name.push_str("@baseline");
+        }
+    }
+    for r in &mut routes {
+        if let Some(name) = route_names.get(&r.id) {
+            r.name.clone_from(name);
+        } else {
+            // Requalify retired operations after renaming their owner.
+            let (_, local) = r.name.split_once('.').expect("qualified route");
+            r.name = format!("{}.{local}", actors[r.actor].name);
+            if claimed.contains(&r.name) {
+                r.name.push_str("@baseline");
+            }
+        }
+    }
+    finish(actors, routes, scenarios, baseline_only).map_err(|e| format!("baseline_scene: {e}"))
+}
+
+fn finish(
+    actors: Vec<Actor>,
+    routes: Vec<Route>,
+    scenarios: &str,
+    baseline_only: bool,
+) -> Result<Model, String> {
+    let scenarios = scenarios::parse(scenarios, &actors, &routes, baseline_only)
         .map_err(|e| format!("scenarios: {e}"))?;
     let model = Model {
         actors,
         routes,
         scenarios,
-        calibration,
     };
-    crate::calibration::validate(&model)?;
     Ok(model)
 }
 
@@ -250,6 +404,29 @@ pub(crate) fn decode<T: DeserializeOwned>(text: &str) -> Result<T, String> {
                 if map.keys().any(|key| !key.is_string()) {
                     return Err("YAML keys must be strings".into());
                 }
+                for key in [
+                    "id",
+                    "name",
+                    "operation_name",
+                    "endpoint_name",
+                    "target",
+                    "alias",
+                    "journey",
+                    "entry",
+                ] {
+                    if map.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(format!("{key} must be a string"));
+                    }
+                }
+                // Deserializing straight to Vec<String> would turn a YAML
+                // number or boolean into a valid-looking call reference.
+                if let Some(after) = map.get("after")
+                    && !after
+                        .as_sequence()
+                        .is_some_and(|ids| ids.iter().all(Value::is_string))
+                {
+                    return Err("after must be a list of string call IDs".into());
+                }
                 pending.extend(map.values());
             }
             Value::Sequence(items) => pending.extend(items),
@@ -258,7 +435,10 @@ pub(crate) fn decode<T: DeserializeOwned>(text: &str) -> Result<T, String> {
             _ => {}
         }
     }
-    serde_path_to_error::deserialize(doc).map_err(|e| e.to_string())
+    // Decode from the original lexemes. The structural pass above checks duplicate
+    // keys and tags. Converting a decimal duration through f64 loses picoseconds.
+    serde_path_to_error::deserialize(serde_yaml_ng::Deserializer::from_str(text))
+        .map_err(|e| e.to_string())
 }
 
 fn name_ok(name: &str) -> Result<(), String> {
@@ -289,7 +469,7 @@ fn in_range<T: PartialOrd + std::fmt::Display>(
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub enum HttpClass {
     #[default]
     #[serde(rename = "2xx")]
@@ -302,8 +482,18 @@ pub enum HttpClass {
     ServerError,
 }
 
-// Declarations are unordered. Preserve source positions for diagnostics
-// and use lexical names for deterministic IDs, even on forward references.
+// The full ID is retained for validation and matching. Only random draws
+// use this fixed-width key. No valid component can contain a NUL delimiter.
+fn id_key(parts: &[&str]) -> u64 {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    u64::from_be_bytes(hash.finalize()[..8].try_into().unwrap())
+}
+
+// Preserve source positions for diagnostics, even after sorting by ID.
 fn indexed<T>(
     items: Vec<T>,
     collection: &str,

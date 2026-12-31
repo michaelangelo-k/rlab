@@ -11,6 +11,7 @@ import yaml
 from playwright.sync_api import expect, sync_playwright
 
 from bridge import PROJECT, Handler, Workspace
+from test_support import orders
 
 
 class AuthoringTest(unittest.TestCase):
@@ -21,14 +22,7 @@ class AuthoringTest(unittest.TestCase):
         cls.workspace = Workspace(
             PROJECT / "target/release/rlab", Path(temp.name), PROJECT / "examples"
         )
-        cls.workspace.model(
-            {
-                "name": "Exchange",
-                "docs": cls.workspace.docs("exchange"),
-                "scenario": "market_open",
-                "replicas": ["nyc_lookup=3"],
-            }
-        )
+        cls.workspace.model(orders())
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         # Finish graph reads before the temporary recordings are removed.
         server.daemon_threads = False
@@ -61,13 +55,25 @@ class AuthoringTest(unittest.TestCase):
     def field(self, name):
         return self.page.get_by_label(name, exact=True)
 
+    def anchor(self, group, latency):
+        self.page.locator(f"[data-op=open][data-k={group}]").click()
+        self.page.locator("[data-op=open][data-k=latency_ms]").click()
+        for rank in ("p0", "p89", "p100"):
+            self.field("Add percentile").fill(rank)
+            self.field("Add percentile").press("Tab")
+            self.field(rank + " (ms)").fill(latency)
+        self.page.locator("[data-op=parent]").click()
+        self.page.locator("[data-op=parent]").click()
+
     def test_build_service_and_postgres_call(self):
         self.field("Starting model").select_option("blank")
         self.click("+ Service")
         self.field("Name").fill("orders")
         # A text edit commits on blur. The toolbar must receive the first click.
+        self.anchor("routes", "5")
         self.click("+ Postgres")
         expect(self.field("Name")).to_have_value("db")
+        self.anchor("operations", "2")
         self.click("Connect from orders")
         self.field("Connect to").select_option(label="db")
         expect(self.field("Protocol")).to_have_value("postgres_simple")
@@ -76,7 +82,7 @@ class AuthoringTest(unittest.TestCase):
         self.click("+ Traffic")
         expect(self.field("Route or alias")).to_have_value("orders.get")
         self.click("Invariants")
-        # Local work overlaps the database call, so max(2, 5) = 5 ms. At 100/s
+        # The 5 ms measured response includes the 2 ms call. At 100/s
         # there is no contention and each one-second window has 100 samples.
         for name, threshold in (("too_tight", "4ms"), ("inclusive", "5ms")):
             self.click("+ Invariant")
@@ -84,9 +90,10 @@ class AuthoringTest(unittest.TestCase):
             self.field("Maximum latency").fill(threshold)
         self.click("Validate")
         expect(self.page.get_by_role("dialog")).to_contain_text("No configuration violations")
+        run = len(self.workspace.runs)
         self.click("Run simulation")
-        expect(self.field("Recording")).to_have_value("1")
-        report = self.workspace.contents(1)["report"]
+        expect(self.field("Recording")).to_have_value(str(run))
+        report = self.workspace.contents(run)["report"]
         self.assertEqual(report["requests"], 1000)
         self.assertEqual(report["failed_requests"], 0)
         self.assertEqual(report["routes"]["db.read"]["attempts"], 1000)
@@ -98,29 +105,85 @@ class AuthoringTest(unittest.TestCase):
             self.click("Export model ↓")
         return json.loads(download.value.path().read_text())
 
+    def test_replica_choices_accept_every_valid_actor_id(self):
+        self.field("Starting model").select_option("calibration")
+        self.click("Source")
+        source = self.field("scene")
+        docs = yaml.safe_load(source.input_value())
+        actor = next(a for a in docs["actors"] if a["name"] == "api")
+        # A legal ID can also be a JavaScript property name.
+        actor["id"] = "__proto__"
+        actor["replicas"] = {"min": 8, "max": 18}
+        source.fill(json.dumps(docs))
+        self.click("Scene")
+        self.field("Select actor").select_option(label="api")
+        replicas = self.field("Replicas this run")
+        expect(replicas).to_have_value("8")
+        replicas.fill("15")
+        self.click("Run…")
+        expect(self.field("api replicas")).to_have_value("15")
+        self.click("Back to model")
+        self.assertEqual(self.exported()["axes"]["__proto__"], "15")
+
+    def test_active_scenario_survives_engine_sorting_and_source_reordering(self):
+        # The file declares steady first, while slowdown sorts first in Rust.
+        self.field("Starting model").select_option("calibration")
+        self.click("Scenarios")
+        self.field("Scenario").select_option(label="slowdown")
+        self.click("Validate")
+        expect(self.field("Run scenario")).to_have_value("slowdown")
+        self.click("Back to model")
+        self.click("Source")
+        text = self.field("scenarios")
+        doc = yaml.safe_load(text.input_value())
+        doc["scenarios"].reverse()
+        text.fill(json.dumps(doc))
+        self.click("Scenarios")
+        expect(self.field("Scenario").locator("option:checked")).to_have_text("slowdown")
+        self.click("Run…")
+        expect(self.field("Run scenario")).to_have_value("slowdown")
+        run = len(self.workspace.runs)
+        self.click("Run simulation")
+        expect(self.field("Recording")).to_have_value(str(run))
+        result = self.workspace.contents(run)["report"]
+        self.assertEqual(result["scenario"], "slowdown")
+        self.assertGreater(result["failed_requests"], 0)
+
+    def test_removed_scenario_needs_a_new_selection(self):
+        self.field("Starting model").select_option("calibration")
+        self.click("Scenarios")
+        self.field("Scenario").select_option(label="slowdown")
+        self.click("Source")
+        text = self.field("scenarios")
+        text.fill(text.input_value().replace("slowdown", "incident"))
+        self.click("Scene")
+        self.click("Run…")
+        expect(self.field("Run scenario")).to_have_value("")
+        expect(self.page.get_by_role("dialog")).to_contain_text("Select a scenario.")
+        self.field("Run scenario").select_option("incident")
+        expect(self.page.get_by_role("dialog")).to_contain_text("No configuration violations")
+
     def test_measured_scenario_keeps_the_original_deployment_across_export_and_run(self):
         self.field("Starting model").select_option("calibration")
         self.field("Select actor").select_option(label="api")
         self.page.locator("[data-op=open][data-k=routes]").click()
-        expect(self.field("Timing input")).to_have_value("measured_response")
-        expect(self.field("Server time (ms)")).to_have_value("100")
-        self.field("Timing input").select_option("local_work")
-        expect(self.field("Local work (ms)")).to_have_value("")
+        self.page.locator("[data-op=open][data-k=latency_ms]").click()
+        expect(self.field("p100 (ms)")).to_have_value("100")
+        self.field("p100 (ms)").fill("101.999")
+        self.field("p100 (ms)").press("Tab")
         self.click("Undo")
-        expect(self.field("Server time (ms)")).to_have_value("100")
+        expect(self.field("p100 (ms)")).to_have_value("100")
         self.click("Source")
         baseline = self.field("scene").input_value()
         self.click("Pin as baseline")
         self.click("Scene")
         self.field("Workers per replica").fill("300")
-        self.click("Scenarios")
-        expect(self.field("Calibration baseline")).to_have_value("steady")
+
         pack = self.exported()
         self.assertEqual(pack["baseline_scene"], baseline)
         proposed = yaml.safe_load(pack["docs"]["scene"])["actors"][0]
         self.assertEqual(proposed["workers"], 300)
-        self.assertEqual(proposed["routes"][0]["latency_ms"], 100)
-        self.assertNotIn("local_work_ms", proposed["routes"][0])
+        self.assertEqual(proposed["routes"][0]["latency_ms"], {"p0": 100, "p100": 100})
         self.field("Starting model").select_option("blank")
         self.assertNotIn("baseline_scene", self.exported())
         with self.page.expect_file_chooser() as picker:
@@ -147,54 +210,42 @@ class AuthoringTest(unittest.TestCase):
         expect(self.field("Recording")).to_have_value(str(run))
         result = self.workspace.contents(run)
         self.assertEqual(result["baseline_scene"], baseline)
-        self.assertEqual(result["report"]["calibration"]["baseline"], "steady")
+        self.assertIn("paired", result["report"])
         self.assertEqual(yaml.safe_load(result["docs"]["scene"])["actors"][0]["workers"], 300)
         self.click("Build")
         self.assertEqual(self.exported()["baseline_scene"], baseline)
 
-    def rules(self, key="min"):
-        docs = self.exported()["docs"]
-        rows = yaml.safe_load(docs["invariants"])["invariants"]
-        return {r["target"]: r.get(key) for r in rows}
-
     def test_bulk_edit_matches_all_pages_and_undo(self):
+        self.click("Source")
+        self.click("invariants.yaml")
+        rules = [
+            {
+                "name": "volume" + str(i),
+                "target": "Orders.submit",
+                "metric": "success_rate",
+                "window": "1s",
+                "min": "99%",
+            }
+            for i in range(120)
+        ]
+        self.field("invariants").fill(json.dumps({"invariants": rules}))
         self.click("Invariants")
-        self.field("Filter invariants").fill("nyc_")
+        self.field("Filter invariants").fill("volume")
         self.click("Next results")
         self.click("Edit matches")
         modal = self.page.get_by_role("dialog")
-        # Every market has 24 services with eight targets per service.
         self.field("Property").select_option(label="Minimum samples")
         self.field("New value").fill("0")
-        self.click("Change 192 rules")
-        expect(modal).to_contain_text("positive whole number")
-        self.field("New value").fill("1")
-        self.click("Change 192 rules")
+        self.click("Change 120 rules")
+        expect(modal).to_contain_text("min_samples")
+        self.field("New value").fill("5")
+        self.click("Change 120 rules")
         expect(modal).not_to_be_visible()
-        samples = self.rules("min_samples")
-        self.assertEqual(sum(v == 1 for v in samples.values()), 24 * 8)
+
+        def edited():
+            result = self.exported()["docs"]["invariants"]
+            return yaml.safe_load(result)["invariants"]
+
+        self.assertEqual(edited(), [{**r, "min_samples": 5} for r in rules])
         self.click("Undo")
-        self.assertEqual(self.rules("min_samples"), dict.fromkeys(samples))
-
-        self.click("Edit matches")
-        self.field("Property").select_option(label="Minimum success rate")
-        self.field("New value").fill("101%")
-        self.click("Change 192 rules")
-        expect(modal).to_contain_text("percentage")
-        self.field("New value").fill("100%")
-        expect(modal).to_contain_text("192 matched")
-        self.click("Change 192 rules")
-        expect(modal).not_to_be_visible()
-        edited = self.rules()
-        self.assertEqual(len(edited), 14 * 24 * 8)
-        self.assertEqual(sum(v == "100%" for v in edited.values()), 24 * 8)
-        for target, rate in edited.items():
-            self.assertEqual(rate, "100%" if target.startswith("nyc_") else "99.9%", target)
-        self.click("Undo")
-        self.assertEqual(self.rules(), dict.fromkeys(edited, "99.9%"))
-        self.click("Redo")
-        self.assertEqual(self.rules(), edited)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(edited(), rules)

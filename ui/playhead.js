@@ -1,15 +1,36 @@
-import { keyFor } from "./connections.js";
+import { asPs, beforeEnd, binAt, onGrid, timeText } from "./timing.js";
+import { keyFor, poolId } from "./connections.js";
 
 export const intervalAt = (at, width, duration) =>
-  Math.max(0, Math.min(Math.ceil(duration / width) - 1, Math.floor(at / width)));
+  Math.max(0, Math.min(Math.ceil(asPs(duration) / asPs(width)) - 1, binAt(at, width)));
 export function episodes(series) {
   return series.flatMap((v, i) => (v > 0 && !series[i - 1] ? [i] : []));
 }
+// One map arrow can carry multiple protocols. Only lease grants add.
+// Keep every pool in the inspector and compute highlights from peak values.
 export function indexMotion(data) {
+  const links = new Map();
+  for (const edge of data.edges) {
+    const id = keyFor(edge);
+    const prev = links.get(id);
+    if (!prev) {
+      links.set(id, edge);
+      continue;
+    }
+    const pools = [...(prev.pools ?? [prev]), edge];
+    const aggregate = { source: edge.source, target: edge.target, pools };
+    for (const key of ["grants", "waiting", "busy", "full", "touch"]) {
+      aggregate[key] = edge[key].map((v, i) =>
+        key === "grants" ? prev[key][i] + v : Math.max(prev[key][i], v),
+      );
+    }
+    links.set(id, aggregate);
+  }
   return {
     ...data,
+    pools: new Map(data.edges.map((p) => [poolId(p), p])),
     services: new Map(data.rows.map((r) => [r.name, r])),
-    links: new Map(data.edges.map((e) => [keyFor(e), e])),
+    links,
   };
 }
 export function totalsAt(data, i) {
@@ -31,8 +52,8 @@ export function totalsAt(data, i) {
 }
 export function clock(t) {
   if (t === 0) return "0s";
-  if (t < 1000) return t + " ms";
-  return t / 1000 + "s";
+  if (t < 1000 || !Number.isInteger(t)) return timeText(t) + " ms";
+  return +(t / 1000).toFixed(3) + "s";
 }
 export const windowText = (data, i) =>
   clock(i * data.width) + " – " + clock(Math.min(data.duration, (i + 1) * data.width));
@@ -47,7 +68,8 @@ export function transport(root, data, source, update) {
   const last = data.requests.length - 1,
     starts = episodes(data.failedRequests);
   const toInterval = (t) => intervalAt(t, data.width, data.duration);
-  let at = Math.min(source.at ?? 0, data.duration - 1),
+  const finalStart = onGrid(last * data.width);
+  let at = beforeEnd(source.at ?? 0, data.duration),
     frame = 0,
     anchor = 0,
     old = -1,
@@ -79,7 +101,7 @@ export function transport(root, data, source, update) {
     at += Math.max(0, now - anchor) * Number(speed.value);
     anchor = now;
     if (at >= data.duration) {
-      at = data.duration - 1;
+      at = finalStart;
       pause();
       return;
     }
@@ -91,7 +113,7 @@ export function transport(root, data, source, update) {
       pause();
       return;
     }
-    if (at >= data.duration - 1) at = 0;
+    if (at >= finalStart) at = 0;
     anchor = performance.now();
     frame = requestAnimationFrame(advance);
     play.setAttribute("aria-label", "Pause simulation");
@@ -108,7 +130,7 @@ export function transport(root, data, source, update) {
     notify(true);
   }
   function seek(i) {
-    at = Math.max(0, Math.min(last, i)) * data.width;
+    at = onGrid(Math.max(0, Math.min(last, i)) * data.width);
     pause();
   }
   function loss() {

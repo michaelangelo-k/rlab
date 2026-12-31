@@ -1,7 +1,10 @@
 //! Built-in constraints and route objectives have different authors. Validate
 //! both once, then evaluate the same resolved predicates in run and replay.
+mod evidence;
+pub(crate) use evidence::*;
+
 use crate::experiment::capacity::{Capacity, capacity};
-use crate::input::{self, Model, Scenario, duration_ms};
+use crate::input::{self, Model, Scenario, duration_ps};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +40,7 @@ struct Rule {
     window: String,
     min: Option<String>,
     max: Option<Threshold>,
-    percentile: Option<u64>,
+    percentile: Option<String>,
     min_samples: Option<u64>,
 }
 #[derive(Deserialize)]
@@ -60,17 +63,18 @@ pub struct Rules {
     pub pool: u64,
     pub worker: (u64, u64),
     pub queue: (u64, u64),
-    objectives: Vec<Vec<Objective>>,
+    pub(crate) objectives: Vec<Vec<Objective>>,
 }
-#[derive(Clone, Serialize, Deserialize)]
-struct Objective {
-    name: String,
-    window: u64,
-    need: u64,
-    check: Check,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Objective {
+    pub(crate) name: String,
+    pub(crate) window: u64,
+    pub(crate) need: u64,
+    pub(crate) check: Check,
 }
-#[derive(Clone, Serialize, Deserialize)]
-enum Check {
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Check {
     Latency(u64, u64),
     Success(u64),
     Attempts(u64),
@@ -96,7 +100,7 @@ fn percent(s: &str) -> Result<u64, String> {
     Ok(v)
 }
 fn positive(s: &str) -> Result<u64, String> {
-    let d = duration_ms(s)?;
+    let d = duration_ps(s)?;
     if d == 0 {
         return Err("expected positive duration".into());
     }
@@ -134,8 +138,12 @@ impl Rules {
                 .position(|v| v.name == r.target)
                 .ok_or_else(|| format!("{} has unknown route {}", r.name, r.target))?;
             let check = match (r.metric, r.max, r.min.as_deref(), r.percentile) {
-                (Metric::Latency, Some(Threshold::Text(v)), None, Some(p @ 1..=100)) => {
-                    Check::Latency(p, positive(&v)?)
+                (Metric::Latency, Some(Threshold::Text(v)), None, Some(p)) => {
+                    let rank = input::timing::decimal(&p, input::RANKS / 100)?;
+                    if rank > input::RANKS {
+                        return Err("invalid percentile".into());
+                    }
+                    Check::Latency(rank, positive(&v)?)
                 }
                 (Metric::SuccessRate, None, Some(v), None) => Check::Success(percent(v)?),
                 (Metric::Attempts, Some(Threshold::Count(v)), None, None) => Check::Attempts(v),
@@ -152,6 +160,11 @@ impl Rules {
                 need,
                 check,
             });
+        }
+        // The paired analysis has a finite amount of work. Process
+        // predicates by meaning before using names for display.
+        for group in &mut objectives {
+            group.sort_by_key(|r| (r.window, r.need, r.check.clone(), r.name.clone()));
         }
         Ok(Self {
             objectives,
@@ -172,6 +185,10 @@ impl Rules {
 pub struct Findings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub database_capacity: BTreeMap<String, Capacity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<Box<crate::paired::Analysis>>,
+    pub(crate) objectives: BTreeMap<String, ObjectiveEvidence>,
+    pub(crate) gaps: Vec<Gap>,
     pub occurrences: u64,
     pub violations: BTreeMap<String, Finding>,
     pub insufficient: Vec<String>,
@@ -179,26 +196,24 @@ pub struct Findings {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Finding {
-    pub first_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_end_ms: Option<u64>,
+    pub(crate) subject: Option<Builtin>,
+    pub first_ps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_end_ps: Option<u64>,
     pub occurrences: u64,
     pub evidence: String,
 }
-// A missing user objective cannot establish recovery. An unrelated
-// objective without samples does not erase a demonstrated deadline.
-pub(crate) fn sufficient(reasons: &[String], key: &str) -> bool {
-    reasons.iter().all(|reason| {
-        reason.starts_with("user.")
-            && !reason
-                .strip_prefix(key)
-                .is_some_and(|tail| tail.starts_with(' '))
-    })
-}
 impl Findings {
-    pub fn supports_absence(&self, key: &str) -> bool {
-        !self.violations.contains_key(key) && sufficient(&self.insufficient, key)
+    pub(crate) fn gap(&mut self, kind: Gap, reason: String) {
+        if !self.gaps.contains(&kind) {
+            self.gaps.push(kind);
+        }
+        if !self.insufficient.contains(&reason) {
+            self.insufficient.push(reason);
+        }
     }
+
     pub fn check_limit(&self, previous: usize) -> Result<usize, String> {
         let total = previous + self.violations.len();
         if total > 50_000 {
@@ -211,16 +226,28 @@ impl Findings {
 
     // Multiple steps may exercise the same configured edge. Count one
     // exposure per named path, even if it is visited more than once.
-    fn configuration_failure(&mut self, key: String, why: impl FnOnce() -> String) {
+    fn configuration_failure(
+        &mut self,
+        subject: Builtin,
+        key: String,
+        why: impl FnOnce() -> String,
+    ) {
         if !self.violations.contains_key(&key) {
-            self.fail(key, None, why);
+            self.fail(|| subject, key, None, why);
         }
     }
 
-    pub fn fail(&mut self, key: String, time: Option<u64>, why: impl FnOnce() -> String) {
+    pub fn fail(
+        &mut self,
+        subject: impl FnOnce() -> Builtin,
+        key: String,
+        time: Option<u64>,
+        why: impl FnOnce() -> String,
+    ) {
         let e = self.violations.entry(key).or_insert_with(|| Finding {
-            first_ms: time,
-            window_end_ms: None,
+            subject: Some(subject()),
+            first_ps: time,
+            window_end_ps: None,
             occurrences: 0,
             evidence: why(),
         });
@@ -233,9 +260,9 @@ impl Findings {
 // path is stronger evidence than one requiring a probabilistic call.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Budget {
-    ms: u64,
+    timeout_ps: u64,
     conditional: bool,
-    cancel_ms: u64,
+    cancel_ps: u64,
 }
 
 struct Reservation<'a> {
@@ -247,18 +274,18 @@ struct Reservation<'a> {
 
 impl<'a> Reservation<'a> {
     fn new(call: &'a input::Call, conn: &'a input::Connection, gate: Option<&input::Gate>) -> Self {
-        let before = gate.map_or(0, |g| g.budget_before_ms);
+        let before = gate.map_or(0, |g| g.budget_before_ps);
         Self {
             call,
             conn,
             before,
-            span: before + conn.attempt_budget_ms(),
+            span: before + conn.attempt_budget_ps(),
         }
     }
 
     fn evidence(&self, budget: Budget, visible: bool, receiver: &input::Route) -> String {
-        let deadline = budget.ms;
-        let timeout = self.conn.timeout_ms;
+        let deadline = budget.timeout_ps;
+        let timeout = self.conn.timeout_ps;
         let n = self.conn.retry.max_attempts;
         let backoff = self.span - self.before - n as u64 * timeout;
         let mut why = String::new();
@@ -266,11 +293,16 @@ impl<'a> Reservation<'a> {
             why.push_str("Conditional path. ");
         }
         why.push_str(&format!(
-            "{}ms for prerequisites + {n} x {timeout}ms + {backoff}ms backoff = {}ms. Caller allows {deadline}ms.",
-            self.before, self.span
+            "{}ms for prerequisites + {n} x {}ms + {}ms backoff = {}ms. Caller allows {}ms.",
+            input::ms(self.before),
+            input::ms(timeout),
+            input::ms(backoff),
+            input::ms(self.span),
+            input::ms(deadline)
         ));
         if visible && self.conn.propagate_deadline {
             let last = deadline.saturating_sub(self.span - timeout);
+            let (last, deadline) = (input::ms(last), input::ms(deadline));
             why.push_str(&format!(" Forwarding caps the chain at {deadline}ms. If earlier steps use their full budgets, {last}ms remain for the last attempt."));
         }
         let route = &receiver.name;
@@ -278,12 +310,12 @@ impl<'a> Reservation<'a> {
             why.push_str(&format!(" {route} enforces the deadline."));
         } else if receiver.on_disconnect == input::Disconnect::Continue {
             why.push_str(&format!(" {route} may continue after disconnect."));
-        } else if budget.cancel_ms == 0 {
+        } else if budget.cancel_ps == 0 {
             why.push_str(&format!(" {route} cancels on disconnect."));
         } else {
             why.push_str(&format!(
                 " Cancellation reaches {route} {}ms after disconnect.",
-                budget.cancel_ms
+                input::ms(budget.cancel_ps)
             ));
         }
         why
@@ -292,7 +324,7 @@ impl<'a> Reservation<'a> {
 
 pub fn static_checks(m: &Model, s: &Scenario) -> Result<Findings, String> {
     let fixed = BTreeMap::new();
-    let database_capacity = capacity(m, &fixed, &fixed, None);
+    let database_capacity = capacity(m, &fixed, None);
     let mut f = configuration_checks(m, s, &database_capacity)?;
     f.database_capacity = database_capacity;
     Ok(f)
@@ -300,21 +332,34 @@ pub fn static_checks(m: &Model, s: &Scenario) -> Result<Findings, String> {
 
 // A plan shares the database bounds across all its scenarios. A concrete
 // run attaches the bounds to each report, including deployments that fit.
-pub(crate) fn configuration_checks(
+pub(crate) fn configuration_checks<'a>(
     m: &Model,
     s: &Scenario,
-    databases: &BTreeMap<String, Capacity>,
+    databases: impl IntoIterator<Item = (&'a String, &'a Capacity)>,
 ) -> Result<Findings, String> {
     let mut f = Findings::default();
     for (name, db) in databases {
         if let Some(evidence) = db.violation() {
-            f.fail(format!("database_pools_fit_capacity {name}"), None, || {
-                evidence
-            });
+            f.fail(
+                || {
+                    Builtin::Capacity(
+                        m.actors
+                            .iter()
+                            .find(|a| &a.name == name)
+                            .unwrap()
+                            .id
+                            .clone(),
+                    )
+                },
+                format!("database_pools_fit_capacity {name}"),
+                None,
+                || evidence,
+            );
         }
     }
     // Forward visible deadline caps in topological order. MAX denotes no receiver timer.
-    let mut budgets: Vec<BTreeMap<(&str, bool), Budget>> = vec![BTreeMap::new(); m.routes.len()];
+    let mut budgets: Vec<BTreeMap<(Option<usize>, bool), Budget>> =
+        vec![BTreeMap::new(); m.routes.len()];
     let mut limits = vec![BTreeSet::new(); m.routes.len()];
     let mut work = 0;
     let mut charge = |n: usize| -> Result<(), String> {
@@ -338,16 +383,14 @@ pub(crate) fn configuration_checks(
         .collect();
     for w in &s.workload {
         let visible = m.routes[w.entry].on_disconnect == input::Disconnect::Cancel;
-        limits[w.entry].insert((w.deadline_ms.filter(|_| visible).unwrap_or(u64::MAX), false));
-        if let Some(t) = w.deadline_ms {
+        limits[w.entry].insert((w.timeout_ps.filter(|_| visible).unwrap_or(u64::MAX), false));
+        if let Some(t) = w.timeout_ps {
             let incoming = Budget {
-                ms: t,
+                timeout_ps: t,
                 conditional: false,
-                cancel_ms: 0,
+                cancel_ps: 0,
             };
-            let client = budgets[w.entry]
-                .entry(("client", visible))
-                .or_insert(incoming);
+            let client = budgets[w.entry].entry((None, visible)).or_insert(incoming);
             *client = (*client).min(incoming);
         }
     }
@@ -371,14 +414,14 @@ pub(crate) fn configuration_checks(
             for &(cap, conditional) in &caps {
                 charge(1)?;
                 let budget = if conn.propagate_deadline {
-                    conn.timeout_ms.min(cap)
+                    conn.timeout_ps.min(cap)
                 } else {
-                    conn.timeout_ms
+                    conn.timeout_ps
                 };
                 let next = Budget {
-                    ms: budget,
+                    timeout_ps: budget,
                     conditional: conditional || c.probability_ppm < 1_000_000,
-                    cancel_ms: conn.cancel_ms,
+                    cancel_ps: conn.cancel_ps,
                 };
                 let forwarded = if conn.propagate_deadline {
                     budget
@@ -387,12 +430,12 @@ pub(crate) fn configuration_checks(
                 };
                 limits[c.target].insert((forwarded, next.conditional));
                 let t = budgets[c.target]
-                    .entry((&r.name, conn.propagate_deadline))
+                    .entry((Some(i), conn.propagate_deadline))
                     .or_insert(next);
                 *t = (*t).min(next);
                 // A larger cap can only add evidence if it might
                 // remove a dependency on an optional ancestor.
-                if budget == conn.timeout_ms && (!conditional || c.probability_ppm < 1_000_000) {
+                if budget == conn.timeout_ps && (!conditional || c.probability_ppm < 1_000_000) {
                     break;
                 }
             }
@@ -436,15 +479,18 @@ pub(crate) fn configuration_checks(
         }
         for reservation in reservations.into_values() {
             let conn = reservation.conn;
-            let dst = &m.routes[reservation.call.target].name;
-            let acquisition = conn.pool.acquire_timeout_ms;
-            if conn.pool.queue.capacity > 0 && acquisition > conn.timeout_ms {
+            let target = &m.routes[reservation.call.target];
+            let dst = &target.name;
+            let acquisition = conn.pool.acquire_timeout_ps;
+            if conn.pool.queue.capacity > 0 && acquisition > conn.timeout_ps {
                 f.configuration_failure(
+                    Builtin::Acquisition(r.id.clone(), target.id.clone()),
                     format!("connection_acquisition_fits_timeout {} -> {dst}", r.name),
                     || {
                         format!(
-                            "Pool wait {acquisition}ms exceeds the {}ms attempt timeout",
-                            conn.timeout_ms
+                            "Pool wait {}ms exceeds the {}ms timeout",
+                            input::ms(acquisition),
+                            input::ms(conn.timeout_ps)
                         )
                     },
                 );
@@ -454,8 +500,15 @@ pub(crate) fn configuration_checks(
             for (&(src, visible), &budget) in &budgets[i] {
                 // A shorter last attempt can still make the caller time out.
                 // Compare the nominal chain even when forwarding clips it.
-                if reservation.span > budget.ms {
+                if reservation.span > budget.timeout_ps {
+                    let source = src.map(|j| &m.routes[j]);
+                    let src = source.map_or("client", |r| r.name.as_str());
                     f.configuration_failure(
+                        Builtin::Budget(
+                            source.map(|r| r.id.clone()),
+                            r.id.clone(),
+                            target.id.clone(),
+                        ),
                         format!("retry_budget_fits_deadline {src} -> {} -> {dst}", r.name),
                         || reservation.evidence(budget, visible, r),
                     );
@@ -469,26 +522,31 @@ pub(crate) fn configuration_checks(
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Samples {
-    last_ms: u64,
+    last_ps: u64,
     pending: bool,
     pub count: u64,
     pub failed: u64,
     pub latency: BTreeMap<u64, u64>,
 }
 impl Samples {
-    pub fn record(&mut self, ok: bool, ms: u64) {
+    pub fn record(&mut self, ok: bool, latency_ps: u64) {
         self.count += 1;
         if ok {
-            *self.latency.entry(ms).or_default() += 1
+            *self.latency.entry(latency_ps).or_default() += 1
         } else {
             self.failed += 1
         }
     }
     pub fn percentile(&self, p: u64) -> Option<u64> {
-        let mut rank = ((self.count - self.failed) * p).div_ceil(100);
-        for (&ms, &n) in &self.latency {
+        self.by_rank(p * (input::RANKS / 100))
+    }
+    fn by_rank(&self, p: u64) -> Option<u64> {
+        let mut rank = ((self.count - self.failed) as u128 * p as u128)
+            .div_ceil(input::RANKS as u128)
+            .max(1) as u64;
+        for (&latency_ps, &n) in &self.latency {
             if rank <= n {
-                return Some(ms);
+                return Some(latency_ps);
             }
             rank -= n;
         }
@@ -511,15 +569,15 @@ impl Windows {
                 .collect(),
         }
     }
-    pub fn record(&mut self, route: usize, start: u64, ok: bool, ms: u64) {
+    pub fn record(&mut self, route: usize, start: u64, ok: bool, latency_ps: u64) {
         for (rule, w) in &mut self.slots[route] {
             let key = start / rule.window;
             if !w.contains_key(&key) {
                 self.buckets += 1;
             }
             let bucket = w.entry(key).or_default();
-            bucket.last_ms = bucket.last_ms.max(start + ms);
-            bucket.record(ok, ms);
+            bucket.last_ps = bucket.last_ps.max(start + latency_ps);
+            bucket.record(ok, latency_ps);
         }
     }
     pub fn over_budget(&self) -> bool {
@@ -541,6 +599,7 @@ impl Windows {
         for (id, slots) in self.slots.into_iter().enumerate() {
             for (r, windows) in slots {
                 let key = format!("user.{} {}", r.name, m.routes[id].name);
+                let mut results = Vec::with_capacity(windows.len());
                 if final_frame && windows.is_empty() {
                     f.insufficient.push(format!("{key} has no observations"));
                 }
@@ -549,27 +608,49 @@ impl Windows {
                     if s.pending || (!final_frame && start.saturating_add(r.window) > until) {
                         continue;
                     }
-                    let end = start.saturating_add(r.window).min(until);
+                    // Launch windows are part of the predicate. Each deployment
+                    // can drain at a different instant without changing the window.
+                    let end = start.saturating_add(r.window);
                     let n = if matches!(r.check, Check::Latency(..)) {
                         s.count - s.failed
                     } else {
                         s.count
                     };
+                    let latency_ps = match r.check {
+                        Check::Latency(p, _) => s.by_rank(p),
+                        _ => None,
+                    };
+                    let mut observation = WindowEvidence {
+                        start_ps: start,
+                        end_ps: end,
+                        eligible: n,
+                        attempts: s.count,
+                        failures: s.failed,
+                        latency_ps,
+                        outcome: Outcome::Insufficient,
+                    };
                     if n < r.need {
+                        results.push(observation);
                         f.insufficient.push(format!(
-                            "{key} at {start}ms has {n} eligible samples, needs {}",
+                            "{key} at {}ms has {n} eligible samples, needs {}",
+                            input::ms(start),
                             r.need
                         ));
                         continue;
                     }
                     let message = match r.check {
-                        Check::Latency(p, max) => s.percentile(p).filter(|v| *v > max).map(|v| {
+                        Check::Latency(p, max) => latency_ps.filter(|v| *v > max).map(|v| {
                             let slow: u64 = s
                                 .latency
                                 .range((std::ops::Bound::Excluded(max), std::ops::Bound::Unbounded))
                                 .map(|(_, n)| *n)
                                 .sum();
-                            format!("p{p} was {v}ms. {slow} of {n} exceeded {max}ms")
+                            format!(
+                                "p{} was {}ms. {slow} of {n} exceeded {}ms",
+                                p as f64 / (input::RANKS / 100) as f64,
+                                input::ms(v),
+                                input::ms(max)
+                            )
                         }),
                         Check::Success(min) => ((s.count - s.failed) * 1_000_000 < s.count * min)
                             .then(|| {
@@ -587,24 +668,44 @@ impl Windows {
                             (s.failed > max).then(|| format!("{} failures, limit {max}", s.failed))
                         }
                     };
+                    observation.outcome = if message.is_some() {
+                        Outcome::Failed
+                    } else {
+                        Outcome::Passed
+                    };
+                    results.push(observation);
                     if let Some(msg) = message {
-                        let at = s.last_ms.max(end - 1);
+                        let at = s.last_ps.max(end.min(until) - 1);
                         decision(at);
                         let entry = f.violations.entry(key.clone()).or_insert_with(|| Finding {
-                            first_ms: None,
-                            window_end_ms: None,
+                            subject: None,
+                            first_ps: None,
+                            window_end_ps: None,
                             occurrences: 0,
                             evidence: String::new(),
                         });
                         entry.occurrences += 1;
                         f.occurrences += 1;
-                        if entry.first_ms.is_none_or(|t| at < t) {
-                            entry.first_ms = Some(at);
-                            entry.window_end_ms = Some(end);
-                            entry.evidence = format!("{msg} for starts in [{start}, {end})ms");
+                        if entry.first_ps.is_none_or(|t| at < t) {
+                            entry.first_ps = Some(at);
+                            entry.window_end_ps = Some(end);
+                            entry.evidence = format!(
+                                "{msg} for starts in [{}, {})ms",
+                                input::ms(start),
+                                input::ms(end)
+                            );
                         }
                     }
                 }
+                f.objectives.insert(
+                    r.name.clone(),
+                    ObjectiveEvidence {
+                        route_id: m.routes[id].id.clone(),
+                        key,
+                        rule: r,
+                        windows: results,
+                    },
+                );
             }
         }
     }

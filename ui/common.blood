@@ -49,7 +49,6 @@ pub fn sheet(s: Sheet) -> str {
 
 @derive(std.Json)
 pub struct Shell {
-    grouped: bool
     title: str
     scenario: str
     current: str
@@ -58,8 +57,8 @@ pub struct Shell {
     runs: Vec<Item>
     service: str
     services: Vec<Item>
-    tick: u64
-    end: u64
+    tick_ps: u64
+    end_ps: u64
 }
 
 pub fn options(items: Vec<Item>, selected: str) -> str {
@@ -89,7 +88,7 @@ pub fn shell(s: Shell) -> str {
     <main id='main' tabindex='-1'>")
     if s.current=="Investigate" {
         h.push("<div id='page' class='network'></div>")
-        let lens = if s.grouped { "Impact" } else { "Trace" }
+        let lens = "Trace"
         h.push("<div class='lab' aria-label='State inspector' hidden><div class='inspect-title'><button class='ghost compact' data-do='catalog'>Index</button><span>State inspector</span><button id='map-request' hidden>Follow on map</button><button data-do='dismiss' aria-label='Close state inspector' title='Close · Esc'>×</button></div>
         <aside id='library'><div id='outcome'></div><div id='catalog'></div></aside>
         <div class='replay'>
@@ -103,7 +102,7 @@ pub fn shell(s: Shell) -> str {
         <div id='lens'><div id='picture'></div><div id='detail'></div></div>
         <div id='probe'></div>
         <div class='timeline'><div class='row control'><button data-do='play' id='play' aria-label='Play replay' disabled>▶</button>
-        <button data-do='step' data-value='-1' aria-label='Previous millisecond'>←</button><input id='clock' type='number' aria-label='Time in milliseconds' min='0' max='${s.end-1}' value='${s.tick}'><b>ms</b><button data-do='step' data-value='1' aria-label='Next millisecond'>→</button>
+        <button data-do='step' data-value='-1' aria-label='Previous millisecond'>←</button><input id='clock' type='number' aria-label='Time in milliseconds' min='0' max='${at_ms(s.end_ps-1)}' step='any' value='${at_ms(s.tick_ps)}'><b>ms</b><button data-do='step' data-value='1' aria-label='Next millisecond'>→</button>
         <button data-do='first' id='first'>First failure</button><button data-do='pin' id='pin'>Pin time</button><span class='push' id='bucket'></span><button data-do='zoom' id='zoom'>Show full run</button></div>
         <div id='trace'></div></div></div></div>")
     } else {

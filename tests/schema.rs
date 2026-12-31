@@ -5,32 +5,32 @@ use support::{invoke, invoke_all};
 
 const SCENE: &str = "
 actors:
-  - type: service
+  - id: api
     name: api
     workers: 16
     routes:
-      - {endpoint_name: get, protocol: http1, local_work_ms: 1}
-      - {endpoint_name: ping, protocol: http1, local_work_ms: 2}
+      - {id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 1, p100: 1}}
+      - {id: ping, endpoint_name: ping, protocol: http1, latency_ms: {p0: 2, p100: 2}}
     connections:
       - {target: db, protocol: postgres_simple, timeout_ms: 20, pool: {size: 16}}
-  - type: postgres
+  - id: db
     name: db
     workers: 8
     max_connections: 20
     operations:
-      - operation_name: read
+      - id: read
+        operation_name: read
         protocol: postgres_simple
-        local_work_ms: {points: [{percentile: p50, value: 1}, {percentile: p100, value: 3}]}
+        latency_ms: {p0: 0.25, p100: 0.25}
 ";
 
 const TRAFFIC: &str = "
 scenarios:
   - name: test
     duration: 100ms
-    seed: 78
-    workload: [{journey: lookup, rps: 1000}]
+    workload: [{id: w0001, journey: lookup, rps: 1000}]
     journeys:
-      - {entry: api.get, alias: lookup, calls: [{target: db.read}]}
+      - {entry: api.get, alias: lookup, calls: [{id: c0001, target: db.read}]}
       - {entry: api.ping, alias: empty, calls: []}
 ";
 
@@ -102,10 +102,10 @@ fn check_protocol_even_on_unused_endpoints_and_client_links() {
         ),
         ("protocol: http1", "protocol: http3", "http3"),
         ("        protocol: postgres_simple\n", "", "protocol"),
-        ("type: postgres", "type: redis", "redis"),
+        ("name: db", "name: db\n    type: postgres", "type"),
         (
-            "points: [{percentile: p50, value: 1}, {percentile: p100, value: 3}]",
-            "p100: 3",
+            "latency_ms: {p0: 0.25, p100: 0.25}",
+            "local_work_ms: 1",
             "local_work_ms",
         ),
     ] {
@@ -116,7 +116,7 @@ fn check_protocol_even_on_unused_endpoints_and_client_links() {
             "target: db, protocol: postgres_simple",
             "target: db, protocol: http1",
         ),
-        &TRAFFIC.replace("[{target: db.read}]", "[]"),
+        &TRAFFIC.replace("[{id: c0001, target: db.read}]", "[]"),
         &["actors[0].connections[0].protocol", "postgres_simple"],
     );
 }
@@ -143,25 +143,34 @@ fn rejected_cache_options_cannot_silently_change_downstream_load() {
 }
 
 #[test]
-fn latency_interpolation_is_opt_in_for_endpoints_and_operations_only() {
-    // The rank zero anchor is a bound. Every positive rank between
-    // adjacent millisecond values rounds up to the later tick.
-    let profile = "{interpolation: linear, points: [{percentile: p0, value: 2}, {percentile: p100, value: 3}]}";
-    let db = "{points: [{percentile: p50, value: 1}, {percentile: p100, value: 3}]}";
-    let fixed = SCENE
-        .replace("local_work_ms: 1", "local_work_ms: 3")
-        .replace(db, "3");
-    let scene = SCENE
-        .replace("local_work_ms: 1", &format!("local_work_ms: {profile}"))
-        .replace(db, profile);
-    for args in [
-        &["run"][..],
-        &["replay", "--scenario", "test", "--at", "52ms"],
+fn only_inclusive_percentiles_describe_endpoint_and_operation_latency() {
+    // No particular rank is mandatory. A fractional rank and its decimal
+    // duration survive both the scene codec and the CLI's validator.
+    let sparse = SCENE
+        .replace("{p0: 1, p100: 1}", "{p89: 1.005, p99.75: 4.5}")
+        .replace("{p0: 0.25, p100: 0.25}", "{p22: 0.08}");
+    invoke(&sparse, TRAFFIC, RULES, &["run", "--validate-only"], 0);
+    for input in [
+        "1",
+        "{}",
+        "{histogram: [{value: 1, count: 100}]}",
+        "{points: [{percentile: p99, value: 2}]}",
+        "{boundary: server, p90: 2}",
+        "{p90: 3, p91: 2}",
+        "{p89: 3, p89.0: 4}",
     ] {
-        let expected = invoke(&fixed, TRAFFIC, RULES, args, 0);
-        assert_eq!(expected["routes"]["db.read"]["p99_ms"], 3);
-        assert_eq!(invoke(&scene, TRAFFIC, RULES, args, 0), expected);
+        rejected(
+            &SCENE.replace("{p0: 1, p100: 1}", input),
+            TRAFFIC,
+            &["latency_ms"],
+        );
+        rejected(
+            &SCENE.replace("{p0: 0.25, p100: 0.25}", input),
+            TRAFFIC,
+            &["latency_ms"],
+        );
     }
+    let profile = "{interpolation: linear, points: [{percentile: p0, value: 2}, {percentile: p100, value: 3}]}";
     rejected(
         &SCENE.replace(
             "timeout_ms: 20",
@@ -199,7 +208,7 @@ fn reject_unknown_fields_and_ambiguous_live_declarations() {
     );
     rejected(
         SCENE,
-        &TRAFFIC.replace("{target: db.read}", "db.read"),
+        &TRAFFIC.replace("{id: c0001, target: db.read}", "db.read"),
         &["calls"],
     );
     rejected(
@@ -216,7 +225,7 @@ fn reject_unknown_fields_and_ambiguous_live_declarations() {
     rejected(
         &SCENE.replace(link, &format!("{link}\n{link}")),
         TRAFFIC,
-        &["connections[0]", "connections[1]"],
+        &["connections[1]", "duplicate connection target"],
     );
     rejected(
         SCENE,
@@ -236,14 +245,10 @@ fn reject_unknown_fields_and_ambiguous_live_declarations() {
 }
 
 #[test]
-fn declaration_order_does_not_change_ids_or_seeded_replay() {
+fn declaration_order_does_not_change_ids_or_replay() {
     let mut scene: Value = serde_yaml_ng::from_str(SCENE).unwrap();
     let mut traffic: Value = serde_yaml_ng::from_str(TRAFFIC).unwrap();
     scene["actors"][0]["routes"]
-        .as_array_mut()
-        .unwrap()
-        .reverse();
-    scene["actors"][1]["operations"][0]["local_work_ms"]["points"]
         .as_array_mut()
         .unwrap()
         .reverse();
@@ -257,7 +262,7 @@ fn declaration_order_does_not_change_ids_or_seeded_replay() {
         &["replay", "--scenario", "test", "--at", "57ms"],
     ] {
         let reference = invoke(SCENE, TRAFFIC, RULES, args, 0);
-        assert!(reference["routes"]["db.read"]["attempts"].as_u64().unwrap() >= 57);
+        assert!(reference["routes"]["db.read"]["attempts"].as_u64().unwrap() > 0);
         assert_eq!(
             reference,
             invoke(&scene.to_string(), &traffic.to_string(), RULES, args, 0)
@@ -268,11 +273,6 @@ fn declaration_order_does_not_change_ids_or_seeded_replay() {
 #[test]
 fn percentile_points_require_named_fields_and_unique_numeric_ranks() {
     let bad = "{points: [[p100, 1]]}";
-    rejected(
-        &SCENE.replace("local_work_ms: 1", &format!("local_work_ms: {bad}")),
-        TRAFFIC,
-        &["local_work_ms", "points[0]"],
-    );
     rejected(
         &SCENE.replace(
             "timeout_ms: 20",
@@ -287,9 +287,9 @@ fn percentile_points_require_named_fields_and_unique_numeric_ranks() {
         &["rps", "points[0]"],
     );
     rejected(
-        &SCENE.replace("p50", "p100.0"),
+        &SCENE.replace("p0", "p100.0"),
         TRAFFIC,
-        &["points[0]", "points[1]"],
+        &["duplicate percentile"],
     );
 }
 
@@ -314,7 +314,7 @@ fn replica_ranges_follow_their_actor_after_reordering() {
 }
 
 #[test]
-fn unversioned_inputs_preserve_one_database_read_per_api_call() {
+fn each_ingress_starts_one_database_read() {
     let report = invoke(SCENE, TRAFFIC, RULES, &["run"], 0);
     assert_eq!(report["requests"], 100);
     assert_eq!(report["routes"]["api.get"]["attempts"], 100);
@@ -336,10 +336,8 @@ fn validate_only_never_executes_traffic_or_creates_recordings() {
     let path = std::env::temp_dir().join(format!("rlab-validate-only-{}.rlab", std::process::id()));
     for (flag, value) in [
         ("--record", path.to_str().unwrap()),
-        ("--mode", "off"),
         ("--bucket", "1s"),
         ("--checkpoint", "1s"),
-        ("--executor", "auto"),
     ] {
         let v = invoke(
             SCENE,

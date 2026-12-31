@@ -1,217 +1,306 @@
-# Calibrating inclusive response times
+# From response percentiles to matched experiments
 
-An API has a measured duration of 100 ms, including one required 80 ms
-dependency. The 20 ms difference is how much time the API can spend
-outside that call. It does not tell us when the API dispatches it.
-If the dependency gets 20 ms slower, the API can finish in 100 ms or
-take 120 ms. With a 110 ms deadline that distinction changes whether
-a user gets a response.
+A route's `latency_ms` is measured from arrival at its receiver until that receiver produces a result. It includes the admission queue and the downstream calls it joins. A caller's wait to acquire a connection and its outbound network delay belong to the caller. A timeout ends that caller's wait. It supplies no upper bound on the receiver's work.
 
-The [runnable experiment](../../examples/calibration) isolates this
-ambiguity. The API has 240 workers, the dependency has 200 and their
-connection pool has 200 slots. One new request starts per millisecond.
-This leaves enough headroom to distinguish dispatch timing from queueing.
+A route can report only `latency_ms: {p89: 12.5}`. This says at least 89% of the measured responses finish by 12.5 ms. The remainder could all finish by 20 ms or as many as 11% could reach 20 ms. RLab keeps the supplied observations separate from the rest of the curve it infers. See [the quantile construction](curves.md).
 
-| Dispatch after admission | Baseline finish | Finish if allowed to complete after slowdown | Requests that time out per seed |
-| ---: | ---: | ---: | ---: |
-| 0 ms | 100 ms | 100 ms | 0 / 1,000 |
-| 9 ms | 100 ms | 109 ms | 0 / 1,000 |
-| 10 ms | 100 ms | 110 ms | 1,000 / 1,000 |
-| 20 ms | 100 ms | 120 ms | 1,000 / 1,000 |
+## Why several explanations matter
 
-The kernel processes deadline timers before replies on the same tick.
-Measuring the time from admission to dispatch would distinguish these
-explanations. Repeating the simulation with more seeds cannot recover
-that missing measurement.
+In the [worked example](../../examples/calibration/scene.yaml), the parent takes 100 ms including an 80 ms child. With sufficient workers and an idle connection pool, three schedules agree on the measured durations.
 
-## The baseline and the change
+| Parent starts the child | Parent finishes own processing | Child replies | Parent completion with a 20 ms child slowdown |
+|---:|---:|---:|---:|
+| 0 ms | 100 ms | 80 ms | 100 ms |
+| 10 ms | 100 ms | 90 ms | 110 ms |
+| 20 ms | 20 ms | 100 ms | 120 ms |
 
-`latency_ms` measures the time through an operation, including the calls
-it waits for. Use `local_work_ms` when the only known input is the time
-the operation spends on its own work. An endpoint or database operation
-takes exactly one. This distinction prevents double charging a caller
-that spends most of its time waiting for a dependency.
+The last column describes completion without interruption. With a 110 ms timeout the second and third schedules time out. Expiry wins equality. An extra 9 ms would leave even the last schedule inside the timeout.
 
-The [application layer](../../src/api.rs) first compiles the candidate,
-including its events. A separate compilation resolves the baseline
-against its own resources. This allows a new deployment with three
-replicas to test losing two of them even if the original had only one.
-A single scenario doubles as the baseline with its events removed.
-For several scenarios, choose an event-free `calibration.baseline`.
-For deployment changes, supply the old deployment as `--baseline-scene`.
-Otherwise the current scene at the lower end of each replica range
-supplies the reference configuration.
+Dependence matters too. If each child independently has probability 0.002 of a 78 ms response and otherwise takes 6 ms, five parallel calls have slow probability `1 − 0.998⁵ ≈ 0.996%`. Six have `1 − 0.998⁶ ≈ 1.194%`. A parent that only waits on the children crosses its 6 ms p99 target on the sixth call. If all children slow together, its slow probability stays at 0.2%. The same original p99 admits both explanations.
+
+Recovering inputs from measured outputs is an inverse problem.
+[Goeva, Lam, Qian and Zhang](https://arxiv.org/abs/1605.09074) use
+optimization to bound the inputs consistent with output data. RLab tests
+a finite set of schedules that could explain the original measurements.
+Its [rank checks](#rank-checks) are diagnostics. They assign no probabilities
+to the schedules and carry none of the paper's statistical guarantees.
+
+## Execution
 
 ```mermaid
 sequenceDiagram
-    participant A as Agent
-    participant S as api::Study
-    participant F as calibration::Study
-    participant W as world::execute
-    participant R as Recorder
-    A->>S: Scene, scenarios, invariants, optional baseline scene
-    S->>S: Compile and validate inputs
-    alt Validation only
-        S-->>A: Configuration checks without traffic
-    else Measured routes
-        S->>F: Prepare once for the study
-        loop Each timing hypothesis
-            F->>W: Profile baseline by dependency depth
-            W-->>F: Wait, dependency completion and observed duration
-            F->>F: Estimate schedules and retain bounded breakpoints
-            F->>W: Rerun complete baseline
-            W-->>F: Accept, refine or reject with evidence
-        end
-        alt No compatible fit
-            F-->>A: Static findings and missing evidence
-        else A fit reproduced the baseline
-            loop Each deployment, scenario, fit and trial seed
-                F->>W: Run baseline with frozen timing
-                F->>W: Run candidate with the same timing and seed
-                W-->>F: Both sets of findings
-            end
-            F-->>S: Selected schedule, seed and all trial comparisons
-            S->>W: Execute selected witness
-            opt Recording requested
-                W->>R: Checkpoints, observations, fit and report
-            end
-            S-->>A: Selected report and evidence across trials
-        end
+    participant P as Study
+    participant O as Original
+    participant C as Proposed
+    participant R as Report
+    P->>O: Verify response curves without temporary events
+    O-->>P: Schedules compatible with supplied ranks
+    loop Fit and traffic pattern
+        P->>O: Same arrivals, timing draws and scenario events
+        P->>C: Same arrivals, timing draws and scenario events
+        O-->>R: Root outcomes and objective windows
+        C-->>R: Root outcomes and objective windows
+        R->>R: Join by request identity before summarizing
     end
 ```
 
-A measured route requires a baseline caller and a timeout. The smallest
-configured incoming timeout among reachable callers bounds a shared
-profile. Each measured ingress needs a client deadline. Split the route
-into distinct operations if the measurements come from different caller
-populations. A propagated deadline can further shorten an actual attempt.
-The [curve compiler](curves.md) uses the bound for a missing upper knot.
-A duration at that bound can describe a timed-out observation. It says
-nothing about how long abandoned work would take to complete.
+Compile all declarations first, including disabled branches and disconnected actors. Check configuration constraints even on resources receiving no traffic. Only reachable requests require fitting. A pool can still reserve database sessions without requests.
 
-## What the scheduler observes
+Use the explicit original scene for comparisons. With a single deployment, calibrate that deployment and report its risks. Replica ranges do not identify a reference deployment. Removing temporary faults is appropriate for fitting. Restore them on both sides when evaluating a change.
 
-A client measurement begins when the attempt starts, before acquiring a
-connection. A server measurement starts on arrival at the destination.
-A handler measurement starts at worker admission. All three end when the
-operation produces a result. The current protocols model outbound transit
-only. A reply is delivered on the completion tick.
+A schedule stores elapsed time from admission until the parent can finish its own processing and until its dependencies can launch. The worker remains occupied while it waits for required replies. A child can outlive a caller after timeout. See [protocols](../reference/protocols.md).
 
-```mermaid
-sequenceDiagram
-    participant A as Caller
-    participant P as Outbound pool
-    participant B as Destination
-    participant D as Required dependencies
-    A->>P: Start client measurement
-    P->>B: Acquire a slot and deliver the request
-    Note over B: Start server measurement
-    B->>B: Wait for a worker
-    Note over B: Start handler measurement
-    B->>B: Delay first dispatch by fitted lead
-    par Own processing
-        B->>B: Mark local work complete
-    and Required calls
-        B->>D: Issue unblocked calls
-        D-->>B: Replies unlock dependent steps
-        B->>D: Start newly eligible calls
-        D-->>B: Last required reply
-    end
-    B-->>A: Return when both conditions hold
-```
+For fixed profiles the study bounds the earliest successful completion from measured durations, transit, prerequisites, workers and lease capacity. The isolated admission hypothesis reserves this time before allocating any slack. For general profiles, execute the original system, gathering admission waits and dependency joins from individual requests, from leaves to parents. Compare the reconstructed ranks in another execution. Shared queues can change once the parent is fitted. Repeat corrections only within the study budget. Never subtract one route's p99 from another's.
 
-The scheduler records the time from the chosen origin to admission
-(`W`) and the duration from initial dispatch to the last required
-reply (`C`). A queue, a retry or the slowest concurrent branch can
-therefore change `C`. A call with `after` waits for all named
-prerequisites. The initial lead is charged once. No user-specified
-offset is required.
+The study tests immediate dispatch, dispatch halfway through the remaining slack and sequential dispatch. Mixed schedules let one parent wait while another launches early. Variable durations can use independent draws, a shared rank or offset ranks for siblings. Each retry has its own draw. Freeze compatible schedules across changed conditions. Refit neither a congested deployment nor a changed traffic pattern to conceal slower responses.
 
-## Fitting and rejection
+Compare both deployments under the [same traffic pattern, draws and temporary conditions](paired-execution.md). A separate set of burst tests concentrates traffic near retry boundaries. Exclude these from representative frequencies.
 
-[The fitter](../../src/calibration/fit.rs) starts the measured operations
-with zero provisional overhead. It profiles the baseline from the leaves
-up, rerunning the scheduler as each dependency level acquires its own
-timing rules. It pairs sorted samples of `W + C` with sorted draws from
-the measured parent distribution `P`. This is one feasible assignment
-to test. A pair with `W + C > P` rejects that assignment. The calculation
-never subtracts the p99s of two independent series.
+A changed operation's supplied measurements are an explicit change to that operation. Unchanged callers retain their inferred schedules. Missing evidence, omitted fits and exhausted work are reported. A confirmed failing window remains visible even if another window lacks observations. A removed objective has no comparable outcome.
 
-For a matched pair the available slack is `P − W − C`. The lead is the
-chosen fraction of that slack, rounded down to whole milliseconds.
-At 100% lead, all local work precedes dispatch. At smaller leads, local
-work extends through `P − W` while the dependency executes. These
-are hypotheses about scheduling. They do not measure CPU consumption.
-For a 100% lead, making the dependency faster can shorten the parent.
-For smaller leads the parent can still be waiting on its own work.
+## How a fit is constructed
 
-The fitted model stores wait and dependency costs at breakpoints in
-the draw range. When a new request starts it samples the measured
-curve, looks up the fitted costs and obtains its local duration and
-dispatch delay. The actual dependency still executes against live
-pools, workers and timers. A multiplier on a service scales its local
-duration and lead. Added processing delays dispatch by the same lead
-fraction of the added time for a measured route.
+Write $Q(u)$ for a receiver's inverse response curve at rank $u$.
+For one completed request let $W$ be its admission wait and $J$ the elapsed
+time from dispatch to its last required reply. This join includes waits
+for prerequisites, pools, network transit and retries. The remaining time is
 
-A queue can itself generate a latency distribution. Consider two
-simultaneous arrivals every 20 ms at one worker. If service takes 5 ms,
-one request finishes after 5 ms and the other after 10 ms. Assigning
-each request a random 5 or 10 ms of service introduces another wait.
-When a server-side empirical profile of a leaf fails reconstruction
-and the probe observes queueing, the fitter also tests constant work
-at the shortest measured duration. This explanation must reproduce
-the supplied histogram on replay. The [queue control](../../tests/calibration.rs)
-checks the 7,500 request-milliseconds accumulated by 500 pairs.
+$$S = Q(u)-W-J.$$
 
-The final pass runs the entire baseline. Checks include the distribution
-of retained durations, each observed percentile, sample sufficiency
-and censoring. A rank that reaches the timeout counts as censored only
-when the admitted operation also expires at the expected measurement
-boundary. Other failed attempts on measured routes invalidate the fit.
-Raising a timeout beyond a truncated profile leaves recovery uncertain.
-The [acceptance rule](../formal/specification.md#acceptance-and-reuse)
-specifies the tolerances and the [pairing argument](../formal/proofs.md#what-does-a-feasible-calibration-establish)
-explains what can be inferred.
+A negative value rules out that pairing. The [inference code](../../src/calibration/fit.rs)
+orders measured pairs $(W,J)$ by $W+J$ and matches them with ordered draws.
+The schedule retains both members of the pair. For dispatch fraction $d$,
+the first calls become eligible $\lfloor dS\rfloor$ after admission.
+For $d=0$ and $d=1/2$ the parent's own completion is due after $Q(u)-W$.
+For $d=1$ it is due after $S$. The actual completion must also wait for
+every required reply. Consequently a changed join $J'$ can move completion
+even though the parent's schedule stays fixed.
 
-## What varies between trials
+A fixed profile has equal p0 and p100 times. For a graph of fixed
+profiles and fixed transit delays, RLab assumes the parent is admitted
+immediately. Its own children may still compete. For $n$ copies taking
+$t$ each, transit $d$, at most $w$ receiver workers and $c$ client leases,
+the minimum time after prerequisites is bounded below by the larger of
+$d + \lceil n/w \rceil t$ and $\lceil n/c \rceil(d+t)$. Two 8 ms calls
+on one worker require at least 16 ms. A measured 10 ms parent is
+incompatible. With 32 workers and 32 leases, the same calls can fit.
 
-The fitter holds a baseline seed fixed and evaluates candidate schedules
-under alternative [curves](curves.md), relationships between latency draws
-and fractions of the available slack. A single measured parent defaults
-to 0%, 50% and 100% lead. Multiple measured parents also get trials
-where one waits until the end of its available slack and the rest start
-immediately. A [shared worker test](../../tests/calibration_histories.rs)
-shows why this matters. Shifting both callers together leaves a gap.
-Shifting only the first caller makes both requests compete for one worker.
+Group all mandatory siblings by each worker pool and client connection
+pool, including calls written as separate declarations. Divide total
+holding time by capacity and round up. This average alone misses partial
+waves. Three 8 ms calls on two workers consume 24 worker-ms. The average
+is 12 ms, but one worker must serve two calls, so the join requires at
+least 16 ms. The [capacity test](../../tests/calibration.rs) checks both
+ways of declaring the calls and repeats the test with two client leases.
 
-For each accepted fit, a pair of runs shares the same trial seed.
-Changing the seed tests sensitivity to random draws. Changing the
-scenario, event or deployment tests the infrastructure. Changing the
-fit tests ambiguity in the original observations. The [report](../reference/api.md#read-calibration-evidence)
-distinguishes all three. The number of tested hypotheses is a search
-count. It has no production probability attached to it.
+Suppose a 2 ms call must finish before three 10 ms reads can start on
+the same two workers. Their earliest start is 2 ms. The two read waves
+finish at 12 and 22 ms. Including the first call when finding the start
+of the reads would incorrectly admit a 20 ms parent. If three 2 ms calls
+must all finish before any read starts, the reads start no earlier than
+4 ms and the parent needs at least 24 ms.
 
-## Limits and replay
+The [calculation](../../src/calibration/fit.rs) runs forward through
+prerequisite joins to bound each earliest start and backward through
+successors to bound what remains after each reply. For each group of
+$N$ mandatory calls on $b$ permits, at least one permit must serve
+$\lceil N/b \rceil$ calls. Multiply by the shortest hold and take the
+larger of this bound and the rounded average. Add the earliest start
+and shortest mandatory continuation **from the same group**.
+The [selection rule](../formal/specification.md#inferring-a-schedule)
+checks groups with shared start times and groups with shared
+continuations, as well as the entire resource. The isolated hypothesis
+uses the maximum bound for $J$. A skippable call adds zero.
+The bound excludes some impossible schedules. It cannot certify that a
+particular routing, queue or retry pattern attains the bound. The comparison
+executes those choices. With zero slack and no parent event in a single
+deployment only one dispatch schedule remains.
 
-Each probe retains up to 100,000 samples per measured route and at most
-one million in total. The fitter retains at most 4,096 breakpoints per
-route, two million across fits and 250,000 measured anchors across
-hypotheses. It allows three feedback adjustments after the initial
-bottom-up fit. The full baseline must pass after compression and any
-adjustments. A rejected fit does not prove that the real system is
-impossible. The sample, measurement boundary or tested execution
-assumptions may be inadequate.
+For variable durations, [the study](../../src/calibration/study/prepare.rs)
+tests both linear and exponential interpolation. Missing p0 initially uses
+zero and can rise to the minimum observed prerequisite cost. Given a last
+measurement $x$ below p100, the linear curve ends at $x$. The exponential
+curve ends at $2x$, bounded between one picosecond and one day. These
+choices explore uncertainty beyond the observed percentiles. A timed caller
+never truncates the receiver's curve.
 
-A study caps the product of schedules, correlations, curves and seeds
-at 64 trials per scenario and deployment. Additional mixed schedules
-that do not fit appear as `untested_models`. A clean partial search exits
-with incomplete evidence. Tests cover a finite subset of possible
-relationships. A shared regional slowdown, for example, could make
-unrelated requests slow together across time.
+When both parent and child can vary, the study includes independent ranks,
+a shared rank and alternating half-cycle offsets. Two IDs can share the
+same low bit of a hash. Using it to pick offsets could turn a staggered
+test into a second aligned test. Instead the compiler counts each variable
+copy once in stable call ID and copy order. One pair receives opposite
+halves whether written as two calls or two copies of one call. The same
+offsets apply in replay and in the optimized fanout executor.
 
-A recording saves the selected fit with the inputs. Inspection rebuilds
-the distributions from those inputs, restores the fitted schedules and
-resumes the kernel at a checkpoint. It never needs the original files.
-Direct replay recomputes the study. Use `--trial N` with `replay` to see
-a different compatible execution. See [the CLI](../manual/cli.md) and
-[the recording design](recording.md).
+Reserve these positions before optional branches run. A skipped branch
+cannot redraw another branch. Preserve original positions when a route
+becomes fixed and assign newly variable children the next positions.
+For an existing staggered model, the new offset changes only that
+operation's own response. Look up admission wait and join costs with
+the original rank. Use that same rank for descendants. Otherwise an
+edit of 1 ps could select an entirely different wait and launch a call
+at 9.445 ms instead of 9.502 ms, during a 9.44–9.45 ms slowdown.
+It could also shift an unchanged 1–8 ms leaf response by 3.5 ms. The [path argument](../formal/proofs.md#why-do-staggered-siblings-see-opposite-ranks)
+explains why this holds at every depth.
+
+A subset that actually runs may cover just one half. These hypotheses
+test specific dependence structures, without enumerating all subsets.
+The [sibling test](../../tests/calibration.rs) uses a 10 ms parent and
+two calls taking 1–8 ms. A 3.25 ms slowdown produces 48 failures of
+the median objective with aligned ranks and 48 with staggered ranks
+under either spelling.
+Mixed dispatch schedules move one parent at a time to sequential dispatch
+when multiple parents call a common actor. Each scenario uses its own original
+workload and dependency graph with temporary events removed. A sibling
+scenario cannot supply a missing fit. When several traffic patterns
+support the same schedule, RLab combines their evidence about missing
+responses and executes the schedule once per case.
+
+A changed variable measurement branches each frozen original schedule
+over linear and exponential interpolation wherever the choice affects the
+curve. The model records the chosen `proposed_curve` and a distinct run ID.
+An originally fixed graph can gain variable siblings or repeated calls. The
+study then varies their rank dependence as well. If the original already
+depended on variable draws, keep its coupling to preserve the unchanged
+draws. Check each edited rank's sample requirement against successful
+responses in the proposed run. A sparse measurement with too few responses
+leaves that component unresolved. For example, in the [paired test](../../tests/paired.rs)
+a 1 ms operation changes to p0 of 0 ms and p100 of 10 ms. With 100 requests
+per second, the 3 ms p99 objective fails in all 24 linear tests and none of
+the 24 exponential tests.
+
+## Rank checks
+
+Each graph level gets an original-deployment pass. Validate the complete
+schedule on fresh draws and allow at most three corrections, each followed
+by another validation. For the $n$ complete responses to one route, count
+how many fall below $x-\epsilon$ and how many fall at or below
+$x+\epsilon$ at every supplied measurement $x$. The tolerance $\epsilon$
+is 1% of the time, capped at 1 ms, and zero on constant curves.
+
+For a supplied fractional rank $0<p<1$ require
+$n\ge\lceil1/\min(p,1-p)\rceil$. Take the nearest-rank index
+$k=\lceil np\rceil$ and the diagnostic allowance
+$h=\lceil3\sqrt{np(1-p)}\rceil$. Accept the rank if
+
+$$N_{<x-\epsilon}<\min(n,k+h)
+\quad\text{and}\quad
+N_{\le x+\epsilon}\ge\max(1,k-h).$$
+
+At p0 require zero responses below the lower limit. At p100 require every
+response through the upper limit. The allowance borrows the binomial count
+scale as a fitting heuristic. Queued requests can be correlated, so this
+check supplies no confidence level.
+
+All responses count toward the checks. The [probe](../../src/calibration.rs)
+keeps ordered counters for each declared threshold and a separate bounded
+sample of admission waits and joins for estimating the schedule. It retains
+at most 100,000 samples per route and one million across the active graph,
+then keeps up to 4,096 changes per schedule. For instance, p99.9995 needs
+200,000 observations. The [rare-rank test](../../tests/evidence.rs) verifies
+that result with only 100,000 retained samples and repeats it with one
+observation missing.
+
+A receiver whose caller times out may complete unseen. Count censored
+observations separately from successful responses. A passing window on a
+route affected by these missing responses cannot establish recovery. The
+[evidence code](../../src/calibration/study/evidence.rs) propagates this
+uncertainty across calls, shared actors and reserved database sessions.
+An unrelated component can still exhibit a fully observed regression.
+When the entire scenario has no fit, test independent components separately.
+If some can be evaluated, rerun their combined workload on both sides.
+`omitted_routes` names excluded components. The arrival generator skips
+only their traffic. Static checks use the entire configured workload in
+validation, execution and replay. A 5 ms client timeout still conflicts
+with a 10 ms child timeout when the parent has no feasible timing fit.
+If a changed deployment connects excluded work to an included resource,
+withhold that partial comparison.
+
+For a partial run, `scope` identifies the selected run and lists the stable
+route IDs and display names excluded from its counts. Both replay paths
+carry the same exclusions into a snapshot without importing later outcomes.
+The [replay test](../../tests/evidence.rs) offers two independent streams
+at 100 requests per second. One provides only p99.9995, which the simulation
+cannot estimate from 100 responses. After 500 ms, replay and inspection
+each report 51 steady arrivals on the other stream and identify the omitted
+route. The [metric query](../reference/metrics.md) preserves this distinction
+for stored and reconstructed buckets.
+
+A direct request with a 10 ms timeout and a child call with a 2 ms
+timeout can reach the same route. A successful direct request cannot
+establish that the 2 ms timer stopped expiring if no child call started.
+The [timer checks](../../tests/evidence.rs) track each external stream
+and each downstream call separately. A route reports `unobserved_timers`
+with their issuing identities and configured timeouts. Any observed
+timeout establishes failure. Otherwise a missing timer leaves the check
+undetermined for that run. If every run lacks evidence, the study reports
+the gap even when no check failed.
+
+## Reading a comparison
+
+For each retained fit RLab runs eight repetitions of each of the
+[three traffic patterns](paired-execution.md). It also takes up to eight
+distinct burst spacings from either deployment's retry timeouts and
+minimum or maximum delays. The `representative` array groups only the
+first 24 runs per fit. It gives requests, newly failed requests, recoveries
+and the range of net changes for each pattern. A missing request comparison
+does not contribute zero to those counts. The `paired_repetitions` field
+records how many comparisons supplied them.
+
+The [comparison](../../src/paired.rs) joins failures by stream and ordinal.
+It retains up to two million failure identities per deployment. An empty
+or universal failure set can still establish the difference by arithmetic.
+Otherwise a truncated set leaves the individual comparison incomplete.
+Objective windows can still provide direct evidence. A failed window
+matched to a passing one establishes a regression. A window that failed
+twice can worsen. Separate fields retain the first examples of worsening
+and recovery. Both sides use the same nominal launch windows. If the last
+request in a one-second window finishes at 200 ms on one side and 201 ms
+on the other, both runs still cover the same launches. A violation can
+be reported as soon as the deployment drains.
+
+[Comparing recordings](../../src/query.rs) requires the same original
+schedule and the same interpolation and rank dependence choices for
+changed profiles. The [recording test](../../tests/evidence.rs) selects
+two runs of the same deployment, each with the same original fit and
+arrivals. One passes a latency objective under exponential interpolation,
+the other fails under linear interpolation. The outcomes show sensitivity
+to the choice of curve. The comparison marks them incomparable and
+reports no introduced or resolved violation.
+
+The [worker bound](paired-execution.md#can-every-arrival-get-a-worker-immediately)
+can establish immediate admission at an eligible pool for the selected run.
+
+The default paired report shows the first observed regression, then
+prioritizes an introduced violation and newly failed requests. Single
+deployments show the first Steady repetition and prefer a schedule with
+a violation. The ID in `calibration.runs[calibration.selected_run].id`
+can select the same run with `--run-id`. A recording reruns that exact
+schedule in the reference engine and verifies its full serialized engine
+report against the selected execution before saving it. The
+[recording controls](../../tests/paired.rs) check saved frames against
+direct replay at multiple checkpoint intervals.
+
+## Work limits
+
+The planner considers up to 64 original hypotheses per scenario, including
+any attempts to isolate disconnected components. It keeps up to 64 matched
+models per comparison and two million schedule entries per fitted set. The
+experiment shares a [limit of 384 calibration passes](../../src/calibration.rs).
+A caller and its dependency can require two passes to fit their percentile
+curves and four more to validate the schedule. Covering 64 such hypotheses
+takes up to $64 \times (2 + 4) = 384$ passes. Deeper graphs can exhaust
+the budget before every hypothesis is tested. Representative runs
+advance in rounds, one repetition at a time across all patterns
+and models. At most two independent cases execute concurrently and results
+reduce in plan order.
+
+The planner charges completed starts and resource visits, reserving one
+rerun as large as the largest case seen for each reported configuration and
+scenario. It stops dispatching when the preceding case's cost would exceed
+32 billion starts or 100 billion visits, or after retaining 200,000 run
+and check records for a scenario. These are scheduling thresholds. A case
+already in flight can cost more than the preceding one. Individual engine
+limits still apply. The report counts untested hypotheses and skipped runs.
+A budget stop leaves earlier counterexamples visible and cannot produce
+a passing result.

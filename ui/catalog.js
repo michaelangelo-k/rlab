@@ -1,7 +1,7 @@
 // The catalog owns only its filters and list position. The host owns playback and the inspector.
 const modes = ["Issues", "Services", "Routes", "Checks"];
 const size = 40;
-const fmt = new Intl.NumberFormat("en-US");
+const fmt = new Intl.NumberFormat("en-US", { maximumFractionDigits: 9 });
 const n = (value) => fmt.format(value);
 const count = (value, unit) => n(value) + " " + unit + (value === 1 ? "" : "s");
 const option = (id, label) => ({ id, label, note: "", value: "", bad: false });
@@ -14,7 +14,7 @@ const names = new Map([
   ["queue_utilization", "Queue utilization"],
   ["connection_acquisition_fits_timeout", "Pool timeout"],
   ["retry_budget_fits_deadline", "Retry budget"],
-  ["latency_below_timeout", "Deadline exceeded"],
+  ["latency_below_timeout", "Timed out"],
 ]);
 const normalize = (s) => String(s).toLowerCase().trim();
 const matches = (list, query) => {
@@ -56,7 +56,7 @@ function threshold(rule) {
   return label + " · " + rule.window;
 }
 
-function indexContents(contents) {
+function indexContents(contents, { definitions, targets }) {
   const { graph, report, raw } = contents;
   const nodes = new Set(graph.nodes.map((v) => v.id));
   const owners = new Map();
@@ -64,8 +64,7 @@ function indexContents(contents) {
   const location = (target) => {
     if (owners.has(target)) return { route: target, service: owners.get(target) };
     if (nodes.has(target)) return { service: target };
-    const service = target.replace(/-\d+$/, "");
-    return nodes.has(service) ? { service } : {};
+    return {};
   };
   const entry = new Set(graph.workload.map((w) => w.route));
   const first = contents.first?.[0];
@@ -98,32 +97,21 @@ function indexContents(contents) {
     );
 
   const rules = raw?.invariants?.invariants;
-  const definitions = new Map((rules || []).map((r) => ["user." + r.name + " " + r.target, r]));
-  const gaps = new Map();
-  const notices = [];
-  for (const text of report.insufficient) {
-    const key = text.split(" ", 2).join(" ");
-    if (!key.startsWith("user.")) {
-      notices.push(text);
-      continue;
-    }
-    if (!gaps.has(key)) gaps.set(key, []);
-    gaps.get(key).push(text);
-  }
+  const notices = report.insufficient;
   const perNode = new Map();
-  const keys = new Set([...Object.keys(report.violations), ...gaps.keys(), ...definitions.keys()]);
+  const keys = new Set([...Object.keys(report.violations), ...definitions.keys()]);
   const checks = [];
   for (const key of keys) {
     const [id, ...parts] = key.split(" ");
-    const rule = definitions.get(key);
-    const target = rule?.target || parts.join(" ");
-    const src = parts.find((p) => owners.has(p)) || parts[0] || "";
+    const objective = definitions.get(key);
+    const rule = objective?.rule;
+    const target = objective?.target || parts.join(" ");
     const finding = report.violations[key];
-    const missing = gaps.get(key);
-    const user = id.startsWith("user.");
-    const name = user ? id.slice(5) : names.get(id) || title(id);
+    const missing = objective?.gaps.length ? objective.gaps : null;
+    const user = !!objective;
+    const name = objective?.name ?? names.get(id) ?? title(id);
     const time = finding?.first_ms;
-    const action = { ...location(src), finding: key };
+    const action = { ...targets.get(key), finding: key };
     if (rule) action.rule = rule.name;
     if (finding) {
       if (time == null) action.configuration = true;
@@ -138,7 +126,7 @@ function indexContents(contents) {
         ? "Insufficient"
         : "Passed";
     const detail = rule ? threshold(rule) : name;
-    const note = missing && finding ? detail + " · Missing samples" : detail;
+    const note = missing && finding ? detail + " · Incomplete evidence" : detail;
     const hint = [name, target, detail, finding?.evidence, ...(missing || [])].filter(Boolean).join("\n");
     checks.push(
       row(target || name, note, status, action, {
@@ -147,7 +135,7 @@ function indexContents(contents) {
         failed: !!finding,
         user,
         missing: !!missing,
-        entry: entry.has(src),
+        entry: entry.has(action.route),
         time,
         extra: [rule?.metric, rule?.name].join(" "),
       }),
@@ -197,9 +185,9 @@ function indexContents(contents) {
       calls += report.routes[name]?.attempts || 0;
     }
     const bad = perNode.get(actor.id) || 0;
-    const database = actor.kind === "database";
+    const database = actor.max_connections != null;
     const note = count(actor.replicas, "replica") + " · " + count(calls, "attempt");
-    const unit = database ? "Database" : "Service";
+    const unit = actor.kind === "mixed" ? "HTTP and PostgreSQL" : database ? "Database" : "Service";
     return row(
       actor.id,
       note,
@@ -212,6 +200,7 @@ function indexContents(contents) {
         bad,
         calls,
         database,
+        http: actor.kind !== "database",
         hint: [
           unit + " · " + actor.id,
           note,
@@ -250,7 +239,7 @@ function indexContents(contents) {
       services,
       [
         ["all", "All"],
-        ["services", "Services", (r) => !r.database],
+        ["services", "HTTP services", (r) => r.http],
         ["database", "Databases", (r) => r.database],
         ["failed", "Failed calls", (r) => r.failed > 0],
       ],
@@ -295,8 +284,8 @@ function indexContents(contents) {
   return { catalogs, issues, notices, rules };
 }
 
-export function catalog({ root, render, contents, run, focus, select }) {
-  const { catalogs, issues, notices, rules } = indexContents(contents);
+export function catalog({ root, render, contents, evidence, run, focus, select }) {
+  const { catalogs, issues, notices, rules } = indexContents(contents, evidence);
   const initial = () => ({ query: "", filter: "all", order: "impact", offset: 0, scroll: 0 });
   const states = new Map(modes.map((name) => [name, initial()]));
   let mode = issues.some(([, , rows]) => rows.length) || notices.length ? "Issues" : "Services";

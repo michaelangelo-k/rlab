@@ -1,443 +1,282 @@
-# How rlab runs a simulation
+# How RLab runs a simulation
 
-rlab checks whether a deployment can violate a reliability constraint.
-The first check uses the configuration alone. The second runs a particular
-workload against replicas with finite resources. A database with 400
-session slots and clients configured to open 422 already has a capacity
-conflict. Whether any request actually fails depends on how long those
-clients hold sessions and when they need them.
+Consider one worker with no queue. Two requests arrive at 0 and 400 μs.
+Increasing the response time from 300 to 600 μs causes the worker to
+reject the second request. With 800 μs between arrivals both succeed.
+Both starts fall within the first millisecond in either case. Their
+order alone cannot tell us whether the worker is free. RLab compares
+the two deployments at the same arrival times. Steady, Random and
+Bursty traffic patterns test how much the result depends on spacing.
 
-This distinction determines what the program must keep in memory. The
-configuration check needs the number of replicas and the pool sizes.
-The simulation also needs to know which replica owns each open connection,
-which request is using it and when the next waiter can acquire it.
+The test [two_arrivals_in_one_millisecond_can_be_distinguished](../../src/world/execution_tests.rs)
+also checks the boundary. Completion at exactly 400 μs frees the worker
+before the next admission. A completion one picosecond later leaves it busy.
 
 ## From three documents to an executable model
 
 The [CLI](../../src/cli.rs) and [standard input API](../../src/rpc.rs)
-both call the [application layer](../../src/api.rs). An agent supplies
-the infrastructure in a scene, the workload and call graph in a scenario,
-and service objectives in an invariants document. The application resolves
-replica ranges into a concrete deployment before constructing the model.
-A sweep repeats that process for the selected deployments.
+call the same [application layer](../../src/api.rs). A scene describes
+actors and their capabilities. A scenario supplies traffic, calls and
+disturbances. Invariants specify objectives in addition to the built-in
+configuration and runtime checks.
 
 ```mermaid
 flowchart TD
-    CLI["rlab run"] --> API["api::Study"]
-    RPC["rlab api --stdio"] --> API
-    API --> Compile["Parse scene and scenarios, bind rules"]
-    Compile -->|Invalid declaration| Error["Return input error"]
-    Compile -->|Valid model| Mode{"Validation only?"}
-    Mode -->|Yes| Static["Check configured capacity and time budgets"]
-    Static --> Configuration["Return configuration findings"]
-    Mode -->|No| Timing{"Measured response times?"}
-    Timing -->|Yes| Fit["Calibrate on the baseline"]
-    Fit -->|No compatible fit| Insufficient["Report static findings and missing evidence"]
-    Fit -->|Compatible fits| Pairs["Run paired trials and select one for inspection"]
-    Pairs --> Kernel["world::execute"]
-    Timing -->|Explicit local work| Plan{"Can the requested result use the exact fanout summary?"}
-    Plan -->|Yes| Fanout["fanout::Plan::run"]
-    Plan -->|No| Kernel
-    Kernel -->|Recording enabled| Writer["Observer and SQLite writer"]
-    Fanout --> Report["Report configuration and runtime findings"]
-    Kernel --> Report
-    Writer --> Record["Recording for inspection"]
+    Files["Scene • scenarios • invariants"] --> Compile["Compile and validate"]
+    Compile --> Config["Configuration findings"]
+    Compile --> Fit["Infer timing from original response percentiles"]
+    Fit -->|Compatible schedules| Freeze["Freeze one schedule per pair"]
+    Fit -->|None| Gap["Report missing evidence"]
+    Compile --> Pattern["Generate one traffic pattern"]
+    Pattern --> Before["Simulate original"]
+    Pattern --> After["Simulate change"]
+    Freeze --> Before
+    Freeze --> After
+    Before --> Compare["Match requests and objective windows"]
+    After --> Compare
+    Compare --> Report["Report regressions, recoveries and coverage"]
+    Report --> Inspect["Replay or record a selected run"]
 ```
 
-[Input compilation](explicit-inputs.md) resolves each qualified route
-name, client and prerequisite into indices. For example, a call from
-`api.get` to `data.read` needs the route index for `data.read` and the
-index of the client that connects each API replica to `data`. An unknown
-operation or mismatched protocol prevents execution. A valid configuration
-with an unsafe budget remains executable so the simulation can test it.
+[Compilation](explicit-inputs.md) binds names and aliases to stable actor,
+route, call and stream identities. It resolves every call to one destination
+and a client of the matching protocol. The execution loop uses dense indices
+for access. A logical draw depends on the stable identity, never the offset
+of a declaration in a file. Renaming a service or inserting an unused actor
+leaves existing draws intact. [Deterministic draws](../formal/specification.md#deterministic-draws)
+specifies the addresses.
 
-### What the static checks establish
+[Configuration checks](../manual/invariants.md) can establish a conflict
+before starting any requests. Twelve clients configured for 50 database
+connections each can collectively exceed a 400-session limit. Actual
+refusals depend on how many sessions those clients hold and where they
+open them. A warm pool can consume capacity without traffic.
 
-[The invariant module](../../src/invariant.rs) combines the embedded
-[rules](../../base_invariants.yaml) with the supplied objectives.
-It counts each configured client pool once per source replica, even
-if the workload never uses that pool. It also walks the reachable call
-graph to compare a caller's deadline with the time downstream attempts
-and backoffs could consume. Sequential prerequisites add to that budget.
-Independent calls can overlap.
+[Calibration](calibration.md) starts from inclusive receiver response
+percentiles. A 100 ms response that already waits 80 ms for another
+service must not automatically cost 180 ms. Several schedules may fit.
+For each one, freeze the inference before comparing the deployments.
+The study keeps separate results for different schedules and traffic
+patterns. The main report, recording and replay describe the selected run.
 
-If A waits five seconds for B and B allows two three-second attempts
-to reach C, the reservation exceeds A's deadline by one second.
-Forwarding the deadline restricts the second attempt to the time left.
-It cannot guarantee that C will respond within that time. The
-[static finding](../manual/invariants.md#what-can-fail-before-the-first-request)
-has no event timestamp. It applies even when every first attempt succeeds.
+## Who owns what
 
-### How response times become work
+The [general executor](../../src/world.rs) operates a single virtual clock.
+Modeled workers provide concurrency. A worker need not occupy a host thread.
 
-`latency_ms` describes the observed duration at a specified measurement
-boundary. A service that responds in 100 ms might already have waited
-90 ms for a dependency. Adding the entire 100 ms to that wait would
-count the dependency twice. [Calibration](calibration.md) tests how much
-work can occur locally and how much can overlap the call, using the
-configured baseline. The [latency curves](curves.md) define how measured
-percentiles become samples. A route with known `local_work_ms` supplies
-its own processing time directly.
+| Owner | State and decisions |
+| --- | --- |
+| Actor replica | Shared workers and admission queue across its receiving capabilities. PostgreSQL admission also checks that replica's session count. |
+| Client on a replica | One pool per target and protocol. It tracks permits, waiters, pinned idle sessions, outstanding requests by endpoint, DNS answers and selection cursor. |
+| Operation | Its caller, launch time, timeout, receiver state, acquired resources, pending dependency replies and attempt number. |
+| Scheduler | Current time, timed actions, expiry timers, disturbances, pressure alarms, pool maintenance and a queue for reactions at the same time. |
+| Traffic generator | One lazy cursor per stream with its remaining intensity, rate window and ordinal. |
+| Evidence | Outcomes, service objectives and duration integrals. A separate observer can write charts and request events. |
 
-The dependency graph constrains every successful response. Two required
-calls lasting 20 and 30 ms need at least 30 ms if both can start together.
-If the second depends on the first, the lower bound is 50 ms. These
-calculations hold for a particular request. Adding the two p99 values
-does not give the p99 of their sum, since the slowest calls can occur
-on different requests.
+A client choosing an endpoint cannot inspect a server's worker queue.
+Its [selection function](../../src/world/routing.rs) receives the eligible
+address range and reads its own pool. A server can refuse the subsequent
+open. This distinction matters with stale DNS, simultaneous calls and
+connection limits. [Protocol semantics](../reference/protocols.md) covers
+session reuse, failure and cancellation for both clients.
 
-### How calibration selects an execution
+## Advancing time
 
-[The calibration study](../../src/calibration/study.rs) tests each
-candidate timing assumption by running the [baseline](../../src/calibration/fit.rs)
-with the general scheduler. A compatible model must reproduce the
-measured response times at the declared boundary. For each compatible
-model and seed, rlab runs both the baseline and the proposed deployment
-with that same fit. A fault on the proposed deployment can then make
-a caller late. Refitting against the slower run could absorb the
-regression into a different estimate of local work.
-
-The [evidence](../reference/api.md#read-calibration-evidence) records
-the assumptions, rejected fits, individual trials and new or resolved
-violations. The program selects one trial for the main report, time
-series and replay. A route that failed on 1,000 requests in that trial
-may have failed on none under another compatible fit. Read the
-classification alongside the selected counts.
-
-## What the simulator constructs
-
-The general executor in [world.rs](../../src/world.rs) gives each actor
-replica independent state. `World` holds references to the compiled
-model, one scenario and its rules. Its mutable `Kernel` holds everything
-that must survive from one millisecond to the next.
-
-| State owner | State that must survive | Why it matters |
-| --- | --- | --- |
-| Replica | Worker count in use, waiting tickets, sessions accepted, outbound pools | Two replicas of the same service can have different queue depths. |
-| Outbound pool on one replica | Leased and idle sessions, their destinations, acquire queue, resolver and balancing cursor | Returning a connection can free a client permit while retaining a server session. |
-| Request arena | Live operations, parent links, pending replies, worker and lease ownership, deadlines | The caller can stop waiting before the receiver releases resources. |
-| Scheduler | Current tick, future timers and actions, immediate work queue | A deadline can expire in the same millisecond that work finishes. |
-| Workload stream | Sampled rate, fractional carry, request ordinal | A retry must leave future external traffic unchanged. |
-| Statistics and rules | Per-route counts, histograms, objective windows, threshold durations and findings | Inspection midway through a run needs evidence accumulated before that tick. |
-
-The actor model describes who owns state. One deterministic scheduler
-executes all transitions. A worker represents a unit of modeled concurrency,
-so simulating thousands of workers requires no corresponding host threads.
-
-## What happens during one millisecond
-
-`world::execute` starts at tick zero. Each step uses the virtual clock
-even if processing that step takes longer than one millisecond of wall time.
-Scheduled effects cover a half-open interval. A slowdown ending at tick
-400 no longer applies to work admitted at 400.
+A timestamp is a relative unsigned 64-bit count of picoseconds. There
+are one billion picoseconds in a millisecond. RLab jumps straight to
+the next event. A one-day scenario with a single 1 ms operation at the
+start and no recording visits three instants including the final horizon.
+No work runs for each empty picosecond or millisecond.
 
 ```mermaid
 sequenceDiagram
-    participant E as world::execute
-    participant K as World::tick
+    participant E as world::run
+    participant K as World::advance
     participant C as calls.rs
-    participant P as pools.rs and routing.rs
+    participant P as routing.rs and pools.rs
     participant O as Observer
-    loop Each millisecond, including drain
-        E->>E: Check budget and optionally checkpoint before tick t
-        E->>K: Advance tick t
-        K->>K: End old effects, then start new effects
-        K->>C: Expire deadlines and acquisition waits, deliver cancellation
-        C->>P: Release resources of terminated work
-        K->>P: Retire expired idle sessions and restore minimums
-        K->>K: Settle due deliveries, launches, completions and wakes
-        K->>P: Grant capacity to existing waiters
-        K->>K: Settle resulting work
-        K->>K: Inject workload in stream order and settle it
-        K->>K: Check sustained pressure and count active operations
-        K-->>E: Frame complete
-        opt Recording
-            E->>O: Close the sample for tick t
-        end
+    loop At each reached instant
+        E->>O: Optional checkpoint before this instant
+        E->>K: Settle due events
+        K->>K: Fire sustained alarms and install capacity changes
+        K->>C: Expire waits and deliver cancellations
+        K->>C: Process completions
+        C->>P: Release workers and leases
+        K->>P: Retire idle sessions, refill, grant waiting work
+        K->>K: Settle reactions and timed launches or deliveries
+        K->>K: Admit generated arrivals and settle each
+        K->>O: Record changed resources
+        E->>E: Integrate occupancy and jump to next instant
     end
 ```
 
-A frame separates expiries from ready work. Expiry runs first, so a
-reply due exactly at the deadline is late. `settle` removes the next
-immediate action from the front of a queue. New work due in that same
-tick goes to the back. A zero-duration call can complete without
-advancing the clock. Positive work schedules a future completion, and
-its worker remains occupied in the meantime.
+Disturbances occupy half-open intervals. At a shared boundary only the
+new effective worker count is installed. Lowering a limit leaves active
+workers in place. A later increase grants waiting requests without waiting
+for another arrival.
 
-Each active workload stream adds its current rate to an integer counter
-measured in thousandths of a request. The scheduler injects the quotient
-on division by 1,000 and carries the remainder into the next tick.
-At 2,500 requests per second, successive frames receive two, three,
-two, three requests. A sampled rate changes at a window boundary. Within
-that window the stream spreads work evenly. The scenario can superimpose
-shorter streams but cannot infer sub-window bursts from an average rate.
+Timeout wins against a reply or grant at the same time. A completion
+precedes a new arrival. Actions caused by a transition join the back of
+the immediate queue. A zero-duration request can complete at its start
+time. These are explicit modeling decisions. The distinction between
+elapsed time and instantaneous reactions is developed in
+[Liu, Matsikoudis and Lee](https://ptolemy.berkeley.edu/publications/papers/06/timedconcurrentsystems/).
+[Peschlow and Martini](https://eudl.eu/doi/10.4108/nstools.2007.2019)
+examine how simultaneous events can change simulation results.
 
-## How a request reaches a worker
+The [traffic generator](../../src/traffic.rs) schedules arrivals independently
+of responses. Generated timestamps colliding at one receiving actor take
+the next free picosecond in deterministic order. This applies only to
+external arrivals. A timer at the exact completion time stays there.
+A cursor holds either its next arrival or the time to resume looking for
+one. It samples a rate once per window and keeps the remaining intensity
+when yielding after 64 windows. The scheduler resolves all cursors due at
+the same time before deciding which arrival wins a tie. A visit with no
+arrival consumes no request ordinal. Checkpoints include the pending
+searches and sampled rates. Both executors check cancellation during long
+stretches of sparse traffic.
 
-Ingress uses round robin over available service replicas. Each receiving
-replica admits a request if it has a free worker. Otherwise it queues the
-request if there is space or rejects it. A worker remains occupied while
-the handler waits for downstream replies.
+See [why RLab uses three traffic patterns](paired-execution.md#traffic-patterns)
+and [how the generator computes each start](../formal/specification.md#generating-traffic-patterns).
 
-A downstream attempt adds a second admission decision at the caller.
-The caller starts its timeout **before** asking its outbound pool for a
-connection. Waiting for the connection therefore reduces the time the
-receiver has to reply.
+The calendar groups actions sharing a timestamp in a `BTreeMap`. The
+engine retains the order of expiries and settles due completions before
+launches and deliveries. Separate ordered sets schedule pool maintenance
+and pressure alarms. Only changed resources need their alarms reconsidered.
+The common path scales with scheduled activity and contention.
+
+### Why group simultaneous actions?
+
+When eight children finish at the same time, the executor retrieves a
+single frame containing all eight completions. A heap with one entry per
+action needs eight removals. The [calendar measurements](../performance/execution-probes.md#simultaneous-actions)
+show how much the difference depends on the number of simultaneous calls.
+
+## Following one call
+
+A worker remains occupied while the handler waits for required replies.
+Each selected call copy has an answer slot. Its attempt starts when all
+prerequisites have succeeded and the fitted dispatch delay has elapsed.
+A retry creates a new operation with its own timer. It retains the same
+answer slot. See [the launch and join implementation](../../src/world/calls.rs).
 
 ```mermaid
 sequenceDiagram
     participant H as Parent handler
     participant P as Client pool
-    participant R as Resolver and balancer
-    participant D as Destination replica
-    H->>P: Start attempt timer and request a permit
-    alt All permits leased
-        P->>P: Queue until grant or expiry, or reject if full
-    else Permit available
-        P->>P: Lease a permit
-    end
-    opt Permit granted
-        alt Idle session available
-            P->>P: Reuse the pinned destination
-        else New session required
-            P->>R: Pick an endpoint from the current DNS answer
-            R-->>P: Replica index or unavailable
-            P->>D: Check availability and session capacity
-            D-->>P: Open or refuse
-        end
-        opt Session acquired
-            P->>D: Deliver after outbound network delay
-            D->>D: Admit, queue or reject the attempt
-            D-->>H: Return the outcome when available
-            P->>P: Return reusable session or close it on release
-        end
+    participant D as Receiver
+    H->>P: Start timeout and request a permit
+    P->>P: Wait if full or reject if queue full
+    P->>P: Select or reuse a pinned connection
+    P->>P: Increment outstanding for this endpoint
+    P->>D: Deliver after transit
+    D->>D: Admit, queue or reject
+    alt Reply before expiry
+        D-->>P: Result
+        P->>P: Decrement outstanding and release lease
+        P-->>H: Answer or retryable failure
+    else Timeout
+        P->>P: Decrement outstanding
+        P-->>H: Timeout, possible retry
+        P->>P: Close abandoned HTTP connection or drain PostgreSQL
+        D->>D: Finish or cancel independently
     end
 ```
 
-[Routing](../../src/world/routing.rs) chooses an endpoint only when a
-session opens. Round robin, seeded random selection and least-loaded
-selection act on that pool's resolver state. A reused session remains
-pinned even when the resolver has refreshed. These [protocol models](../reference/protocols.md)
-allow one in-flight operation per session. PostgreSQL also imposes a
-destination connection limit. Open sessions include idle ones, while
-a database worker is occupied only when executing a query.
+The arena gives a newly allocated operation a fresh serial even when it
+reuses a slot. A late reply or cancellation must still find its original
+operation. A detached receiver can continue consuming a worker and issuing
+calls. Once it finishes, its late result only releases resources. The
+caller has already received its outcome.
 
-## When a handler can reply
+In [abandoned_http_frees_the_lease_while_postgres_drains](../../src/world/execution_tests.rs),
+the first attempt times out at 5 ms while the receiver still holds a
+worker. The client pool has one permit. Closing the HTTP connection
+frees that permit for the retry. A PostgreSQL session draining a late
+result keeps the permit until 10 ms, so an immediate retry fails with
+`pool_full`.
 
-On admission [calls.rs](../../src/world/calls.rs) decides which conditional
-calls to send and reserves one answer slot per selected copy. It also
-reserves slots for calls blocked by prerequisites. A handler can succeed
-only after its local work has finished and every selected slot has a
-successful answer. An early local completion leaves the handler waiting.
+To isolate the effect of [session release](../reference/protocols.md#when-a-caller-stops-waiting),
+set `retry.initial_delay_ms` to 5 on the PostgreSQL connection. In the
+first Steady run, the retry starts at 10 ms and succeeds. A delay of
+4.999999999 ms starts it one picosecond too early. The original attempt
+violates its deadline in both runs.
 
-For a concrete ordering, [the chain fixture](../../tests/fixtures/chain)
-requires `payments.authorize` to wait for `pricing.quote`. At tick 400 a
-checkout starts with a 100 ms deadline. Pricing takes 60 ms under the
-configured slowdown. Authorization also needs 60 ms.
+## Accounting and observations
 
-| Tick | Transition | State after the tick |
-| --- | --- | --- |
-| 400 | Admission reserves two answers and launches pricing. | Checkout holds a worker and a pricing connection. No payment timer is running. |
-| 402 | Local work finishes. | Checkout still needs both answers. |
-| 460 | Pricing succeeds. The final prerequisite clears and authorization starts. | Its own 80 ms timer begins. Checkout has 40 ms remaining. |
-| 500 | Checkout's deadline expires. | Checkout fails and cancels authorization. |
-| 520 | The original authorization completion comes due. | Its operation has retired. The scheduler ignores the stale completion. |
+On a jump from `t` to `u`, add `live × (u − t)` to occupancy. Independently
+add `retired − started` to total operation time on retirement. These
+unsigned 128-bit sums must agree after drain. Workers, waiters, pending
+answers, leased connections and outstanding counts must all clear.
+Remaining connections must be owned by idle pools, including an exact
+reconciliation of PostgreSQL session counts per server.
 
-A retry uses the same answer slot as the failed attempt. Each attempt
-has a new timer and can reach a different replica. The policy determines
-how long to wait between attempts. A final failure ends the parent and
-cancels the outstanding siblings. No dependent call can launch from a
-failed prerequisite.
+A pressure check starts one timer at the beginning of each continuously
+qualifying interval. Falling below the threshold cancels it. Reaching
+the full interval counts even if a release happens at the same instant.
+Observation buckets integrate a gauge's previous value up to the change
+or bucket boundary. Instantaneous admissions, queue entries and changes
+in session ownership also update transition peaks. For example, ten
+nonoverlapping zero-duration requests on one worker give a transition peak
+of one live operation and one busy worker. Both duration-weighted means
+and both settled maxima are zero. [Recording](recording.md) explains the
+storage and query boundaries.
 
-The request arena reuses storage. Each scheduled operation carries a
-slot and a unique serial number. When a timer fires, the scheduler
-compares both values with the current occupant. A completion left over
-from the first attempt cannot release the worker of a later retry.
-
-### When a receiver outlives its caller
-
-A timeout determines the outcome for the caller. A separate transition
-determines when the receiver relinquishes its resources. A queued or
-running operation can continue until cancellation arrives or it finishes.
-A forwarded receiver deadline can end it earlier. An operation still
-waiting at the caller or in transit can be removed immediately.
-
-```mermaid
-sequenceDiagram
-    participant A as Caller
-    participant P as Pool
-    participant B as Receiver
-    A->>P: Launch attempt 1
-    P->>B: Admit on worker 1
-    A->>A: Timeout while worker 1 is still busy
-    A->>P: Retry after policy delay
-    alt Spare permit
-        P->>B: Attempt 2 can overlap attempt 1
-    else No spare permit
-        P-->>A: Queue or reject retry
-    end
-    B->>B: Cancellation arrives or attempt 1 finishes
-    B-->>P: Release worker and discard abandoned session
-```
-
-This sequence assumes delayed cancellation, no earlier receiver deadline
-and a retry that becomes eligible during the delay. The original lease
-remains occupied until physical release. The caller receives exactly one
-outcome for that attempt. A later successful finish cannot reverse it.
-
-## What makes a comparison reproducible
-
-Each external request gets a deterministic sampling key from the scenario
-seed, workload stream index and request ordinal. Each downstream attempt
-extends that key with the call step, copy and attempt number. Changing
-one retry policy therefore leaves the draws of unrelated requests
-intact. Reordering streams or calls can change those keys. Load balancing
-also depends on session opens, so a deployment change can alter the
-destination while preserving the original work draw. See the [key
-definitions](../formal/specification.md#deterministic-draws).
-
-The [fanout executor](execution-fidelity.md) discards individual identities
-only for summaries where future actions cannot alter the sampled outcome.
-Recording and replay use the general executor. Changing the execution
-strategy must preserve the complete report for a fixed model and seed.
-
-## When the engine evaluates an invariant
-
-Some violations can last less than one tick. For instance, an attempt
-can acquire the last permit and immediately fail to open a session.
-The pool check runs at acquisition and catches that transition even if
-the permit is free again by the end of the tick. A chart of end-of-tick
-occupancy can miss it.
-
-The [built-in rules](../manual/invariants.md#built-in-layer) use
-three different kinds of evidence.
-
-| Evidence | Decision point | Example |
-| --- | --- | --- |
-| Configuration | Before issuing requests | Configured client capacity exceeds a destination limit. |
-| Transition | When a specific action occurs | A timer expires or an open connection takes a database to 95% of its limit. |
-| Sustained state | After all work in a frame settles | Worker occupancy reaches capacity for 1,000 consecutive ticks. Dropping below capacity resets the counter. |
-
-User objectives group attempts by their start time. A p99 objective
-covers successful attempts only. Timeouts still count toward the
-corresponding failure and success-rate checks. When fewer than
-`min_samples` eligible attempts are available, the objective lacks
-evidence. The [invariants manual](../manual/invariants.md#user-layer)
-explains how to distinguish that result from a passing window.
-
-## How the run ends
-
-At the end of the workload the scheduler stops injecting requests and
-continues until every operation has ended. Idle sessions may remain open.
-The kernel reconciles server session counts with the sessions retained by
-clients. It also requires every external request to have returned, every
-queue to be empty and every worker and answer slot to be released.
-
-Two independent counters check operation lifetimes. One sums the number
-of live operations at the end of each tick. The other sums
-`end_ms - start_ms` on release. Both count the milliseconds each
-operation spent in the system. A mismatch aborts the run.
-
-The [report](../../src/world/report.rs) closes user objective windows,
-groups violations and reports missing samples separately. Windows use
-the start time of the operation. Chart buckets count outcomes when
-they become visible. A late reply can therefore change a check assigned
-to an earlier window. The [metrics reference](../reference/metrics.md)
-defines the population and units for each series.
-
-## Reading results from another process
-
-An agent can use `--json` or `--yaml` and inspect the exit code after
-each command. An interactive frontend can keep `rlab api --stdio`
-running and send [RPC requests](../reference/rpc.md). In either case
-the binary owns the interpretation of a route, a metric and a timestamp.
-
-With recording enabled, the [observer](../../src/observation.rs) collects
-counts, gauges and histograms. The [writer](../../src/recording.rs)
-stores them in SQLite alongside inputs, events, reports and optional
-checkpoints. The [query layer](../../src/query.rs) can combine complete
-buckets or reconstruct an interval from a checkpoint. The frontend asks
-for a graph, a time series or a frame and chooses how to render it.
-It never needs to know the layout of the database.
+The specialized [fanout executor](../../src/world/fanout.rs) checks
+eligibility and runtime headroom before using a summary. If any assumption
+fails it discards the partial summary and restarts the general executor.
+Recordings and interactive replay always run the general transitions.
+See the [equivalence argument](../formal/proofs.md#exact-fanout-summaries).
 
 ## Inspecting a frame
 
-Run these commands from [the chain fixture](../../tests/fixtures/chain)
-with the release binary on your path. The simulation deliberately
-returns exit code 1.
+A checkpoint stores the state immediately before its timestamp. Replay
+runs through the requested instant, even if it falls in an otherwise
+empty interval. A snapshot identifies each operation and root, their
+logical addresses, the parent, destination replica, attempt, elapsed
+time and state. `blocked_calls` counts calls waiting on prerequisites.
+`expires_at_ms` belongs to the caller. `receiver_expires_at_ms` is the
+expiry visible to the receiver. `caller_done_ms` marks abandonment and
+`cancel_at_ms` marks scheduled cancellation. Pool snapshots distinguish
+outstanding requests by replica, leases, idle sessions and waiting calls.
 
-```sh
-work=$(mktemp -d)
-rlab run scene.yaml scenarios.yaml invariants.yaml --record "$work/chain.rlab" || test "$?" -eq 1
-rlab replay scene.yaml scenarios.yaml invariants.yaml --scenario promotion --at 500ms --json > "$work/direct.json"
-rlab inspect "$work/chain.rlab" --at 500ms --json > "$work/resumed.json"
-cmp "$work/direct.json" "$work/resumed.json"
-```
-
-Both outputs describe the state **after** tick 500. Direct replay starts
-at zero. Inspection restores a checkpoint from just before tick `c` and
-executes ticks `c` through 500 inclusive. The [recording design](recording.md)
-explains how the binary finds the checkpoint without storing every frame.
-
-The snapshot's `actors` map describes replicas and pools. In
-`snapshot.requests`, use `root` and `parent` to trace live operations.
-`blocked_calls` counts calls waiting on prerequisites. `deadline_ms` and
-`receiver_deadline_ms` identify the timers each side knows about.
-`caller_done_ms` and `cancel_at_ms` distinguish an abandoned request
-from work that has stopped. `snapshot.changes` samples up to twelve
-failed terminations in that tick. Use the report for totals.
+For one failed request, inspection starts at a checkpoint preceding that
+root's launch and continues through release of its last descendant. Changing
+checkpoint frequency affects the work needed for inspection. It cannot
+change a request's lifetime, its result or the events the trace includes.
 
 ## Resource limits
 
-Inputs are limited to 4 MiB per file. A scenario has a 24-hour duration
-limit and a further 24 hours for draining. The engine aborts with exit 2
-if it exhausts its budgets for live operations (10 million, exclusive), total starts
-(10 billion, exclusive), scheduled and immediate actions (2 million), populated
-objective windows (500,000), or frame scans (100 billion weighted units
-based on replica, pool, stream and event counts). A separate limit of
-2 million covers reserved answer slots plus dependency records. At most
-2 million sessions can be open at once. Each open attempt costs one unit
-of a 100 million unit budget, or the number of candidate replicas for
-least-loaded routing if larger. Deadline analysis allows 2 million
-propagation and comparison steps per scenario. The CLI accepts at most
-50,000 violation keys across the selected scenarios. These execution
-guards limit local resource use. Reduce scope or length before retrying.
+The general executor allows fewer than 10 million live operations and
+fewer than 10 billion starts. Separate two-million limits apply to pending
+actions, reserved answer and dependency slots, and open sessions. Reclamation
+drops only stale generations before enforcing the pending limit. It charges
+each record inspected against a 40-billion scan limit. The enclosing work
+budget counts up to 100 billion visits, including scheduled actions,
+changed resources, alarms, selection work, traffic-rate samples and calendar
+scans. A fixed stream costs one sample. A variable stream costs one per
+visited window, including windows with no requests. The compiler caps the
+sum of variable windows at ten million per scenario. The optional worker
+bound runs only if the traffic needs at most one million rate samples.
+Limits apply even when no observer is attached.
 
-If pending actions would exceed the limit, the scheduler first drops
-stale generations, preserving the order of every surviving action.
-These scans can inspect up to 40 billion records in total, [four times
-the start limit](../formal/proofs.md#reclaiming-a-stale-timer). Other
-limits can stop a run well before it reaches 10 million live operations.
-No partial recording is published.
+The fanout summary charges one visit per operation plus its rate samples.
+If it falls back, the study also pays for the discarded summary work.
+The study reserves a general replay before selecting any result, even if
+the user never records it. A successful summary reserves its rate samples
+plus nine visits per operation. These cover two replica updates, two pool updates, two
+routing visits, one work timer and two visits for expiry or reclamation.
+The headroom check bounds simultaneous operations below one eighth of
+the pending-action limit. A live operation needs at most one work timer,
+one expiry and one immediate action. Consequently, when the pending
+limit triggers reclamation, more than half of the inspected records are
+stale. Two visits per stale expiry cover the whole pass. An expiry
+removed by reclamation never fires. The summary admits no queues,
+maintenance, retries or saturation alarms.
 
-## What the architecture can establish
-
-The [formal specification](../formal/specification.md) defines the
-transitions a conforming implementation should make. The [proofs](../formal/proofs.md)
-derive properties of those definitions. The [coverage table](../formal/coverage.md)
-connects each implemented capability to tests and independent
-predictions. These checks cover a finite set of Rust executions. They
-leave open two questions when interpreting a finding.
-
-**Does the mechanism require a model assumption?** An HTTP/1 connection
-in rlab carries one operation at a time. A failure caused by that
-restriction does not transfer directly to a multiplexed protocol.
-Similarly, varying replica counts runs separate deployments. It omits
-the period when a real controller adds or removes replicas. Consult
-the [protocol reference](../reference/protocols.md) and
-[model limitations](../engineering/TECHDEBT.md) before applying a result.
-
-**Does the proposed change cause the difference?** Hold the workload,
-objectives and baseline measurements fixed. Reproduce the failure,
-then rerun the previous deployment under the same conditions. If both
-deployments fail, the execution exposes a vulnerability but provides
-no evidence that the change introduced it. If only one timing assumption
-makes the change fail, report the assumption and the measurement that
-would resolve it.
-
-The general scheduler retains ownership long enough to answer those
-questions, at a cost that grows with active operations, queued timers
-and the state saved at checkpoints. The specialized summary path gives
-up request-level inspection so it can process much larger independent
-fanouts. The [benchmarks](../performance/README.md) measure those
-workloads separately.
+There can be at most 500,000 populated objective windows and 50,000
+violation keys across the selected scenarios. Exact comparisons retain
+up to two million failed root addresses per run. Above this bound, individual
+failure matching reports missing evidence. The study also budgets its
+calibration and simulation work. Incomplete coverage cannot establish a pass.
+A failed recording is never published.

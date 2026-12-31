@@ -9,102 +9,100 @@ needed from the executable.
 
 ## From declarations to a compiled scene
 
-Let `A` be the set of unique actor names. Each `a ∈ A` defines a
-nonempty set of local names `O(a)`. For a service these are endpoint
-names. For a PostgreSQL actor they are operation names. The pair `(a,o)`,
-where `o ∈ O(a)`, identifies one operation. Each pair has a declared
-protocol `P(a,o)`. The simulator accepts `http1` for service
-routes and `postgres_simple` for database operations.
+An actor has one stable ID. A local operation belongs to that actor and
+has a unique local ID. Its qualified stable ID is the pair of those IDs.
+A qualified name identifies the same operation within the source document.
+Names and journey aliases resolve references and label results. Each
+receiving operation declares exactly one protocol and one nonempty map
+`latency_ms` of response percentiles. HTTP routes and PostgreSQL operations
+can coexist on the same actor.
 
-For each service `s`, its connections define a partial function `Cₛ`
-from actor names to client policies. For every `a` in its domain and
-every `o ∈ O(a)`, require `protocol(Cₛ(a)) = P(a,o)`. This holds even
-for an unused connection. A journey has one service route as its entry,
-with at most one journey per entry in a scenario. Each call from `s`
-must refer to an existing operation `(a,o)` with `a` in the domain of
-`Cₛ`. Direct ingress uses the route protocol. A journey alias gives
-an alternate reference to an entry, so it consumes no additional worker.
+For actor `s` its connections define a partial function `Cₛ(d,p)` from
+destination actor and protocol to client policy. The destination must
+implement protocol `p`. A call to an operation on `d` must resolve to the
+client for its declared protocol. A request going directly to an entry
+route has no intermediate client pool. Multiple callers or multiple
+steps on the same replica share the same pool for `(d,p)`.
 
-Compile names in lexical order within the service, database, local
-operation and connection target lists, with services preceding databases.
-Order percentile points by numeric threshold. Preserve the supplied
-order of workload streams and call steps for deterministic draws.
-
-Each operation declares exactly one source of timing information.
-`local_work_ms` supplies the local duration directly. `latency_ms`
-supplies observations of an operation including its dependencies under
-baseline conditions. The [calibration rule](#inclusive-latency-calibration)
-must resolve those observations before a measured route can run in a
-candidate scenario. Static checks use declarations alone.
+Compile stable actor, local operation, workload stream and call IDs in
+lexical order within their scopes. Resolve prerequisites to a directed
+acyclic graph. Remove disabled steps after validation and combine adjacent
+identical effects. The source projection can retain declared steps for
+the graph. Compilation cannot turn an omitted connection, unknown
+protocol or conflicting event into an executable choice.
 
 ## World and clock
 
-For a fixed compiled scene and scenario, take the initial clock reading as
-0. Let `S(t)` contain each replica's worker assignments, queues, session
-ownership, routing and DNS state, each request's identity, dependencies,
-attempt number and deadlines, pending deliveries, workload and random state,
-and accumulated observations. Distinguish two replicas of the same service
-even when their capacities and route definitions are equal.
+The clock is a nonnegative integer count of picoseconds relative to the
+start. One second is `S = 10¹²`. A frame is all work at one timestamp.
+States include operation generations, parent-child links, pending answers,
+queues, resource ownership, client state, events, arrival cursors, pressure
+timers and summaries of earlier observations. New operation serials are
+strictly increasing. Reusing an arena slot requires a new serial.
 
-Before processing tick `t`, including during drain, the executor checks
-`t × W ≤ 100,000,000,000`. Each replica contributes one unit to `W` plus
-one per configured connection, each input stream contributes one and
-each scenario event contributes two. Exceeding this [execution limit](../architecture/execution.md#resource-limits)
-aborts the run before the transition.
+At each instant `t` apply the following steps.
 
-At each scheduler budget check require fewer than 10,000,000 live
-operations and fewer than 10,000,000,000 cumulative starts. A start
-allocates a root or a downstream attempt, including an attempt that
-fails immediately. Completing an operation frees its live slot and
-leaves the cumulative count unchanged. A failed check ends the run
-without a summary.
+1. Optionally checkpoint the pre-state. Count pressure intervals ending
+   at `t`. A release at this instant cannot shorten the preceding interval.
+2. Install effective disturbances on half-open intervals `[start,end)`.
+   Simultaneous end and start on the same actor install only the new
+   value. Lower limits do not preempt workers.
+3. Process timeouts, scheduled cancellations and acquisition expiry in
+   registration order. A parent registers its timeout before its children.
+   Ignore retired generations and acquisition timers for tickets which
+   have already left the pool queue.
+4. Process due work completions. Retire due idle sessions, service due
+   minimums, grant newly available workers and settle immediate reactions.
+5. Process already scheduled launches and deliveries in ascending logical
+   draw key order, stably on ties. Drain the FIFO of immediate actions.
+   New reactions at `t` append to its tail. No positive duration is
+   consumed by a zero-delay reaction.
+6. Admit due external arrivals in the generated order and settle after
+   each arrival. Existing eligible waiters precede newcomers.
+7. Update pressure timers and gauges for changed resources and close any
+   observation intervals. Advance to the least greater relevant time.
+   For a jump to `u` accumulate `N(t) × (u − t)` operation-picoseconds,
+   where `N(t)` counts live operations after settlement.
 
-Let `I(t)` be the external inputs for millisecond `t`. A frame is a single
-transition `S(t+1) = δ(S(t), I(t))`. When inspecting time `t`, observe
-the state after processing the inputs at `t`, before advancing to `t+1`.
-Associating a transition with its **start** tick is what makes a 2 ms
-operation started at 7 ms eligible to complete at 9 ms.
+The next time is the earliest pending calendar entry, pool maintenance,
+pressure alarm, generated arrival, requested observation or horizon.
+A horizon of `H` picoseconds includes `H − 1`. Stop after settling that
+instant if no live work remains, otherwise continue until the last release.
+A replay through `t` stops after settlement at `t`. A request trace can
+stop when its whole tree has retired. Reject an unrepresentable transition
+or an exhausted [execution budget](../architecture/execution.md#resource-limits).
 
-1. Apply scheduled changes over half-open intervals `[start, end)`.
-2. Process expiry timers and cancellation deliveries in insertion order
-   before accepting completions at the same tick. The enclosing request's
-   deadline was scheduled before a child's tied deadline, so the parent
-   can cancel that child first.
-   At each resource, remove ineligible waiters before granting a freed
-   permit. Process eligible queued tickets before admitting a newcomer.
-3. Retire aged idle sessions across all pools, then replenish minima.
-4. Process immediate actions from expiry, then scheduled work, in insertion
-   order. Newly emitted immediate actions join the back of this queue.
-   Release any waiters made eligible by a change in worker capacity. Then
-   inject demand in workload order. Settle immediate actions after each
-   phase. A reply can release work at its parent without adding a tick.
-5. Observe transitions and the resulting frame. After the input horizon,
-   drain outstanding work without creating more external requests.
+### Generating traffic patterns
 
-The draw rank for a 64-bit value `x` is
-`k = 1 + floor(x × 1,000,000 / 2⁶⁴)`. For discrete tables of work,
-network delay or rate, the thresholds `pᵢ` rise strictly to 1,000,000.
-Select the first value with `pᵢ ≥ k`. For example, a `local_work_ms`
-table with 5 ms at p99.2 and 150 ms at p100 selects 5 ms for the
-first 992,000 ranks and 150 ms for the rest. A scalar gives every rank
-the same value.
+A stream offers arrivals independently of the system's responses. Its
+RPS is constant within a rate window. Maintain the unspent intensity
+needed to reach the next arrival, in units of `RPS × ps`. For a window
+`[a,b)` of rate `r`, the total intensity is `r × (b − a)`. If the next
+threshold `z` equals or exceeds that value, subtract the window's total
+and move to the next window. This also skips zero rates. Otherwise the
+untransformed start is `a + floor(z / r)`. Add the next increment to `z`
+after consuming the arrival. Discard any residual after the stream ends.
 
-Local work can also use linear interpolation between supplied bounds
-p0 and p100. For adjacent knots `(a,x)` and `(b,y)` with `a < k ≤ b`,
-return `x + ceil((k − a)(y − x)/(b − a))` milliseconds. The increment
-is nonnegative, bounded by `y − x` and equals it at `k = b`.
-Rates and network delays always use steps.
+* **Steady** uses an initial phase in `[0,S)` and increments of `S`.
+  Repetition zero has phase zero. A 2,500 RPS stream then starts every
+  400 μs, including its initial start.
+* **Random** uses exponential increments approximating `−S ln U` with
+  deterministic interior uniform draws. The integer implementation uses
+  a fixed-point logarithm and a positive increment.
+* **Bursty** uses regular intensity spacing with a varying phase, then
+  compresses each period into half its width. Periods of 10 or 100 ms
+  may end in a truncated period at a window boundary. A targeted probe
+  maps the two halves into shorter clusters separated by a retry gap
+  when it fits. The map is nondecreasing and preserves the generated
+  request count within each rate window.
 
-Each active workload stream samples an integer rate `r(t)` at the start
-of each rate window and keeps it until the next window. Variable rates
-use a draw keyed by scenario seed, stream index and window number. Thus
-changing retries cannot change offered traffic. Let `z(0) = 0`
-be its fractional carry in thousandths of a request. At each active tick
-emit `floor((z(t) + r(t)) / 1000)` requests and retain the remainder
-modulo 1000 as `z(t+1)`. The carry survives window boundaries.
-Summing the update gives `1000 × emitted + final_carry = Σ r(t)` exactly.
-For example, 100 requests per second produces the first request at tick
-9 and the hundredth at tick 999. A stream ends without rounding up.
+Merge streams by adjusted time, raw time, an identity-based tie draw
+and finally compiled stream index. On each receiving actor reserve only
+one external arrival at a time. An accidental collision moves to the
+first free picosecond at or after the raw time. A shift outside the rate
+window aborts the run. Timed actions and replies retain exact ties.
+The [generator](../../src/traffic.rs) requires one future arrival per
+stream. Its choice of time is independent of the number of retries.
 
 ### Deterministic draws
 
@@ -122,279 +120,164 @@ x = (x ^ (x >> 27)) * 0x94d049bb133111eb
 M(x_original) = x ^ (x >> 31)
 ```
 
-For seed `s`, write `P(a,b) = (a << 32) | b` for 32-bit components.
-For external ordinals above 2³² − 1 only, use
-`P(i,n) = (1 << 63) | (i << 40) | n`. This reserves disjoint fields for
-stream and position. One stream can cross this boundary while staying
-below the start limit. Indices start at zero
-except the attempt number and the per-pool selection count, which start
-at one. A stream's ordinal counts the external requests it has submitted,
-including those the system rejected. Reusing an idle session makes no
-new endpoint selection.
+Let `C(k,n) = M(k + n × 0x9e3779b97f4a7c15)`, with the same wrapping
+arithmetic. Use the internal repetition index `s` and the [compiled addresses](../architecture/explicit-inputs.md#addressing-a-draw)
+`i` for a stream, `h` for a call and `p` for a connection.
+Indices start at zero except the attempt number, which starts at one. A stream's ordinal counts the external requests it has submitted,
+including those the system rejected. A random or round-robin client reuses a pinned idle
+session without another endpoint selection.
 
 | Quantity | Key or draw |
 | --- | --- |
-| Rate draw for stream i in window w | `M(s ^ (M(P(i,w)) + 1))` |
-| Key of external request n on stream i | `M(s ^ M(P(i,n)))` |
-| Selection draw for candidate copy j of step h on request k | `M(k ^ 2 ^ M(P(h,j)))` |
-| Child key for step h, selected copy j and attempt a under parent k | `M(k ^ M(1 + (h << 40) + (j << 8) + a))` |
-| Local processing, network delay and retry jitter for attempt k | `M(k ^ 1)`, `M(k ^ 3)` and `M(k ^ 4)`, respectively |
-| Random selection number n by pool p on replica i of actor a | `M(M(s ^ ((a << 40) + (i << 20) + p)) + n × 0x9e3779b97f4a7c15)` |
+| Rate draw for stream i in window w | `C(M(s ^ i), 2w + 1)` |
+| Key of external request n on stream i | `C(M(s ^ i), 2n)` |
+| Selection draw for candidate copy j of step h on request k | `M(k ^ C(h, 256j))` |
+| Child key for step h, selected copy j and attempt a under parent k | `M(k ^ C(h, 256j + a))` |
+| Base timing, network delay and retry jitter for attempt k | `M(k ^ 1)`, `M(k ^ 3)` and `M(k ^ 4)`, respectively |
+| Random endpoint or tie draw by pool p on replica r | `C(M(s ^ C(p,r)), k)` for a dispatch, using the local selection cursor in place of k for a warm open |
 
 Use the replica's index within its actor. Scaling an earlier actor
 changes global positions in memory but leaves this local index unchanged.
-After probabilistic selection, the selected copies are numbered densely
-from zero. A copied call shares its definition with the other copies.
+After probabilistic selection, each selected copy keeps its original
+index across prerequisites and retries.
 These keys supply draws. Collisions in a 64-bit space must never
 determine ownership or cancel another operation.
 The model assumes no mathematical independence of the pseudorandom draws.
 
 ## Inclusive latency calibration
 
-A timing hypothesis specifies a curve for sparse measurements,
-a dependence assumption for latency draws and a fraction of available
-time to spend before dispatch. Define the baseline with the reference
-deployment, its workload and call graph. Choose the lower count of
-each replica range for this reference. If the sole scenario also supplies the
-baseline implicitly, remove test events before fitting it. Multiple scenarios require an explicit baseline
-name, and a named baseline must already be free of events. To change
-a deadline in the scene, supply the original scene as `baseline_scene`.
-This keeps the timing fit fixed when the candidate changes.
-
 ### Measurement boundaries and ranks
 
-Fix a completed attempt. Let `u` be launch, `a` arrival at the
-receiver, `s` admission to a worker and `f` response. The simulator
-orders these ticks as `u ≤ a ≤ s ≤ f`. Define the measurement origin
-`b` and the wait `W` included before processing.
+Write `u ≤ a ≤ s ≤ f` for launch, receiver arrival, admission to a
+worker and receiver completion of a successful attempt. The supplied
+response measurement is `f − a`. The client observes `f − u`, including
+pool wait and outbound transit. A failed or censored operation cannot
+supply an uncensored response time.
 
-| Boundary | Origin `b` | Included wait `W = s − b` |
-| --- | --- | --- |
-| `server`, default | `a` | Destination worker queue |
-| `handler` | `s` | Zero |
-| `client` | `u` | Connection acquisition, transit and destination queue |
-
-The target measurement is `P = f − b`. In all three cases it
-already includes whatever time the operation spends on required
-downstream results. The difference between `client` and `server`
-is the elapsed time before delivery, `a − u`.
-
-Let `N = 1,000,000`. A scalar assigns every rank the same duration.
-For a histogram of counts at exact durations, the cumulative count
-`h` out of `H` covers through rank `floor(Nh/H)`. For sparse
-percentiles, complete missing endpoints with `(0,F)` and `(N,T)`.
-Before observing a baseline pass, use `F = 0`. During fitting, `F`
-is the smallest sum of admission wait and required downstream time
-in that pass's retained observations. A floor above the earliest
-supplied duration rules out this fit. The floor is a modeling
-assumption, since a finite sample can miss faster responses.
-`T` is the smallest applicable incoming baseline timeout.
-Use the external deadline for a measured entry and the corresponding
-connection timeout for a dependency. A supplied duration above `T`
-is inconsistent with this observation range. `T` is a limit on the
-observation. Abandoned work can outlive it.
-
-At a supplied rank return its duration exactly. Between ranks `i`
-and `j` with durations `x` and `y`, let `R = N + 1` if `j = N`
-and `R = N` otherwise. For `i < k < j` define
-
-$$
-w(k) = \frac{\log((R-i)/(R-k))}{\log((R-i)/(R-j))}.
-$$
-
-The exponential curve gives `x + ⌈w(k)(y − x)⌉`. The power curve
-gives `⌈x × (y/x)^w(k)⌉` for positive `x` and uses the exponential
-formula at zero. Linear interpolation and a direct step to `y` are
-also available. The [curve implementation](../architecture/curves.md)
-uses fixed-point log approximations and whole-millisecond rounding.
-These formulas model the unmeasured intervals. The
-[deadline bounds](proofs.md#what-can-a-few-percentiles-tell-us-about-a-deadline)
-use only observations.
-
-For a root request the timing draw is `M(key ^ 1)` using the
-[mixing function](#deterministic-draws) and request key `key`. A
-first attempt with independent timing uses its own such draw.
-Aligned timing inherits the parent draw. Staggered timing inherits
-it on even child slots and flips its high bit on odd slots. Number
-the selected children from zero in declaration and copy order.
-Retries use their own draws. Directly specified local work, network
-time and retry backoff retain their separate keyed draws.
+A map of nondecreasing measured values defines knots on ranks
+`0 … M`, `M = 10¹²`. Any representable percentile is admissible. Map a
+64-bit draw `x` to `1 + floor(x M / 2⁶⁴)` using a wide product. A knot
+owns its exact upper rank. Interpolate adjacent knots by a linear or
+log-survival curve, rounding up to the nearest picosecond. The latter
+uses `log₂(M − rank)` as its horizontal coordinate, adding one to each
+survivor count in a segment ending at p100. The linear hypothesis holds
+the last supplied value in an unspecified upper tail. The log-survival
+hypothesis extends it toward twice that value within clock bounds.
+Where p0 is missing, a lower endpoint accounts for the estimated minimum
+required cost. These extensions are assumptions. They add no observations.
+A map with equal p0 and p100 describes a fixed response.
 
 ### Inferring a schedule
 
-Process routes in order of increasing height above the leaves in the
-baseline call graph. Initialize unfitted measurements with zero local
-work and immediate dispatch. For each height with measured routes,
-execute the baseline to drain through the general scheduler. Each
-successful observation supplies a wait `W` and an elapsed dependency
-duration `C`. If a call is made, `C` runs from initial dispatch to the
-last required success. It includes connection waits, retries and all
-prerequisite chains. With no calls, `C = 0`.
+Let `P` be a sampled inclusive duration and let `W` and `K` be estimated
+worker wait and required dependency duration from the original deployment.
+Require `W + K ≤ P`. Write `X = P − W − K`. For a dispatch percentage
+`h`, use delay `d = floor(h X / 100)` and a processing timer
+`L = P − W` if `h < 100`, else `L = X`. The latter schedule dispatches
+after processing. The final join uses the actual replies. Thus an
+earlier return can shorten a sequential path and a later one can extend it.
 
-Pair the sorted values of `W + C` with sorted draws from the target
-distribution for that route. For each pair require `P ≥ W + C`.
-A negative residual rejects the hypothesis. The
-[finite pairing argument](proofs.md#what-does-a-feasible-calibration-establish)
-explains why this check precedes the replay.
+For fixed responses and fixed transit, one isolated hypothesis uses
+`W = 0`. For `n` mandatory copies with duration `t`, transit `d`, receiver
+workers `w` and leases `c`, take the maximum of
+`d + ceil(n/w) t` and `ceil(n/c) (d+t)`. Sequential prerequisites add.
+Group mandatory demands by worker pool and by lease pool. Let `r`
+be a lower bound on when a job can start, `t` its minimum holding
+time and `q` a lower bound on the time required after it finishes.
+Workers use `(r,t) = (earliest dispatch + transit, response)`.
+Leases use `(r,t) = (earliest dispatch, transit + response)`.
+For a group of `N` jobs on `b` permits, counting copies separately,
+the [bound](proofs.md#why-must-a-join-wait-for-these-waves) is
+`min(r) + max(ceil(sum(t)/b), min(t) ceil(N/b)) + min(q)`.
 
-For a residual `U = P − W − C` and a chosen `lead_percent` value
-`h` from 0 to 100, set
+Check prefixes in descending order of `(t,r,q)`, `(r,t,q)` and
+`(q,t,r)`. Repeat within each equal triple, equal start and equal
+continuation, respectively. Take the maximum over these groups and
+resources. In topological order, use this calculation over each step's
+direct prerequisites with zero continuations to bound its earliest
+dispatch. In reverse order, use it over the step's direct mandatory
+successors with zero initial dispatch delay to bound its continuation.
+Empty joins cost zero. Use both sets of times over all calls for `K`. This is
+a necessary bound on an isolated successful join. The simulator still
+executes routing, waits, failures and retries.
 
-$$
-d = \lfloor h U/100 \rfloor,\quad
-L = \begin{cases}
-U & h = 100,\\
-P-W & h < 100.
-\end{cases}
-$$
-
-At 100 the local work ends at dispatch. For any smaller value,
-local processing extends to the original target after allowing for
-the admission wait. This distinction matters if a dependency gets
-faster. With the original local duration held fixed, the sequential
-schedule transfers that saving to the parent. The overlapping
-schedule can still be waiting for its own processing. With the original
-wait and dependency duration both schedules satisfy
-`W + max(L, d + C) = P`.
-
-The saved model retains estimates of `(W,C)` indexed by draw. If both values are always zero, a new
-draw yields `L = P` and `d = floor(P × h / 100)`. The lead matters even if a required child originally took zero time. Otherwise assign each new
-pair a breakpoint at the first corresponding draw. Consecutive
-identical pairs share a breakpoint. Extend the first pair to draw
-zero and keep only the first entry at any tied draw. Require the
-target duration at the start of every interval to cover its `W+C`.
-Since `P` is nondecreasing, this check implies `U ≥ 0` for all draws
-in that interval, including draws absent from the sample.
-
-When there are `n > 4,096` distinct breakpoints, keep the breakpoint
-at each zero-based index `floor(i × n / 4096)` for `0 ≤ i < 4096`. The
-previous retained breakpoint then applies to any omitted interval.
-The bound on `U` still holds even if this changes the estimated costs.
-The [acceptance check](#acceptance-and-reuse) runs after this reduction.
-
-Each new draw samples `P` from the original fitted curve and looks up
-the last breakpoint at or below the draw. Use the resulting estimates
-in the schedule formula. Only `L` and `d` control the scheduler. The
-actual queue wait and [journey](#journeys) run to completion under
-the new conditions. For example, a dependency can actually take
-100 ms even though the stored estimate used to calculate dispatch
-was 80 ms. The parent must still wait for that reply or time out.
+For empirical fits process the original call DAG from leaves to parents.
+Remove disturbances while fitting. At each level measure actual worker
+wait and elapsed time from first dispatch to the final required child
+reply. Pair increasing estimated total costs with increasing response
+draws. Reject a pair exceeding the available response. Compress the
+estimates into a bounded step function of draw and check the lower
+boundary of each bin. Since the response curve is nondecreasing, a
+feasible lower boundary prevents negative slack throughout the bin.
 
 ### Acceptance and reuse
 
-Each measured route retains a deterministic reservoir of at most
-`min(100,000, floor(1,000,000 / number of measured routes))`
-observations per baseline pass. Track failures and censored observations separately.
-A timeout can enter the fit only when the observed elapsed duration
-and the duration selected by that draw both equal the observation
-limit and the worker admitted the request by expiry. Record the elapsed
-duration at expiry, even if work later completes. This is a censored
-observation. It establishes how long the caller waited and leaves
-the time to a successful reply unknown. The caller still reports a
-timeout.
+Verify an empirical fit by running the original deployment and counting
+all successful responses below and through the tolerance of each supplied
+knot. A bounded deterministic sample used to infer schedules does not
+limit these verification counts. At interior rank fraction `p`, require
+at least `ceil(1 / min(p,1−p))` complete responses. With `n` responses
+the verification rank is `k = ceil(n p)` and the rank margin is
+`h = ceil(3 sqrt(n p (1−p)))`. Fewer than `min(n,k+h)` responses may
+fall below tolerance. At least `max(1,k−h)` must fall through it. The
+p0 and p100 endpoints are one-sided. These checks are diagnostics.
+They do not assign probabilities to compatible models.
 
-Re-execute the baseline with the inferred schedule. Sort
-the retained durations and the target durations evaluated at those
-same draws separately. The maximum absolute difference between
-corresponding order statistics must be zero for scalar and histogram
-inputs or at most 1 ms for sparse percentiles. One additional
-hypothesis for a server-side empirical leaf with an observed queue
-sets service time equal to the smallest duration in the profile. For
-this deterministic service hypothesis compare order statistics directly
-to the observed histogram. Fill the first `ceil(n × p)` positions through
-each cumulative rank `p` with the respective bin durations. Require an
-exact match. This tests whether resource contention itself explains
-the measured spread.
-
-For `n` retained observations and a supplied positive quantile fraction
-`p`, let `r = ceil(np)` and `h = ceil(3√(np(1−p)))`. For `p < 1`
-require `n × min(p,1−p) ≥ 1`. For target duration `x` and tolerance `ε`,
-at most `r−1+h` observations may fall strictly below `x−ε` and at
-least `r−h` must fall at or below `x+ε`. For `p = 1` only the upper
-limit on observed durations applies. The rank band is a diagnostic
-for finite draws. Shared resources and related requests preclude
-a general statistical confidence claim.
-
-Reject a fit with insufficient samples, other execution failures on
-measured routes or persistent disagreement. A feedback pass can update a schedule when queueing
-changes after fitting an ancestor. After at most three such adjustments,
-all measured routes must pass together in one baseline execution.
-Only accepted schedules may run against the candidate.
+Keep compatible schedules frozen when comparing the deployments.
+Bind each fit to one scenario and rebind by stable operation identity.
+Check that a changed measurement can accommodate the original schedule.
+Branch distinct interpolation assumptions on changed profiles and check
+the minimum sample requirement on their successful completions. Generate independent,
+aligned or staggered draws where applicable. For a fixed parent with
+variable children, sum their declared copy counts across all active
+call sites before testing for sibling dependence. Aligned initial attempts
+inherit the parent's draw. For staggered attempts, number variable children
+starting at one in stable call ID and copy order. Odd positions flip
+the high bit of the parent draw, even positions preserve it. Reserve
+positions before probabilistic selection. During comparison retain all
+original positions and place newly variable calls after them. This
+keeps the original coupling for corresponding unchanged siblings.
+A fixed child outside that ordering inherits its parent's draw.
+When rebinding an existing staggered schedule, a hop that becomes
+variable uses its new offset for its own response. Use the original
+inherited rank for the frozen wait and join bin and for the rank passed
+to children. Persist both ranks for replay. Check each bin against the
+lowest possible response at its start and at the half-cycle wrap if
+present, for each applicable pairing, before execution.
+Retries start a fresh path with their own draws. Rejected fits, censoring and omitted runs
+remain evidence in the [study](../../src/calibration/study.rs).
 
 ### Paired runs and evidence
 
-Take the product of the selected curves, dependence assumptions and
-dispatch schedules. Each hypothesis is fitted once using the baseline
-seed. A change to a replica count or policy can reuse that fit when
-the qualified route names, protocols and measurements still match.
-Reject a product that exceeds 64 trials per scenario, including seeds.
-
-When the baseline has at least two measured parents and both 0 and
-100 percent lead are in the set, also try mixed schedules. Iterate
-over those parents in compiled order. For each zero-lead hypothesis,
-make just that parent sequential and retain zero lead elsewhere.
-Stop adding schedules at the 64-trial limit. Report any omitted mixed schedules and mark coverage incomplete. This tests single-parent
-changes in dispatch timing. It leaves other combinations unexamined.
-Different hypotheses may produce identical schedules, for example
-aligned and staggered ranks on a route with just one child in slot zero.
-
-For each accepted hypothesis and trial seed, use that seed on both
-the reference deployment and the candidate. Run each to drain with
-the same frozen timing rules. The two sides can have different traffic
-or infrastructure conditions. To attribute an effect to a single
-change, keep the other inputs equal. A paired run on another seed tests
-whether the finding depends on the draw sequence.
-
-Let `Bᵢ` be the baseline violation keys and `Vᵢ` the candidate
-violation keys for trial `i`. When the baseline has sufficient evidence,
-report `Vᵢ ∖ Bᵢ` as introduced. When the candidate has sufficient evidence,
-report `Bᵢ ∖ Vᵢ` as resolved. These are differences between sets of
-findings. An existing key can fire more often without entering
-the set of newly introduced keys.
-
-A member of the static checks is a configuration violation. For a runtime key
-`k` in the union of the `Vᵢ`, classify the finding as consistent if
-`k` also belongs to their intersection. It is conditional if another
-trial provides an observed pass. When all trials without a violation
-lack evidence for that check, keep the witness and report insufficient
-evidence for the comparison. A missing observation for an unrelated
-objective does not suppress a demonstrated regression. With a longer
-timeout and a baseline profile truncated at the old limit, the duration
-of abandoned work remains unknown. Suppress resolution claims in that
-trial until an uncensored tail is available.
-Count a key once per trial regardless of how often the condition fires.
-The test set is finite and has no probability weights. If no model
-passes calibration, retain the static findings and report insufficient
-evidence for the simulation. The empty intersection in this case
-does not establish any runtime result.
-
-The selected report and its recording represent one execution. Rank
-trials lexicographically by whether a key was introduced, whether any
-violation was observed, whether the candidate has incomplete
-evidence, the number of failed root requests and the number of
-distinct violations. Keep the first trial attaining the
-largest tuple. Its frames and charts describe that witness. The
-per-invariant evidence spans all trials, including findings the
-selected execution might never exhibit. Use the selected timing model
-and seed when resuming or inspecting the recorded execution.
+Use one frozen model and one generated traffic pattern on both sides.
+Different workloads cannot enter the same pair. A component without a
+compatible original model contributes configuration evidence only.
+Components share an edge for a reachable call or a reservation of database
+sessions. Omission requires separation in both deployments and drops the
+same root arrivals on both sides. Configured streams retain their
+identities and all participate in configuration checks and replay.
+Report missing coverage independently from witnessed failures. The
+selected report and its replay correspond to one executed run.
+Fix the omitted route set at selection. Every frame from that run reports
+the same exclusions. Restrict route series to the complement of the set
+for every bucket width. Aggregate metrics count the executed traffic and
+retain the exclusions alongside the result.
+Two recordings require both the same original pairing identity and
+equal proposed interpolation and dependence assumptions for `same_fit`.
+Missing fits or different assumptions cannot yield a matched transition.
 
 ## Journeys
 
-A request receives a worker at tick `s`. Let `L` be its local duration
-including any active processing event. Its local work finishes at
-`s + L`. Let `d` be the delay until initial dispatch. With
-`local_work_ms`, `d = 0`. With inclusive observations, the scheduler
-obtains `d` from the frozen baseline fit. The worker remains occupied
-during dispatch, downstream waits and local processing. A multiplier
-`m` maps `(L, d)` to `(mL, md)`. Added local work `x` maps it to
-`(L+x, d+floor(x × h / 100))` for the lead percentage `h`. A route
-with explicit local work always dispatches immediately.
+A receiver acquires a worker at time `s`. Its fitted schedule produces
+`(L,d)`. A multiplier `m` maps this to `(mL,md)`. An added delay `x`
+maps it to `(L+x, d+floor(x × h / 100))`. The worker remains occupied
+during dispatch, downstream waits and processing.
 
 For a call with multiplicity `k`, consider `k` logical children in order.
 Select each child whose one-based draw rank is at most the call
 probability in parts per million. Within a route, the `after` references
 form a directed acyclic graph over call steps. A step used as a
-prerequisite must select every copy. The eligibility tick of step `i` is
+prerequisite must select every copy. The eligibility time of step `i` is
 
 $$
 t_i = \max(\{s + d\} \cup \{f_j : j \in after(i)\}).
@@ -402,7 +285,7 @@ $$
 
 Here `fⱼ` is the latest successful answer across all copies of step `j`,
 including time waiting for any retries. If a prerequisite ultimately
-fails, its dependents never start. Initial steps share the dispatch tick.
+fails, its dependents never start. Initial steps share a dispatch time.
 A dependent step becomes eligible at its last prerequisite reply,
 without paying `d` again. An attempt timer starts at launch, even if a
 pool wait delays the remote work.
@@ -466,7 +349,9 @@ finish with no external stop, allowing for the rest of the simulation.
   forwarding, `h = ∞`.
 
 The receiver retires at `r = min(f, c, h)`. From `d` to `r` it keeps
-its lease and any worker it holds. A queued receiver can enter service
+any worker it holds. The client closes an abandoned HTTP connection
+and releases that lease at `d`. A PostgreSQL session drains until `r`,
+keeping its lease even when the caller has stopped waiting. A queued receiver can enter service
 during that interval. A late completion adds no second caller outcome.
 If the worker launches its own calls before retirement, each such call
 has its own disconnect policy. Effects propagate one hop at a time.
@@ -477,52 +362,48 @@ operation adds `r − d` to its route's `detached_ms`.
 
 ## Routing and connections
 
-The replicas of service `v` have indices `0,…,n−1`. During an outage of
-`k` replicas, the eligible set for new arrivals is `[k,n)`. External
-work rotates across that set. An empty set yields unavailability.
+An actor with `n` replicas has addresses `0,…,n−1`. An outage of `k`
+replicas removes `[0,k)` from discovery. External ingress uses round
+robin on the current available set. Each outbound pool caches its own
+DNS answer until the specified TTL expires, including an empty answer.
+With zero TTL, refresh on every lookup.
 
-Each caller replica has a separate connection pool per destination service.
-When the caller acquires a permit, it first reuses an idle session, if
-any. Select by return order, most recent for LIFO and oldest for FIFO,
-independently of the order of waiting callers. The session retains its
-original destination and opening tick.
-Opening a new session requires a lookup. With cache lifetime `L`, a lookup
-at `s` is reusable for `s ≤ t < s + L`. A stale result can select a
-replica that has since become unavailable. In this case the attempt fails.
-For a nonempty ordered result of size `m`, select one destination.
+For client replica `c` and protocol `p` let `O(c,p,j)` count its
+dispatched requests still awaiting an outcome at destination `j`. A
+successful dispatch increments this count before transit. A visible
+reply, timeout or abandonment decrements it exactly once. Idle sessions
+and waiting pool tickets add nothing. Before a new dispatch, the client
+can consider the endpoints with usable idle sessions, plus its DNS
+answer if another session can be opened.
 
-* Round robin uses position `cursor mod m` and increments the cursor.
-* Random uses position `floor(draw × m / 2⁶⁴)`.
-* Least loaded minimizes the tuple of occupied workers plus queue length,
-  open sessions and replica index, in that order.
+* Round robin and random first consume an idle session, in FIFO or LIFO
+  order of return. Otherwise select from the current answer. With `n`
+  candidates, use the local cursor modulo `n` or `floor(draw × n / 2⁶⁴)`.
+* Least outstanding requests minimizes `(O(c,p,j), C(draw,j))` over the
+  eligible set. Prefer an idle session to the chosen endpoint. Otherwise
+  attempt a new open. Warm opens may use only the DNS answer.
 
-An HTTP/1.1 or PostgreSQL simple query session services at most one
-operation at a time. An idle client permit alone does not guarantee a
-successful open. A receiver with a session limit must also have room
-for the new session. PostgreSQL enforces that limit per replica. A new session increments the destination's
-open count by one. Reuse preserves it. A deadline, cancellation or
-unavailable destination closes the acquired session on release, including
-a late success for a disconnected caller. Other returns put the session
-back in the pool, unless its lifetime is exhausted. Check availability
-again at delivery, after the sampled network delay.
+An empty eligible set fails the operation. A new open at an unavailable
+destination fails. A PostgreSQL open additionally requires a free server
+session. HTTP sessions cannot consume this limit. Check availability
+again on delivery after transit. A worker refusal can leave the connection
+reusable. See [the protocol rules](../reference/protocols.md).
 
 ### Session age and minimum size
 
-A pool of capacity `C` has target minimum `m ≤ C`. For each session
-record its opening tick `b` and its latest idle tick `i`. A busy session
-may exceed its lifetime while in use. Retire it on normal return if
-`t − b ≥ max_lifetime_ms`. Otherwise reset only `i` to `t`.
+A pooled session stores its original opening time `b` and, when idle,
+its latest return time `i`. A lifetime limit `A` requires retirement at
+`b + A` when idle and on return if busy at that time. An idle timeout
+`I` permits retirement at `i + I` when enabled. Excess eviction stops
+when the total open count reaches the minimum. Lifetime expiry overrides
+this floor. Growth exposing an already expired, protected idle session
+schedules retirement at the next representable instant.
 
-At each maintenance phase, starting at tick zero, retire all idle sessions
-whose lifetime is exhausted. Then remove oldest idle sessions while
-`t − i ≥ idle_timeout_ms`. Policy `all` permits removal below `m`.
-Policy `excess` stops when busy plus idle reaches `m`. An omitted lifetime
-or idle timeout is infinite. After all pools have released their expired
-sessions, visit pools in actor, replica and destination order. Attempt
-opens until busy plus idle reaches `m` or one open fails. A failed open
-increments `warm_failures` and that pool can try again next tick.
-Age and idle removals increment `retired`. Closing a disconnected
-session does not increment that counter.
+Process all due retirements before opening sessions for due minimums.
+At time zero all nonzero minimums are due. A warm open failure increments
+the failure counter and stops the current refill. A shortfall after
+settlement schedules a retry in 1 ms. The timer belongs to the pool.
+Unrelated events cannot trigger extra attempts.
 
 ## Resource transitions
 
@@ -561,19 +442,25 @@ list as a successful check.
 * A utilization guard at threshold `p` parts per million trips for usage
   `u` and positive capacity `c` when `u × 1,000,000 ≥ p × c`. Check
   database sessions on opening and pool permits on acquisition, including
-  leases returned in the same frame. For workers and queues count
-  consecutive end-of-frame samples satisfying the inequality. A guard for
-  `k` ticks fires on sample `k` of each run. A shorter run resets the count.
+  leases returned in the same frame. For workers and queues, a qualifying
+  interval starting at `t` fires at `t + k` if it lasts at least `k`
+  picoseconds. An earlier interruption cancels the alarm.
   A queue of capacity zero has no utilization ratio.
 * Compare a waiting pool's acquisition timeout with the per-attempt
   timeout. A strict excess violates the configuration rule. At runtime,
   record a deadline violation when the caller reaches expiry while waiting,
-  including a response due at that precise tick.
+  including a response due at that precise instant. For each timed input
+  stream and each reachable downstream call site, track whether it launched
+  an attempt. A route fails if any caller timed out. Otherwise a missing
+  launch makes its timeout check undetermined. A timer never exercised
+  across the study is an evidence gap. A passing stream cannot cover
+  another caller's timer, even if both timeouts have the same duration.
 * For route objectives, assign an attempt starting at `s` to the window
   numbered `floor(s / W)` with width `W`. The final outcome enters this
-  window even if the caller learns the outcome later. The last window
-  can end early at drain. Given an exclusive window end `E` and the last
-  caller outcome at `t`, a violation is observable at `max(E − 1, t)`.
+  window even if the caller learns the outcome later. The window retains
+  its nominal exclusive end `E` in both deployments. With exclusive
+  drain time `D` and last caller outcome `t`, a violation is observable
+  at `max(min(E, D) − 1, t)`.
   Leave windows with outstanding answers unevaluated during replay.
 * In each observed window let `n` count attempts and `f` count failures.
   Maximum counts compare directly to `n` or `f`. Minimum success fraction
@@ -598,7 +485,7 @@ and deadline visibility setting, choose the tightest incoming budget
 When steps share a destination, test the longest unconditional and
 conditional spans separately. Report each named path once. The check
 uses configured timeouts and retry policies. It charges no inferred
-local work or worker wait before dispatch.
+processing or worker wait before dispatch.
 
 For propagation, keep the distinct visible budgets and whether reaching
 them requires a probabilistic call. An entry without a visible deadline
@@ -628,7 +515,7 @@ world. A fixed count or a pin contributes one choice. An unpinned range
 `[lᵢ,hᵢ]` contributes `wᵢ = hᵢ − lᵢ + 1` choices. The space therefore has
 `N = ∏ wᵢ` distinct deployments, including one deployment when the list
 of free dimensions is empty. The product must fit in an unsigned 64-bit
-integer. Use the user's axis order when supplied and name order otherwise.
+integer. Use the user's axis order when supplied and actor ID order otherwise.
 
 * Exhaustive exploration decodes ranks `0 … N−1`. Starting at the final
   dimension, assign `lᵢ + rank mod wᵢ`, then replace the rank with its
@@ -639,20 +526,20 @@ integer. Use the user's axis order when supplied and name order otherwise.
 * Sampled exploration selects `k = min(N, budget)` ranks. Start with an
   empty set. For `j = N−k … N−1` draw an integer `x` in `[0,j]` from the
   grid's own seeded generator. Insert `x` if absent, else insert `j`.
-  Decode the selected ranks in ascending order. Changing the grid seed
-  leaves the scenario seed alone.
+  Decode the selected ranks in ascending order. The grid generator is independent
+  of traffic generation.
 
 Reject a plan that would execute more points than its budget. The
 configured size of the space includes unsampled points. Any observed
 violation yields a failed result. In the absence of violations,
 unexamined points, insufficient observations or incomplete executions
 prevent a passing result. Passing describes the selected scenarios,
-their seeds and the exact fixed deployments explored.
+their traffic patterns and the exact fixed deployments explored.
 
 ### Session capacity before execution
 
 For a PostgreSQL target `d` with per-replica limit `L`, let `nᵢ` denote
-replica counts. For each client `i` with a pool to `d`, let `aᵢ` and `bᵢ`
+replica counts. For each client `i` with a PostgreSQL pool to `d`, let `aᵢ` and `bᵢ`
 be the minimum and maximum pool sizes per replica. Then
 
 $$
@@ -669,36 +556,35 @@ and counting warm-up failures separately.
 Count each client pool once regardless of how many routes share it or
 whether a workload exercises it. Signed headroom is `C − B`. The base
 capacity invariant fails once per target if headroom is negative and
-identifies infeasible minima when `A > C`. For independently ranged
-actors, the maximum client counts and minimum database count minimize
-headroom since all coefficients are nonnegative. One-replica concentration
+identifies infeasible minima when `A > C`. For replica ranges, maximize
+`B − C` and `A − C` independently. Set all other clients to their upper
+bounds. A server may itself own a pool to this target. For either excess,
+choose the upper bound of `n_d` when its own pool coefficient (`b_d` or
+`a_d` respectively, zero without a pool) exceeds `L`, otherwise the lower
+bound. Use that same `n_d` for both roles. Retain the two deployments
+and report the minimum violation preferentially. One-replica concentration
 remains conditional evidence. Placement and observed refusals are separate.
 
 ## Exact summary execution
 
-A scene with measured latency always uses the general scheduler.
-For a scenario meeting every [eligibility condition](../architecture/execution-fidelity.md#when-the-summary-path-applies),
-let F be the number of leaves and D the largest duration. Initialize
-each route's live count and D+1 release buckets to zero. At each tick
-subtract and clear the due counts, including during drain. Of n new
-requests admit the first `a = min(n, C − live₁)` where C is the first
-pool size. Let `r = n − a`.
+The [fanout summary](../../src/world/fanout.rs) requires one stream, a
+single-replica HTTP star, one unconditional call per leaf, no queues,
+faults, retries, transfer delay, managed sessions or window objectives.
+Require a frozen schedule with immediate initial dispatch at the root.
+Check strict worker, permit, clock and pending-action headroom. Fall back
+to the general executor from time zero if an eligibility condition fails.
 
-* Count `(F+1)a + 2r` starts. If the batch reaches or passes the
-  [start limit](#world-and-clock), report the first forbidden start
-  at this tick. Otherwise advance the root ordinal by n. Each rejection
-  fails one first attempt and one parent. Neither adds work.
-* For every admission draw each child duration using the same parent,
-  step, copy and attempt as in the general transition. Its parent lasts
-  the maximum of local work and these durations. For each such operation
-  of duration d increment its live count, its successful latency bin d
-  and its release bucket `(t+d) mod (D+1)`.
-* Count a pool saturation when admissions are positive and that pool
-  reaches its capacity. With L operations live after settlement, add L
-  to occupancy and consider `L + r + 1[r>0]` for peak occupancy.
-* Stop at the first settled tick covering the horizon with zero work
-  remaining. Confirm that lifetime summed over completed operations
-  equals the sum of settled occupancies. Summaries contain no snapshot.
+Let `w = 1 + number of leaves`. For each offered arrival at `t`, subtract
+all releases through `t`. For each leaf use the general executor's draw
+and fitted duration `vᵢ > 0`. Set the parent hold to
+`H = max(L,v₁,…,vₙ)`. Count `w` starts, add `w` to the live count and
+update its peak. Add each duration to total lifetime and its own route's
+successful distribution. Schedule one release at each resulting completion
+timestamp. When all holds equal the same constant `H`, schedule a
+single release of weight `w` and add `wH`. Track an upper bound on
+overlapping roots using the running maximum of root completion times.
+The [equivalence argument](proofs.md#exact-fanout-summaries) gives the
+conditions for using the resulting summary.
 
 ## Scene graph
 
@@ -719,84 +605,65 @@ because of conditional selection, timeouts or failed prerequisites.
 
 ## Observations over time
 
-Let `T` be the last processed tick, including drain, and `W` the recording
-bucket width in positive whole milliseconds. Bucket `j` contains ticks in
-`[jW, min((j+1)W, T+1))`. The denominator for a rate is the included
-duration. A 250 ms final bucket with 100 completions contributes 400
-completions per second during that interval.
+For a gauge `g` and a half-open observation interval `[a,b)`, partition
+at every change into constant segments of duration `Δᵢ`. Retain the
+area `Σ gᵢ Δᵢ`, elapsed duration `b − a`, extrema, last value and first
+peak time. The mean is area divided by duration. For capacity `c`,
+utilization is the ratio of the two areas where the denominator is
+positive. Count the duration and maximal episodes where `c > 0` and
+`g ≥ c`. Preserve the first and last full flags for bucket joins.
 
-For a gauge `g(t)` sampled after settling the tick, retain its minimum,
-maximum, last value, sum, tick count and earliest tick attaining the
-maximum. Average occupancy is `sum / ticks`. Where a capacity `c(t)`
-exists, define `F(t) = 1` when `c(t) > 0` and `g(t) ≥ c(t)`. Otherwise
-`F(t) = 0`. Retain the sum of `F`, first such tick if any, both endpoint
-flags and the number of contiguous runs of ones. Retain a common capacity
-only when it is constant throughout the interval. A queue of capacity
-zero has no full episode.
-
-A permit may be acquired and returned on the same tick. For the pool and
-database transitions instrumented on acquisition or opening, separately
-retain the highest observed transition value and first capacity touch.
-A full transition can trigger an invariant while contributing zero
-milliseconds to the settled full duration. See [the metric definitions](../reference/metrics.md)
-for which transitions are observed.
-
-For a route `r` and caller-visible outcome `c`, let `N(r,c)` count outcomes
-in an interval of `D` milliseconds. Report `1000 × N(r,c) / D` outcomes
-per second. An attempt can start in a different bucket than its outcome.
-Count a timeout when the caller gives up. Late receiver completion must
-never contribute another result. Route latency histograms take successful
-outcomes only. The interval for a chart is independent of the **start**
-window used to evaluate a route objective.
-
-For each histogram retain counts `h(x)` at observed integer durations
-`x`. For `n = Σ h(x) > 0` and percentile `0 < p ≤ 100` the nearest-rank
-value is the least `x` with cumulative count at least `ceil(p n / 100)`.
-An empty population has no percentile. Coarser queries merge the counts
-before computing ranks. Ratios similarly use summed numerators and
-denominators.
-
-Count a configured violation at tick zero. Count a runtime transition
-violation where it occurs. Assign a user objective violation to the
-earliest tick with complete evidence, `max(E−1,t)` as defined in the
-[window rule](#predicates). This tick can fall in a bucket the recorder
-has already written. Retain the decision separately when the run drains
-and add it once to the interval containing that tick during a query.
-
-Whole adjacent buckets can be merged using the [combination rules](proofs.md#can-we-combine-two-chart-buckets-without-changing-the-result).
-For a subinterval that splits a stored bucket, reconstruct its observations
-from the simulation. If the recording lacks checkpoints, reject the request.
-Interpolating a peak would invent an observation.
+A permit granted and returned at one instant adds zero area. Transition
+peaks and the first capacity touch can still capture that grant. Count
+starts and outcomes at the actual event times. Combine latency histograms
+by adding counts at each duration, then evaluate the requested rank.
+Configuration violations belong to time zero. Runtime violations belong
+to their trigger times. Objective violations use the decision time in
+[Predicates](#predicates), even when their observation bucket has closed.
 
 ## Checkpoint boundary
 
-`S(c)` is the simulation state **before** tick `c`. A checkpoint at `c`
-must encode everything required to determine future transitions and
-reports. This includes event order, absolute deadlines, actor and pool
-ownership, leases, queue order, identity counters, routing cursors,
-random keys, fractional traffic, operation ordinals, active dependencies,
-sustained predicates, unfinished objective windows and accumulated
-statistics. The compiled inputs, selected timing hypothesis, fitted
-schedules, seed, rules and simulator semantics must be the same at
-restore. A checkpoint during a slowdown must retain the schedule
-fitted under baseline conditions. Observation buffers used only to build
-charts are outside this state.
+A checkpoint at `c` records state after integrating the preceding interval
+and before processing any transition at `c`. Persist all pending actions,
+their tie order, resource owners, client counters, generation numbers,
+timers, stream cursors, arrival reservations, evidence and accounting.
+Reload with the same compiled scenario, traffic pattern, timing fit and
+engine version. Replay through the requested instant inclusive. Chart
+resolution and checkpoint cadence cannot enter arbitration or random draws.
 
-An inspection of tick `t` selects an eligible checkpoint `c ≤ t`, or the
-initial state at zero. It evaluates ticks `c` through `t` inclusive and
-projects the requested frame from the resulting state. The projection
-includes the ordered change sample generated **during** tick `t`.
-A checkpoint at the requested tick therefore requires one transition.
-For example, inspecting 2673 ms from the 2000 ms checkpoint evaluates
-674 frames. It skips 2,000 frames of a direct replay. At an invalid
-tick there is no frame to return.
+For request inspection, find a checkpoint whose last allocated serial
+precedes the root serial. Replay through the last release in that tree.
+Include detached descendants. A case where a child finishes after the
+root's timeout must still explain both times.
 
-A [request inspection](../reference/api.md#follow-a-failure) takes a
-recorded failure `(tick, target, kind, operation, root)`. For a grouped
-row the operation and root are those of its first member. Select the
-greatest checkpoint tick `c ≤ tick` whose last allocated serial in `S(c)`
-is less than `root`. Replay from `c` and retain the ordered events and
-launches of that root. For each launch project the operation serial,
-parent serial if present, and attempt number. Stop after the first tick
-by which the root has launched and all its operations have released.
-Reject missing evidence, exceeded bounds or an absent matching failure.
+## Comparing traffic patterns
+
+There is no permutation input. For each model and traffic pattern,
+compare the same offered stream identities, ordinals and start times.
+Let `B` and `A` be the sets of failed root identities before and after.
+New failures are `A ∖ B`, recoveries are `B ∖ A`, and net failures are
+`|A| − |B|`. Equal totals can hide both new failures and recoveries.
+Incomplete identity retention makes the two set differences unavailable.
+
+For saved runs, match each executable call by its owning route, call ID,
+receiving route ID and receiving protocol, including its multiplicity,
+probability and prerequisites. Match relevant disturbance intervals by
+stable actor ID, half-open interval and effect. Merge adjacent identical
+effects before comparing. Keep a worker limit equal to the local capacity
+in that comparison even though the executor skips its transitions.
+
+A regression witness requires a corresponding objective and window with
+passing evidence before and failing evidence after. Keep insufficient
+observations distinct from both outcomes. Identical compiled behavior
+can rule out a change under the same conditions. A successful finite
+study with different behavior reports no regression observed over its
+covered runs. It cannot exclude a regression for every possible arrival
+sequence.
+
+For an eligible single-replica worker pool with `W` workers and fixed
+positive maximum hold `h`, count external arrivals in each `(t−h,t]`
+at arrival times `t`. A peak `P ≤ W` implies at least `W−P` spare workers
+over this run. Exclude actors with capacity changes, incoming internal
+calls, unbounded holds or dependencies. Zero-duration work can still
+require an instantaneous grant. The [worker bound](../../src/paired/capacity.rs)
+charges that grant conservatively.

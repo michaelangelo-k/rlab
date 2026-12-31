@@ -1,81 +1,53 @@
-# Checking a billion starts against the reference executor
+# When an optimization can change the answer
 
-One request to the root launches a call to each of 100 distinct HTTP
-services. One million root requests per simulated second for ten seconds
-produce 10 million parent requests. With no rejections this would start
-1.01 billion operations. The first pool has 1,600 connections. Each
-other pool has 8,000. The leaves take 1, 2, 3 or 4 ms with probabilities
-0.50, 0.40, 0.09 and 0.01. The root spends 1 ms on local work. Seed 42
-selects the same durations in both executors.
+Use [the reference executor](../architecture/execution.md) for recording
+and any behavior outside the [summary model](../architecture/execution-fidelity.md).
+The [differential test](../../src/world/fanout.rs) checks full reports on
+small stars. Reduce pool capacity until a possible denial forces the
+general executor. A separate control verifies that a study reserves enough
+work for direct inspection.
 
-## Full report comparison
+The [large measurement](README.md) uses ten million steady requests over
+ten seconds, each starting 100 calls. Its independent count is
+`10,000,000 × 101 = 1,010,000,000` operations. Matching this count alone
+would miss a faulty observation or a different assignment of slow calls.
+[Branch correlation tests](../../tests/execution.rs) show why
+per-dependency histograms do not determine the parent outcome.
 
-In an earlier comparison on the Apple M4 Mac mini, the reference
-executor took 474.28 s for one release CLI run. The median of three specialized runs was 3.62 s. This
-comparison used the same inputs and unrecorded JSON output. It includes
-startup and input parsing. It is a single comparison on a shared host.
-The [benchmark suite](README.md#one-million-requests-per-second) separately
-measures repeated runs and a 4,000-connection control.
+## Simultaneous actions
 
-Both processes exited 1. The complete JSON outputs matched byte for byte.
-Both observed 96,445 failed requests, a peak of 165,155 live operations
-and 1,630,459,334 operation-ms. A first-pool rejection starts a parent
-and one failed call, saving 99 starts. That predicts exactly
-`1,010,000,000 − 99 × 96,445 = 1,000,451,945` starts.
+The [event calendar](../architecture/execution.md#why-group-simultaneous-actions)
+groups actions by timestamp. A controlled comparison with a binary heap
+of individual actions (time, sequence and index into an arena) produced
+matching serialized reports in all six cases. With one child per request
+the heap could be faster on Random traffic. With eight simultaneous
+children, elapsed times in four alternating runs per pattern favored
+grouping on this host.
 
-From the project directory run the following checks. The release test
-checks the full counts. The benchmark compares both executors for 50 ms
-and times ten seconds on the specialized path. The opt-in long comparison
-runs both paths for the full ten seconds.
+| Traffic | Grouped frames | Heap |
+| --- | ---: | ---: |
+| Steady | 98–100 ms | 131–139 ms |
+| Random | 139–158 ms | 158–160 ms |
 
-```sh
-cargo test --release --locked --test execution
-cargo build --release --locked
-cargo bench --locked --bench performance -- target/release/rlab fanout 3
-cargo test --release --locked --test execution full_reference_comparison -- --ignored
-```
-
-The [fixture](../../tests/support/star.rs) fixes the call order and seed.
-The [planner](../architecture/execution-fidelity.md) excludes any second
-pool that could reject after the first call has already started. Do not
-apply this speed ratio to queueing, retries, replica sweeps or recording.
-
-## Three ways a faster answer could be wrong
-
-1. **Peak occupancy.** With 1,000 simultaneous requests and one slot in
-   the first pool, only 101 operations survive the first tick. During
-   launch the scheduler holds all 1,000 parents, the first 100 children
-   and one failing attempt. A check at the end of the tick misses the
-   peak of 1,101.
-2. **Correlation.** In 1,000 requests with two dependencies, each
-   dependency is slow on half of them. The 5 ms deadline fails 500 times
-   if they are slow together and 1,000 times if they alternate. Marginal
-   percentiles and call order are identical. The [paired test](../../tests/execution.rs)
-   preserves both cases.
-3. **Expired identities.** At one million requests/s with 2 ms work
-   and 5 s deadlines, the previous calendar exhausted its pending-action
-   budget at 1,998 ms. The same 2,100 ms run now finishes all 2.1 million
-   requests with a peak of 2,000 live operations. The scheduler reclaims
-   stale generations and retains the original order of valid callbacks.
+These are single-host observations from release builds on Darwin arm64,
+Rust 1.95.0. The comparison called `world::execute` on the
+[mixed-protocol test model](../../src/world/execution_tests.rs) with
+only the HTTP call, 20,000 requests/s for 2 s, repetition zero, one or
+eight copies, 128 caller workers, 1,024 target workers and a pool of
+1,024 connections. The [reproducible benchmarks](README.md) measure
+the shipped executor. They do not include a heap implementation.
 
 ## Key order
 
-This historical control describes the retired response-cache experiment.
-It cannot be run with the current input schema.
+RLab models each lookup separately. The [deferred cache design](../engineering/priorities.md)
+would need to distinguish workloads with identical key frequencies.
+Consider ten replicas, each with an empty cache that holds 100 keys.
+Send 1,000 calls round robin, ten for each key. Assume a miss fills the
+cache before the next lookup and no entry expires.
 
-
-At one request per ms for a second, use 100 keys ten times each. The
-first service has 100 entries per replica, initially empty, TTL 5 s,
-coalescing enabled. Both it and the origin take 1 ms. The fill is
-visible to the next tick's arrival. Compare ten consecutive requests
-per key with ten passes over all 100 keys.
-
-| Ingress round robin | Origin calls, consecutive | Origin calls, repeated passes |
-| --- | ---: | ---: |
-| One cache replica | 100 | 100 |
-| Ten cache replicas | 1,000 | 100 |
-
-With ten replicas, consecutive requests place a given key once on
-each replica. Repeated passes return the key to one replica because
-100 is divisible by ten. The same global frequency histogram and the
-same initial hit rate imply very different origin demand after scale-out.
+With ten consecutive calls per key, every replica sees every key once,
+giving 1,000 misses. With ten passes over the keys in the same order,
+each key returns to its original replica because 100 is divisible by ten.
+Only the first pass misses, giving 100 misses. A single replica gives
+100 misses in either order. These counts follow from the assumed cache
+policy and routing.

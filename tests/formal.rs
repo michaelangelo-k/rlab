@@ -161,12 +161,12 @@ use support::invoke;
 
 const EMPTY: &str = "invariants: []";
 
-fn frame(scene: &str, traffic: &str, tick: u64) -> serde_json::Value {
+fn frame(scene: &str, traffic: &str, at: u64) -> serde_json::Value {
     invoke(
         scene,
         traffic,
         EMPTY,
-        &["replay", "--scenario", "case", "--at", &format!("{tick}ms")],
+        &["replay", "--scenario", "case", "--at", &format!("{at}ms")],
         0,
     )
 }
@@ -176,35 +176,32 @@ fn queue_order_changes_the_tail_while_preserving_the_occupancy_integral() {
     let traffic = "scenarios:
   - name: case
     duration: 20ms
-    workload: [{journey: api.get, rps: 500}]";
+    workload: [{id: w0001, journey: api.get, rps: 500}]";
 
-    // Arrivals 1,3,...,19. Departures 6,11,...,51. Occupancy area
-    // = sum(departures) - sum(arrivals) = 285 - 100 = 185 request-ms.
+    // Arrivals 0,2,...,18. Departures 5,10,...,50. Occupancy area
+    // = sum(departures) - sum(arrivals) = 275 - 90 = 185 request-ms.
     // FIFO serves the last arrival last. LIFO serves the second one last.
-    for (discipline, p99, second_start) in [("fifo", 51 - 19, 3), ("lifo", 51 - 3, 5)] {
+    for (discipline, p99, second_start) in [("fifo", 50 - 18, 2), ("lifo", 50 - 2, 4)] {
         let scene = format!(
             "actors:
-  - type: service
+  - id: api
     name: api
     workers: 1
     queue: {{capacity: 10, discipline: {discipline}}}
     routes:
-      - {{endpoint_name: get, protocol: http1, local_work_ms: 5}}"
+      - {{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: 5, p100: 5}}}}"
         );
         let done = invoke(&scene, traffic, EMPTY, &["run"], 0);
         assert_eq!(done["operation_ms"], 185);
         assert_eq!(done["occupancy_ms"], 185);
         assert_eq!(done["routes"]["api.get"]["p99_ms"], p99);
 
-        // Through tick 11, six arrivals and two departures. Each request
-        // still present contributes its age through the end of [11,12).
+        // By 11ms there have been six arrivals and two departures.
+        // Occupancy = 5+10+4*11 - (0+2+4+6+8+10) = 29 request-ms.
         let frame = frame(&scene, traffic, 11);
-        let completed = 5 + (11 - second_start);
+        let completed = 5 + (10 - second_start);
         let live = frame["snapshot"]["requests"].as_array().unwrap();
-        let ages: u64 = live
-            .iter()
-            .map(|r| r["elapsed_ms"].as_u64().unwrap() + 1)
-            .sum();
+        let ages: u64 = live.iter().map(|r| r["elapsed_ms"].as_u64().unwrap()).sum();
         assert_eq!(live.len(), 4);
         assert_eq!(frame["operation_ms"], completed);
         assert_eq!(frame["occupancy_ms"], 29);
@@ -215,24 +212,24 @@ fn queue_order_changes_the_tail_while_preserving_the_occupancy_integral() {
 #[test]
 fn failed_handoff_cannot_reacquire_for_a_cancelled_sibling() {
     let scene = "actors:
-  - type: service
+  - id: a
     name: a
     workers: 4
     routes:
-      - {endpoint_name: one, protocol: http1, local_work_ms: 0}
-      - {endpoint_name: two, protocol: http1, local_work_ms: 0}
+      - {id: one, endpoint_name: one, protocol: http1, latency_ms: {p0: 5, p100: 5}}
+      - {id: two, endpoint_name: two, protocol: http1, latency_ms: {p0: 10, p100: 10}}
     connections:
       - {target: b, protocol: http1, network_ms: 2, timeout_ms: 50, pool: {size: 1, queue_capacity: 5}}
       - {target: gate, protocol: http1, timeout_ms: 5, pool: {size: 4}}
-  - type: service
+  - id: gate
     name: gate
     workers: 4
-    routes: [{endpoint_name: check, protocol: http1, local_work_ms: 1}]
-  - type: service
+    routes: [{id: check, endpoint_name: check, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
+  - id: b
     name: b
     workers: 4
     routes:
-      - {endpoint_name: get, protocol: http1, local_work_ms: 3}";
+      - {id: get, endpoint_name: get, protocol: http1, latency_ms: {p0: 3, p100: 3}}";
     // At 2ms the first call reaches B as the second caller's 1ms
     // prerequisite completes. If B is down, the queued call fails
     // during handoff. Its sibling must never receive a permit.
@@ -248,15 +245,15 @@ fn failed_handoff_cannot_reacquire_for_a_cancelled_sibling() {
   - name: race
     duration: 5ms
     workload:
-      - {{journey: a.one, rps: 1000, duration: 1ms}}
-      - {{journey: a.two, rps: 1000, start: 1ms, duration: 1ms}}
+      - {{id: w0001, journey: a.one, rps: 1000, duration: 1ms}}
+      - {{id: w0002, journey: a.two, rps: 1000, start: 1ms, duration: 1ms}}
     journeys:
-      - {{entry: a.one, calls: [{{target: b.get}}]}}
+      - {{entry: a.one, calls: [{{id: c0001, target: b.get}}]}}
       - entry: a.two
         calls:
-          - {{target: b.get}}
+          - {{id: c0001, target: b.get}}
           - {{target: gate.check, id: checked}}
-          - {{target: b.get, after: [checked]}}
+          - {{id: c0003, target: b.get, after: [checked]}}
     events: {event}"
         );
         // The single lease reaches 100% utilization in both cases.
@@ -278,26 +275,26 @@ fn failed_handoff_cannot_reacquire_for_a_cancelled_sibling() {
 const ONE_READ: &str = "scenarios:
   - name: case
     duration: 8ms
-    workload: [{journey: api.get, rps: 1000, duration: 1ms}]
-    journeys: [{entry: api.get, calls: [{target: db.read}]}]";
+    workload: [{id: w0001, journey: api.get, rps: 1000, duration: 1ms}]
+    journeys: [{entry: api.get, calls: [{id: c0001, target: db.read}]}]";
 
-fn database(connection: &str, pool: &str, operation: &str) -> String {
+fn database(connection: &str, pool: &str, operation: &str, latency: u64) -> String {
     format!(
         "actors:
-  - type: service
+  - id: api
     name: api
     workers: 4
-    routes: [{{endpoint_name: get, protocol: http1, local_work_ms: 0}}]
+    routes: [{{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: {latency}, p100: {latency}}}}}]
     connections:
       - target: db
         protocol: postgres_simple
         pool: {{size: 4{pool}}}
         {connection}
-  - type: postgres
+  - id: db
     name: db
     workers: 4
     max_connections: 20
-    operations: [{{operation_name: read, protocol: postgres_simple, {operation}}}]"
+    operations: [{{id: read, operation_name: read, protocol: postgres_simple, {operation}}}]"
     )
 }
 
@@ -313,7 +310,8 @@ fn physical_occupancy_outlives_the_callers_single_timeout() {
                         "timeout_ms: 2\n        cancel_ms: {delay}\n        propagate_deadline: {forwarded}"
                     ),
                     "",
-                    &format!("local_work_ms: 5, on_disconnect: {policy}"),
+                    &format!("latency_ms: {{p0: 5, p100: 5}}, on_disconnect: {policy}"),
+                    5,
                 );
                 let release = match (forwarded, policy) {
                     (true, _) => 2,
@@ -323,7 +321,7 @@ fn physical_occupancy_outlives_the_callers_single_timeout() {
                 let report = invoke(&scene, ONE_READ, EMPTY, &["run"], 1);
                 let read = &report["routes"]["db.read"];
                 assert_eq!(read["completed"], 1);
-                assert_eq!(read["reasons"]["deadline"], 1);
+                assert_eq!(read["reasons"]["timeout"], 1);
                 assert_eq!(read["detached_ms"], release - 2, "{scene}");
                 assert_eq!(report["operation_ms"], 2 + release);
                 assert_eq!(report["occupancy_ms"], 2 + release);
@@ -340,8 +338,9 @@ fn physical_occupancy_outlives_the_callers_single_timeout() {
 
 #[test]
 fn two_sessions_retire_at_the_busy_and_idle_boundaries() {
-    // Two sessions born at t=0 return at 3. Lifetime expiry during a
-    // lease cannot preempt work. Replenishment precedes normal returns.
+    // Opens at 0ms and 0.5ms return at 3ms and 3.5ms. A lifetime
+    // expiry during a lease cannot preempt work. If both retire, the
+    // 1ms refill follows the second return.
     let traffic = ONE_READ.replace("rps: 1000", "rps: 2000");
     for lifetime in [2, 3, 7] {
         for eviction in ["all", "excess"] {
@@ -350,24 +349,21 @@ fn two_sessions_retire_at_the_busy_and_idle_boundaries() {
                 &format!(
                     ", min_size: 1, max_lifetime_ms: {lifetime}, idle_timeout_ms: 1, idle_eviction: {eviction}"
                 ),
-                "local_work_ms: 3",
+                "latency_ms: {p0: 3, p100: 3}",
+                3,
             );
             let returned = lifetime <= 3;
-            for (tick, in_use, idle, retired) in [
+            for (at, in_use, idle, retired) in [
                 (2, 2, 0, 0),
-                (
-                    3,
-                    0,
-                    if returned { 0 } else { 2 },
-                    if returned { 2 } else { 0 },
-                ),
-                (4, 0, 1, if returned || eviction == "all" { 2 } else { 1 }),
+                (3, 1, if returned { 0 } else { 1 }, usize::from(returned)),
+                (4, 0, usize::from(!returned), if returned { 2 } else { 1 }),
+                (5, 0, 1, if returned || eviction == "all" { 2 } else { 1 }),
             ] {
-                let sample = frame(&scene, &traffic, tick);
+                let sample = frame(&scene, &traffic, at);
                 let actors = &sample["snapshot"]["actors"];
                 let pool = &actors["api-0"]["pools"]["db"];
                 assert_eq!(pool["busy"], in_use);
-                assert_eq!(pool["idle"], idle, "at {tick}ms for {scene}");
+                assert_eq!(pool["idle"], idle, "at {at}ms for {scene}");
                 assert_eq!(pool["retired"], retired);
                 assert_eq!(actors["db-0"]["open"], in_use + idle);
             }
@@ -382,36 +378,43 @@ fn dependency_time_is_the_longest_successful_prerequisite_path() {
     for (timeout, attempts, lookup_end) in [(6, 1, Some(4)), (3, 2, Some(5)), (3, 1, None)] {
         for other in [1, 4, 7] {
             for finish in [1, 3] {
+                let latency = other.max(4) + finish;
                 let scene = format!("actors:
-  - type: service
+  - id: api
     name: api
     workers: 1
-    routes: [{{endpoint_name: get, protocol: http1, local_work_ms: 0}}]
+    routes: [{{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: {latency}, p100: {latency}}}}}]
     connections:
       - {{target: b, protocol: http1, timeout_ms: {timeout}, retry: {{max_attempts: {attempts}}}, pool: {{size: 5}}}}
       - {{target: c, protocol: http1, timeout_ms: 10, pool: {{size: 5}}}}
-  - type: service
+  - id: b
     name: b
     workers: 1
     queue: {{capacity: 1}}
-    routes: [{{endpoint_name: get, protocol: http1, local_work_ms: 2}}]
-  - type: service
+    routes: [{{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: 2, p100: 2}}}}]
+  - id: c
     name: c
     workers: 3
     routes:
-      - {{endpoint_name: other, protocol: http1, local_work_ms: {other}}}
-      - {{endpoint_name: finish, protocol: http1, local_work_ms: {finish}}}");
+      - {{id: other, endpoint_name: other, protocol: http1, latency_ms: {{p0: {other}, p100: {other}}}}}
+      - {{id: finish, endpoint_name: finish, protocol: http1, latency_ms: {{p0: {finish}, p100: {finish}}}}}");
                 let traffic = "scenarios:
   - name: case
     duration: 1ms
-    workload: [{journey: api.get, rps: 1000}]
+    workload: [{id: w0001, journey: api.get, rps: 1000}]
     journeys:
       - entry: api.get
         calls:
-          - {target: c.finish, after: [lookup, peer]}
+          - {id: c0001, target: c.finish, after: [lookup, peer]}
           - {target: b.get, id: lookup, count: 2}
           - {target: c.other, id: peer}";
-                let report = invoke(&scene, traffic, EMPTY, &["run"], i32::from(timeout == 3));
+                let report = invoke(
+                    &scene,
+                    traffic,
+                    EMPTY,
+                    &["run"],
+                    if timeout == 3 { 1 } else { 3 },
+                );
                 let routes = &report["routes"];
                 assert_eq!(
                     routes["c.finish"]["attempts"],
@@ -437,43 +440,44 @@ fn disconnect_delivery_at_a_prerequisite_reply_controls_the_next_lease() {
     let traffic = "scenarios:
   - name: case
     duration: 7ms
-    workload: [{journey: api.get, rps: 1000, duration: 1ms}]
+    workload: [{id: w0001, journey: api.get, rps: 1000, duration: 1ms}]
     journeys:
-      - {entry: api.get, calls: [{target: worker.run}]}
+      - {entry: api.get, calls: [{id: c0001, target: worker.run}]}
       - entry: worker.run
         calls:
           - {target: db.lookup, id: lookup}
-          - {target: db.write, after: [lookup]}";
+          - {id: c0002, target: db.write, after: [lookup]}";
     for (policy, finish, writes) in [("cancel", 3, 0), ("continue", 6, 1)] {
         let scene = format!("actors:
-  - type: service
+  - id: api
     name: api
     workers: 4
-    routes: [{{endpoint_name: get, protocol: http1, local_work_ms: 0}}]
+    routes: [{{id: get, endpoint_name: get, protocol: http1, latency_ms: {{p0: 6, p100: 6}}}}]
     connections:
       - {{target: worker, protocol: http1, timeout_ms: 2, cancel_ms: 1, pool: {{size: 4}}}}
-  - type: service
+  - id: worker
     name: worker
     workers: 4
-    routes: [{{endpoint_name: run, protocol: http1, local_work_ms: 0, on_disconnect: {policy}}}]
+    routes: [{{id: run, endpoint_name: run, protocol: http1, latency_ms: {{p0: 6, p100: 6}}, on_disconnect: {policy}}}]
     connections:
       - {{target: db, protocol: postgres_simple, timeout_ms: 12, pool: {{size: 4, min_size: 1, max_lifetime_ms: 2}}}}
-  - type: postgres
+  - id: db
     name: db
     workers: 4
     max_connections: 20
     operations:
-      - {{operation_name: lookup, protocol: postgres_simple, local_work_ms: 3}}
-      - {{operation_name: write, protocol: postgres_simple, local_work_ms: 3}}");
+      - {{id: lookup, operation_name: lookup, protocol: postgres_simple, latency_ms: {{p0: 3, p100: 3}}}}
+      - {{id: write, operation_name: write, protocol: postgres_simple, latency_ms: {{p0: 3, p100: 3}}}}");
         let done = invoke(&scene, traffic, EMPTY, &["run"], 1);
         assert_eq!(done["routes"]["db.write"]["attempts"], writes);
-        assert_eq!(done["routes"]["worker.run"]["reasons"]["deadline"], 1);
+        assert_eq!(done["routes"]["worker.run"]["reasons"]["timeout"], 1);
         assert_eq!(done["routes"]["worker.run"]["detached_ms"], finish - 2);
         assert_eq!(done["operation_ms"], 2 + finish + 3 + 3 * writes);
         let snap = frame(&scene, traffic, 3);
         let actors = &snap["snapshot"]["actors"];
         assert_eq!(actors["worker-0"]["pools"]["db"]["busy"], writes);
         assert_eq!(actors["worker-0"]["pools"]["db"]["retired"], writes);
-        assert_eq!(actors["db-0"]["open"], 1);
+        assert_eq!(actors["api-0"]["pools"]["worker"]["busy"], 0);
+        assert_eq!(actors["db-0"]["open"], writes);
     }
 }

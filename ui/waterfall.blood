@@ -3,7 +3,7 @@ namespace studio
 pub struct AttemptEvent {
     target: str
     kind: str
-    tick_ms: u64
+    tick_ps: u64
     operation: u64
     root: u64
     count: u64
@@ -12,7 +12,7 @@ pub struct AttemptEvent {
 @derive(std.Json)
 pub struct Waterfall {
     events: Vec<AttemptEvent>
-    tick: u64
+    tick_ps: u64
     more: bool
 }
 
@@ -67,25 +67,25 @@ priv fn trace_x(offset:u64, span:u64) -> str {
 }
 
 priv fn event_x(w: Waterfall, scale:TraceScale, i:u64) -> str {
-    trace_x(if scale.sequence { i } else { w.events[i].tick_ms - scale.first }, scale.span)
+    trace_x(if scale.sequence { i } else { w.events[i].tick_ps - scale.first }, scale.span)
 }
 
 priv fn trace_axis(w:Waterfall, scale:TraceScale) -> (str,str) {
     let labels = "<svg class='wf-axis' height='23' width='100%' aria-hidden='true'>"
     let grid = ""
-    let divisions = if !scale.sequence && scale.first+scale.span > 9999 { 1u64 } else { std.num.min(3u64, scale.span) }
+    let divisions = if !scale.sequence && scale.first+scale.span > 9999000000000 { 1u64 } else { std.num.min(3u64, scale.span) }
     for j in 0..=divisions {
         let offset = if divisions == 0 { 0u64 } else {
             (scale.span/divisions)*j + (scale.span%divisions)*j/divisions
         }
         let x = trace_x(offset,scale.span)
         let anchor = if divisions == 0 { "middle" } else if j == 0 { "start" } else if j == divisions { "end" } else { "middle" }
-        let label = if scale.sequence { num(offset+1) } else { "${num(scale.first+offset)} ms" }
+        let label = if scale.sequence { num(offset+1) } else { "${show_ms(scale.first+offset)} ms" }
         labels.push("<text x='$x' y='16' text-anchor='$anchor'>$label</text>")
         grid.push("<line class='wf-grid' x1='$x' x2='$x' y1='0' y2='100%'/>")
     }
-    if !scale.sequence && w.tick >= scale.first && w.tick-scale.first <= scale.span {
-        let x = trace_x(w.tick-scale.first,scale.span)
+    if !scale.sequence && w.tick_ps >= scale.first && w.tick_ps-scale.first <= scale.span {
+        let x = trace_x(w.tick_ps-scale.first,scale.span)
         grid.push("<line class='wf-cursor' x1='$x' x2='$x' y1='0' y2='100%'/>")
     }
     labels.push("</svg>")
@@ -98,21 +98,21 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
     let route = esc(first.target)
     let status = if a.outcome is .Some(i) { attempt_label(w.events[i].kind) } else { "No outcome" }
     let style = if a.outcome is .Some(i) { attempt_style(w.events[i].kind) } else { "unknown" }
-    let time = w.events[a.outcome ?? a.first].tick_ms
+    let time = w.events[a.outcome ?? a.first].tick_ps
     let n = if a.count == 1 { "1 event" } else { "${a.count} events" }
     let title = "#$id · $route · $n"
     let extra = ""
     let plot = "<svg class='wf-bar' aria-hidden='true' width='100%' height='100%'>$grid"
     let elapsed = "—"
     if a.begin is .Some(start) {
-        let start_ms = w.events[start].tick_ms
+        let start_ps = w.events[start].tick_ps
         let x = event_x(w,scale,start)
         if w.events[start].kind == "retry" { extra.push("Retry") }
-        title.push(" · ${w.events[start].kind} ${num(start_ms)} ms")
+        title.push(" · ${w.events[start].kind} ${show_ms(start_ps)} ms")
         if a.outcome is .Some(stop) {
-            let end_ms = w.events[stop].tick_ms
-            if end_ms >= start_ms {
-                elapsed = "${num(end_ms-start_ms)} ms"
+            let end_ps = w.events[stop].tick_ps
+            if end_ps >= start_ps {
+                elapsed = "${show_ms(end_ps-start_ps)} ms"
                 let end = event_x(w,scale,stop)
                 plot.push("<line class='wf-line' x1='$x' x2='$end' y1='50%' y2='50%'/>")
             }
@@ -124,7 +124,7 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
     if a.outcome is .Some(stop) {
         if a.begin.is_none() { extra.push("Start missing") }
         let end = event_x(w,scale,stop)
-        title.push(" · $status ${num(time)} ms")
+        title.push(" · $status ${show_ms(time)} ms")
         if elapsed == "0 ms" && !scale.sequence {
             plot.push("<svg x='$end' y='50%' overflow='visible'><path d='M0 -6L6 0 0 6 -6 0Z'/></svg>")
         } else {
@@ -132,9 +132,9 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
         }
     } else { title.push(" · No outcome recorded") }
     if a.detached is .Some(d) {
-        let detail = "Detached ${num(w.events[d].tick_ms)} ms"
+        let detail = "Detached ${show_ms(w.events[d].tick_ps)} ms"
         if a.released is .Some(r) {
-            detail.push(" · released ${num(w.events[r].tick_ms)} ms")
+            detail.push(" · released ${show_ms(w.events[r].tick_ps)} ms")
             let x = event_x(w,scale,d)
             let end = event_x(w,scale,r)
             plot.push("<line class='wf-tail' x1='$x' x2='$end' y1='50%' y2='50%'/><circle cx='$end' cy='50%' r='2'/>")
@@ -143,7 +143,7 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
         if !extra.is_empty() { extra.push(" · ") }
         extra.push(detail)
     } else if a.released is .Some(r) {
-        let release = "Released ${num(w.events[r].tick_ms)} ms"
+        let release = "Released ${show_ms(w.events[r].tick_ps)} ms"
         title.push(" · $release")
         if !extra.is_empty() { extra.push(" · ") }
         extra.push(release)
@@ -151,7 +151,7 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
     plot.push("</svg>")
     let note = if extra.is_empty() { "" } else { "<span class='wf-add'>$extra</span>" }
     let root = if id == first.root { " wf-root" } else { "" }
-    "<button class='wf-row wf-$style$root' data-operation='$id' title='$title' aria-label='$title' data-do='event' data-value='$time:$route'>
+    "<button class='wf-row wf-$style$root' data-operation='$id' title='$title' aria-label='$title' data-do='event' data-value='${at_ms(time)}:$route'>
     <span class='wf-name'>$route</span><span class='wf-id'>$id</span>
     <span class='wf-status'>$status</span>$plot<span class='wf-ms'>$elapsed</span>$note</button>"
 }
@@ -159,15 +159,15 @@ priv fn attempt_row(w:Waterfall, a:Attempt, scale:TraceScale, grid:str) -> str {
 pub fn waterfall(w: Waterfall) -> str {
     if w.events.is_empty() { return empty("No events recorded for this request.") }
     let root = w.events[0].root
-    let first = w.events[0].tick_ms
+    let first = w.events[0].tick_ps
     let last = first
     let grouped:Map<u64,Attempt> = Map.new()
     let failure:Option<u64> = .None
     for i in 0..w.events.len() {
         let e = w.events[i]
         if e.count != 1 || e.root != root { return empty("Select one request from a detailed recording.") }
-        if e.tick_ms < last { return empty("The recorded events are out of order.") }
-        last = e.tick_ms
+        if e.tick_ps < last { return empty("The recorded events are out of order.") }
+        last = e.tick_ps
         let a = grouped.lookup(e.operation) ?? Attempt { first:i }
         if e.target != w.events[a.first].target { return empty("One operation has conflicting route names.") }
         a.count += 1
@@ -196,13 +196,13 @@ pub fn waterfall(w: Waterfall) -> str {
     let scale = TraceScale { first:first, span:if sequence {w.events.len()-1} else {last-first}, sequence:sequence }
     let (axis,grid) = trace_axis(w,scale)
     let mode = if sequence { " wf-sequence" } else { "" }
-    let time = if sequence { "${num(first)} ms · Event order" } else { "${num(first)}–${num(last)} ms" }
+    let time = if sequence { "${show_ms(first)} ms · Event order" } else { "${show_ms(first)}–${show_ms(last)} ms" }
     let ops = if rows.len() == 1 { "1 operation" } else { "${num(rows.len())} operations" }
     let count = if w.events.len() == 1 { "1 event" } else { "${num(w.events.len())} events" }
     let h = "<div class='waterfall$mode'><div class='wf-summary'><b>Request #$root</b><span>$ops · $count</span><span>$time</span>"
     if failure is .Some(i) {
         let e = w.events[i]
-        h.push("<button class='wf-finding' data-do='event' data-value='${e.tick_ms}:${esc(e.target)}' title='Inspect #${e.operation} · ${esc(e.target)}'>${attempt_label(e.kind)} · ${num(e.tick_ms)} ms</button>")
+        h.push("<button class='wf-finding' data-do='event' data-value='${at_ms(e.tick_ps)}:${esc(e.target)}' title='Inspect #${e.operation} · ${esc(e.target)}'>${attempt_label(e.kind)} · ${show_ms(e.tick_ps)} ms</button>")
     }
     h.push("</div>")
     if w.more { h.push("<div class='wf-partial'>Partial request · More events are available. Durations require both a start and an outcome.</div>") }
@@ -214,11 +214,11 @@ pub fn waterfall(w: Waterfall) -> str {
 
 test "a zero-duration refusal stays visible beside a longer downstream outcome" {
     let w = std.json.decode<Waterfall>("""
-        {"tick":40,"more":false,"events":[
-          {"target":"api.get","kind":"start","tick_ms":23,"operation":7,"root":7,"count":1},
-          {"target":"db.get","kind":"start","tick_ms":40,"operation":9,"root":7,"count":1},
-          {"target":"db.get","kind":"connection_limit","tick_ms":40,"operation":9,"root":7,"count":1},
-          {"target":"api.get","kind":"downstream","tick_ms":40,"operation":7,"root":7,"count":1}]}
+        {"tick_ps":40000000000,"more":false,"events":[
+          {"target":"api.get","kind":"start","tick_ps":23000000000,"operation":7,"root":7,"count":1},
+          {"target":"db.get","kind":"start","tick_ps":40000000000,"operation":9,"root":7,"count":1},
+          {"target":"db.get","kind":"connection_limit","tick_ps":40000000000,"operation":9,"root":7,"count":1},
+          {"target":"api.get","kind":"downstream","tick_ps":40000000000,"operation":7,"root":7,"count":1}]}
         """)?
     let h = waterfall(w)
     assert h.contains("17 ms")
@@ -229,17 +229,17 @@ test "a zero-duration refusal stays visible beside a longer downstream outcome" 
 }
 
 test "a request without events has no invented intervals" {
-    let h = waterfall(Waterfall { events:[], tick:7, more:false })
+    let h = waterfall(Waterfall { events:[], tick_ps:7, more:false })
     assert h.contains("No events")
 }
 
 test "same-tick execution order distinguishes two attempts on the same route" {
     let w = std.json.decode<Waterfall>("""
-        {"tick":55,"more":false,"events":[
-          {"target":"db.get","kind":"start","tick_ms":55,"operation":2,"root":1,"count":1},
-          {"target":"db.get","kind":"start","tick_ms":55,"operation":3,"root":1,"count":1},
-          {"target":"db.get","kind":"connection_limit","tick_ms":55,"operation":3,"root":1,"count":1},
-          {"target":"db.get","kind":"cancelled","tick_ms":55,"operation":2,"root":1,"count":1}]}
+        {"tick_ps":55000000000,"more":false,"events":[
+          {"target":"db.get","kind":"start","tick_ps":55000000000,"operation":2,"root":1,"count":1},
+          {"target":"db.get","kind":"start","tick_ps":55000000000,"operation":3,"root":1,"count":1},
+          {"target":"db.get","kind":"connection_limit","tick_ps":55000000000,"operation":3,"root":1,"count":1},
+          {"target":"db.get","kind":"cancelled","tick_ps":55000000000,"operation":2,"root":1,"count":1}]}
         """)?
     let h = waterfall(w)
     assert h.contains("55 ms · Event order")
@@ -250,11 +250,11 @@ test "same-tick execution order distinguishes two attempts on the same route" {
 
 test "release after a timeout does not inflate the elapsed time reported to the caller" {
     let w = std.json.decode<Waterfall>("""
-        {"tick":23,"more":false,"events":[
-          {"target":"a.get","kind":"retry","tick_ms":12,"operation":9,"root":5,"count":1},
-          {"target":"a.get","kind":"detached","tick_ms":22,"operation":9,"root":5,"count":1},
-          {"target":"a.get","kind":"timeout","tick_ms":22,"operation":9,"root":5,"count":1},
-          {"target":"a.get","kind":"released","tick_ms":47,"operation":9,"root":5,"count":1}]}
+        {"tick_ps":23000000000,"more":false,"events":[
+          {"target":"a.get","kind":"retry","tick_ps":12000000000,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"detached","tick_ps":22000000000,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"timeout","tick_ps":22000000000,"operation":9,"root":5,"count":1},
+          {"target":"a.get","kind":"released","tick_ps":47000000000,"operation":9,"root":5,"count":1}]}
         """)?
     let h = waterfall(w)
     assert h.contains("10 ms")
@@ -266,9 +266,9 @@ test "release after a timeout does not inflate the elapsed time reported to the 
 
 test "partial events do not turn unpaired time points into measured durations" {
     let w = std.json.decode<Waterfall>("""
-        {"tick":23,"more":true,"events":[
-          {"target":"a.get","kind":"2xx","tick_ms":12,"operation":6,"root":1,"count":1},
-          {"target":"a.get","kind":"start","tick_ms":22,"operation":7,"root":1,"count":1}]}
+        {"tick_ps":23000000000,"more":true,"events":[
+          {"target":"a.get","kind":"2xx","tick_ps":12000000000,"operation":6,"root":1,"count":1},
+          {"target":"a.get","kind":"start","tick_ps":22000000000,"operation":7,"root":1,"count":1}]}
         """)?
     let h = waterfall(w)
     assert h.contains("Partial request")

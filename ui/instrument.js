@@ -1,12 +1,14 @@
 // Adapt recorded inputs and observations for the typed comparison view.
-import { cityName, roleName, serviceName, operationName, matches as matchesInput } from "./display.js";
-import { ms } from "./layout.js";
+import { operationName, matches as matchesInput } from "./display.js";
+import { durationPs, ms, onGrid, timeText } from "./timing.js";
+import { omissions } from "./patterns.js";
+import { labels } from "./evidence.js";
 
 // Match declarations by identity so inserting a service doesn't relabel its neighbors.
 const identities = {
-  actors: "name",
-  routes: "endpoint_name",
-  operations: "operation_name",
+  actors: "id",
+  routes: "id",
+  operations: "id",
   connections: "target",
 };
 const keys = (left, right) => [...new Set([...Object.keys(left), ...Object.keys(right)])];
@@ -14,14 +16,13 @@ const display = (x) =>
   x === undefined
     ? "—"
     : typeof x === "number"
-      ? x.toLocaleString("en-US")
+      ? timeText(x)
       : typeof x === "object"
         ? JSON.stringify(x)
         : String(x);
 const item = (id, label, note = "", value = "", bad = false) => ({ id: String(id), label, note, value, bad });
 
-// Raw input leaves are strings, including the seed. Compare mapping values
-// without relying on YAML key order. Preserve stream and call order.
+// Event labels are for display. Only experiments.compare determines comparability.
 function equal(a, b) {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
@@ -36,8 +37,8 @@ function interval(start, end) {
 }
 
 function effect(event) {
-  if (event.extra_ms != null) return "+" + display(+event.extra_ms) + " ms local work";
-  if (event.latency_multiplier != null) return "×" + display(+event.latency_multiplier) + " local work";
+  if (event.extra_ms != null) return "+" + display(+event.extra_ms) + " ms delay";
+  if (event.latency_multiplier != null) return "×" + display(+event.latency_multiplier) + " latency";
   if (event.workers != null)
     return display(+event.workers) + (+event.workers === 1 ? " worker" : " workers") + " per replica";
   return (
@@ -66,24 +67,26 @@ function eventSummary(events, total) {
   return [count, span, false];
 }
 
-// The engine's same_workload includes events. Narrow a mismatch to events
-// only when every other input is known to match, including other scenarios.
-function eventChanges(c, a, b, sameInputs) {
-  const none = { schedule: null, events: [], events_only: false };
+function eventChanges(c, a, b) {
+  const none = { schedule: null, events: [] };
   const scenario = c.before.scenario;
   if (c.same_workload !== false || !scenario || scenario !== c.after.scenario) return none;
   function read(record) {
     const doc = record.raw?.scenarios;
     const active = doc?.scenarios?.find((s) => s.name === scenario);
     if (!active?.duration || !Array.isArray(active.workload)) return null;
-    const { events = [], ...rest } = active;
-    const remaining = { ...doc, scenarios: doc.scenarios.map((s) => (s === active ? rest : s)) };
+    const { events = [] } = active;
+    const actors = new Map(record.resolved.actors.map((x) => [x.name, x.id]));
     const byStart = new Map();
     for (const e of events) {
       const start = ms(e.at);
-      byStart.set(JSON.stringify([e.target, start]), { ...e, start, end: start + ms(e.duration) });
+      byStart.set(JSON.stringify([actors.get(e.target) ?? e.target, String(durationPs(e.at))]), {
+        ...e,
+        start,
+        end: onGrid(start + ms(e.duration)),
+      });
     }
-    return { remaining, byStart };
+    return { byStart };
   }
   const l = read(a),
     r = read(b);
@@ -99,21 +102,8 @@ function eventChanges(c, a, b, sameInputs) {
   if (!changed.length) return none;
   changed.sort((a, b) => a.start - b.start || a.target.localeCompare(b.target));
   const targets = [...new Set(changed.map((e) => e.target))];
-  const role = roleName(targets[0]);
-  const cities = targets.every((id) => cityName(id) && roleName(id) === role);
-  const label =
-    targets.length === 1
-      ? serviceName(targets[0])
-      : cities
-        ? role + " · " + targets.length + " cities"
-        : "Events · " + display(targets.length) + " services";
-  const subjects =
-    targets.length === 1
-      ? ""
-      : targets
-          .map(cities ? cityName : serviceName)
-          .sort()
-          .join(", ");
+  const label = targets.length === 1 ? targets[0] : "Events · " + display(targets.length) + " services";
+  const subjects = targets.length === 1 ? "" : targets.sort().join(", ");
   const lefts = changed.map((e) => e.left).filter(Boolean);
   const rights = changed.map((e) => e.right).filter(Boolean);
   const [left, left_note, left_delay] = eventSummary(lefts, l.byStart.size);
@@ -134,28 +124,51 @@ function eventChanges(c, a, b, sameInputs) {
       right_delay,
     },
     events: detailed ? events : [],
-    events_only:
-      sameInputs &&
-      Array.isArray(a.raw.scene?.actors) &&
-      equal(a.raw.scene, b.raw.scene) &&
-      a.baseline_scene === b.baseline_scene &&
-      equal(l.remaining, r.remaining),
+  };
+}
+
+// Key connections by the target actor's persistent ID. Keep the names
+// supplied in each source for human-readable labels.
+function sceneSettings({ actors }) {
+  const ids = new Map(actors.map((a) => [a.name, a.id]));
+  return {
+    actors: actors.map(({ name, routes, operations, connections, ...actor }) => ({
+      ...actor,
+      routes: routes?.map(({ endpoint_name, ...v }) => v) ?? [],
+      operations: operations?.map(({ operation_name, ...v }) => v) ?? [],
+      connections: connections?.map((link) => ({ ...link, target: ids.get(link.target) })) ?? [],
+    })),
   };
 }
 
 function changes(left, right) {
   const rows = [];
-  function walk(a, b, path, key) {
+  const actors = new Map([...left.actors, ...right.actors].map((a) => [a.id, a]));
+  function walk(a, b, path, key, owner) {
     if (a === b) return;
     if (Array.isArray(a) && Array.isArray(b)) {
       const field = Object.hasOwn(identities, key) && identities[key];
-      const index = (list) => new Map(list.map((v) => [v?.[field], v]));
+      const index = (list) =>
+        new Map(
+          list.map((v) => [key === "connections" ? JSON.stringify([v.target, v.protocol]) : v?.[field], v]),
+        );
       const l = index(a),
         r = index(b);
       if (field && !l.has(undefined) && !r.has(undefined) && l.size === a.length && r.size === b.length) {
         for (const id of new Set([...l.keys(), ...r.keys()])) {
           const prefix = key === "connections" ? " → " : key === "actors" ? "" : ".";
-          walk(l.get(id), r.get(id), path + prefix + id, "");
+          const entity =
+            key === "actors" || key === "connections"
+              ? actors.get(key === "connections" ? JSON.parse(id)[0] : id)
+              : owner?.[key]?.find((v) => v.id === id);
+          const label = entity?.name ?? entity?.operation_name ?? entity?.endpoint_name ?? id;
+          walk(
+            l.get(id),
+            r.get(id),
+            path + prefix + label + (key === "connections" ? " · " + JSON.parse(id)[1] : ""),
+            "",
+            entity,
+          );
         }
         return;
       }
@@ -166,24 +179,26 @@ function changes(left, right) {
           Object.hasOwn(identities, k) && Array.isArray(a[k]) && Array.isArray(b[k])
             ? path
             : [path, k.replaceAll("_", " ")].filter(Boolean).join(" · ");
-        walk(a[k], b[k], name, k);
+        walk(a[k], b[k], name, k, owner);
       }
     } else if (JSON.stringify(a) !== JSON.stringify(b)) {
       rows.push({ label: path, left: display(a), right: display(b) });
     }
   }
-  walk(left, right, "", "");
+  walk(sceneSettings(left), sceneSettings(right), "", "");
   return rows;
 }
 
 function routePairs(c, a, b) {
-  const entries = new Set([...a.graph.workload, ...b.graph.workload].map((w) => w.route));
+  const entries = new Set([...a.graph.workload, ...b.graph.workload].map((w) => w.route_id));
+  const addedEntries = new Set(b.graph.workload.map((w) => w.route));
+  const removedEntries = new Set(a.graph.workload.map((w) => w.route));
   const common = Object.entries(c.routes).map(([name, v]) => ({
     name,
-    left: a.report.routes[name],
+    left: a.report.routes[v.before_name ?? name],
     right: b.report.routes[name],
     delta: v.failures.delta,
-    entry: entries.has(name),
+    entry: entries.has(v.route_id),
   }));
   common.sort(
     (x, y) =>
@@ -199,20 +214,18 @@ function routePairs(c, a, b) {
       left: null,
       right: b.report.routes[name],
       delta: null,
-      entry: entries.has(name),
+      entry: addedEntries.has(name),
     })),
     ...c.removed_routes.map((name) => ({
       name,
       left: a.report.routes[name],
       right: null,
       delta: null,
-      entry: entries.has(name),
+      entry: removedEntries.has(name),
     })),
   ].map((r) => {
     const id = r.name.split(".")[0];
-    return cityName(id)
-      ? { ...r, service: serviceName(id), operation: operationName(r.name) }
-      : { ...r, service: "", operation: r.name };
+    return { ...r, service: id, operation: operationName(r.name) };
   });
 }
 
@@ -231,26 +244,38 @@ function relatedPeak(peaks, route, graph, scenario) {
 }
 
 function peaks(a, b) {
-  function sample(report, id) {
-    const open = report.peak_connections[id];
-    if (open == null) return null;
-    const db = id.replace(/-\d+$/, "");
-    const cap = report.database_capacity?.[db];
-    return { open, limit: cap?.per_replica_limit ?? null };
+  function samples({ report, resolved }) {
+    const ids = new Map(resolved.actors.map((actor) => [actor.name, actor.id]));
+    return new Map(
+      Object.entries(report.peak_connections).map(([name, open]) => {
+        const db = name.replace(/-\d+$/, "");
+        const replica = name.slice(db.length);
+        const limit = report.database_capacity?.[db]?.per_replica_limit ?? null;
+        return [JSON.stringify([ids.get(db) ?? db, replica]), { name, open, limit }];
+      }),
+    );
   }
+  const left = samples(a),
+    right = samples(b);
   const ratio = (v) => (v?.limit ? v.open / v.limit : 0);
-  return keys(a.peak_connections, b.peak_connections)
-    .map((name) => ({ name, left: sample(a, name), right: sample(b, name) }))
+  return [...new Set([...left.keys(), ...right.keys()])]
+    .map((key) => ({
+      name: (right.get(key) ?? left.get(key)).name,
+      left: left.get(key) ?? null,
+      right: right.get(key) ?? null,
+    }))
     .sort((x, y) => ratio(y.right) - ratio(x.right) || ratio(y.left) - ratio(x.left));
 }
 
 function checks(c, a, b) {
-  const evidence = (run, v) => {
-    if (!v) return "";
+  function evidence(run, outcome, key, report) {
+    const summary = run + " · " + labels[outcome] + (key ? " · " + key : "");
+    const v = key && report.violations[key];
+    if (!v) return summary;
     const when = v.first_ms == null ? "configuration" : "first at " + display(v.first_ms) + " ms";
     return (
-      run +
-      " · " +
+      summary +
+      "\n" +
       when +
       " · " +
       display(v.occurrences) +
@@ -258,27 +283,17 @@ function checks(c, a, b) {
       "\n" +
       v.evidence
     );
-  };
-  const names = new Map([
-    ["connection_pool_utilization", "Pool utilization"],
-    ["database_connection_utilization", "High connection use"],
-    ["database_pools_fit_capacity", "Pools can exceed capacity"],
-  ]);
-  const same = c.same_rules && c.same_workload && c.same_fit && a.seed === b.seed;
-  const introduced = new Set(c.introduced);
-  const from = a.report.violations,
-    to = b.report.violations;
-  return [...Object.keys(to), ...c.resolved].map((id) => {
-    const [key, ...target] = id.split(" ");
-    const subject = target.join(" ").replace(" -> ", " → ");
-    const name = key.startsWith("user.") ? key.slice(5) : names.get(key) || key.replaceAll("_", " ");
-    const label = name.startsWith(subject + ".") ? name : [name, subject].filter(Boolean).join(" · ");
-    const note = [id, evidence("Baseline", from[id]), evidence("Selected", to[id])]
-      .filter(Boolean)
-      .join("\n\n");
-    const state = introduced.has(id) ? "Selected only" : to[id] ? "Both runs" : "Baseline only";
-    return item(id, label, note, same && state === "Both runs" ? "Still failing" : state, Boolean(to[id]));
-  });
+  }
+  return c.checks
+    .filter((row) => row.change !== "passed")
+    .map(({ key, before_key, after_key, before, after, change }) => {
+      const note = [
+        evidence("Baseline", before, before_key, a.report),
+        evidence("Selected", after, after_key, b.report),
+      ].join("\n\n");
+      return item(key, key.replace(" -> ", " → "), note, labels[change], after === "failed");
+    })
+    .sort((a, b) => Number(b.bad) - Number(a.bad));
 }
 
 export async function comparison({
@@ -312,25 +327,25 @@ export async function comparison({
   };
   const routes = routePairs(c, a, b);
   const settings = changes(a.resolved, b.resolved);
-  const same_seed = a.seed != null && a.seed === b.seed;
-  const same_engine = c.before.engine != null && c.before.engine === c.after.engine;
-  const same_fit = c.same_fit === true;
-  const inputsMatch = same_seed && same_engine && same_fit && c.same_rules && !settings.length;
-  const schedule = eventChanges(c, a, b, inputsMatch);
+  const schedule = eventChanges(c, a, b);
   const records = {
+    windows: (c.window_changes ?? []).map(({ key, start_ms, end_ms, change }) =>
+      item("", key, interval(start_ms, end_ms), labels[change], change === "introduced"),
+    ),
     events: schedule.events,
     settings,
-    peaks: peaks(a.report, b.report),
+    peaks: peaks(a, b),
     checks: checks(c, a, b),
     gaps: notes("insufficient"),
     skipped: notes("inapplicable"),
     routes,
   };
   const names = {
+    windows: "Changed objective windows",
     events: "Scheduled event changes",
     settings: "Changed settings",
     peaks: "Database peaks",
-    checks: "All violated checks",
+    checks: "Check comparisons",
     gaps: "Insufficient evidence",
     skipped: "Inapplicable checks",
     routes: "All routes",
@@ -350,16 +365,21 @@ export async function comparison({
     baselines: library.runs.filter((r) => r.id !== run.id).map((r) => item(r.id, label(r))),
     before: String(before),
     selected: label(run),
-    same_workload: c.same_workload,
-    same_rules: c.same_rules,
-    same_seed,
-    same_engine,
-    same_fit,
-    events_only: schedule.events_only,
+    matched: c.matched,
+    qualification: [
+      c.qualification,
+      ...[a, b].flatMap((side, i) => {
+        const scope = omissions(side.report.calibration, side.graph);
+        return scope ? [(i ? "Selected" : "Baseline") + " · " + scope] : [];
+      }),
+    ].join(" · "),
     schedule: schedule.schedule,
     events: [],
     requests: c.requests,
     failures: c.failed_requests,
+    new_failures: c.new_failures ?? null,
+    recoveries: c.recoveries ?? null,
+    windows: [],
     features: visible,
     setting_count: records.settings.length,
     saturation: relatedPeak(records.peaks, highlight?.name, b.graph, c.after.scenario),

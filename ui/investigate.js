@@ -1,4 +1,5 @@
-import { cityName, roleName, operationName, routeName } from "./display.js";
+import { onGrid } from "./timing.js";
+import { operationName } from "./display.js";
 import { windowText } from "./playhead.js";
 import { callTree } from "./request-map.js";
 import { requestTrace } from "./request.js";
@@ -94,7 +95,7 @@ export function investigate({
     const from = tick,
       began = performance.now();
     function advance() {
-      const t = Math.min(end, from + Math.floor((performance.now() - began) / msPerTick));
+      const t = Math.min(end, onGrid(from + (performance.now() - began) / msPerTick));
       if (t !== tick) seekRequest(t);
       if (t === end) pauseRequest();
       else timer = setTimeout(advance, Math.min(80, Math.max(30, msPerTick)));
@@ -142,29 +143,19 @@ export function investigate({
     box.hidden = !text;
   }
   function present() {
-    const { events = [], mode, from, to, offset, target, next_offset } = list;
-    const grouped = mode === "replay";
+    const { events = [], from, to, offset, target, next_offset } = list;
     const choices = [item("", "All routes"), ...routes.map((r) => item(r, r))];
     if (target && !routes.includes(target)) choices.push(item(target, target));
     panel.innerHTML = render(32, {
-      interval: to === from + 1 ? ms(from) : windowText(tracks, anchor),
-      grouped,
+      interval: onGrid(to - from) === 1e-9 ? ms(from) : windowText(tracks, anchor),
       route: target,
       routes: choices,
       kind: list.kind || "",
       kinds: [item("", "All types"), ...kinds.map((k) => item(k, reason(k)))],
       rows: events.map((e, i) =>
-        item(
-          i,
-          e.target,
-          ms(e.tick_ms) + " · " + reason(e.kind),
-          grouped && e.count > 1 ? "First of " + num(e.count) : "#" + e.root,
-          !!fault(e.kind),
-        ),
+        item(i, e.target, ms(e.tick_ms) + " · " + reason(e.kind), "#" + e.root, !!fault(e.kind)),
       ),
-      result: events.length
-        ? num(offset + 1) + "–" + num(offset + events.length) + " · " + (grouped ? "groups" : "operations")
-        : "",
+      result: events.length ? num(offset + 1) + "–" + num(offset + events.length) + " · operations" : "",
       prev: offset > 0,
       next: next_offset != null,
     });
@@ -174,8 +165,10 @@ export function investigate({
   }
   async function load(target = "", offset = 0, match) {
     const ticket = ++generation;
-    const from = match?.tick_ms ?? list?.from ?? anchor * tracks.width;
-    const to = match ? from + 1 : (list?.to ?? Math.min(tracks.duration, from + tracks.width));
+    const from = match?.tick_ms ?? list?.from ?? onGrid(anchor * tracks.width);
+    const to = match
+      ? Math.min(tracks.duration, onGrid(from + 1e-9))
+      : (list?.to ?? Math.min(tracks.duration, onGrid((anchor + 1) * tracks.width)));
     const kind = $("#loss-kind")?.value || "";
     const root = match?.root ?? (offset > 0 ? list?.root : null);
     if (!list) {
@@ -201,7 +194,7 @@ export function investigate({
         );
         if (i >= 0 && data.events.length === 1) return follow(i);
         if (!data.events.length)
-          status("No failure at this tick for that route. Choose another route or time.");
+          status("No failure at this instant for that route. Choose another route or time.");
       }
     } catch (error) {
       if (valid() && ticket === generation) status(error.message);
@@ -250,27 +243,22 @@ export function investigate({
   }
   function show(data, path, event) {
     const { root, start, end, hops } = path;
-    const group = data.group_count > 1 ? "First of " + num(data.group_count) + " · " : "";
     const first = hops.find((h) => h.id === root);
-    const city = first && cityName(first.service);
-    const local = city && hops.every((h) => cityName(h.service) === city);
     const info = render(33, {
       root,
-      journey: city ? city + " · " + operationName(first.route) : "",
+      journey: first?.route ?? "",
       scope:
-        group +
         reason(event.kind) +
         " at " +
         ms(event.tick_ms) +
-        ($("#timing-trial") ? " · " + $("#timing-trial").textContent : ""),
+        ($("#traffic-patterns") ? " · " + $("#traffic-patterns").textContent : ""),
       time: ms(start) + " – " + ms(end) + " · " + ms(end - start),
       warning: path.complete ? "" : data.warning || "Partial trace. Only verified calls are linked.",
       hops: hops.map((h) =>
         item(
           h.id,
-          local ? roleName(h.service) : h.route,
-          (h.retry ? "Retry " + (h.attempt ?? "") + " · " : "") +
-            (local ? operationName(h.route) : reason(h.outcome)),
+          h.route,
+          (h.retry ? "Retry " + (h.attempt ?? "") + " · " : "") + reason(h.outcome),
           h.start == null || h.end == null ? "—" : ms(h.end - h.start),
           !!fault(h.outcome),
         ),
@@ -292,25 +280,19 @@ export function investigate({
       [...waterfall.querySelectorAll("button[data-operation]")].map((b) => [b.dataset.operation, b]),
     );
     buttons = new Map([...panel.querySelectorAll("[data-hop]")].map((b) => [b.dataset.hop, b]));
-    if (local) {
-      for (const h of hops) {
-        const label = rows.get(h.id)?.querySelector(".wf-name");
-        if (label) label.textContent = roleName(h.service) + " · " + operationName(h.route);
-        buttons.get(h.id).title = routeName(h.route) + " · " + reason(h.outcome) + " · #" + h.id;
-      }
-    }
+    for (const h of hops) buttons.get(h.id).title = h.route + " · " + reason(h.outcome) + " · #" + h.id;
     cursors = waterfall.querySelectorAll(".wf-cursor");
     const slider = $("#trace-clock");
     slider.max = end - start;
+    slider.step = "any";
     slider.disabled = start === end;
     slider.oninput = () => {
       pauseRequest();
-      seekRequest(start + Number(slider.value));
+      seekRequest(onGrid(start + Number(slider.value)));
     };
     $("#play-request").disabled = start === end;
     $("#play-request").onclick = toggleRequest;
     mark(String(event.operation), event.tick_ms);
-    if (local && path.complete) layout(true);
     buttons.get(selected)?.focus({ preventScroll: true });
     if (innerWidth <= 900) bar.scrollIntoView({ block: "start" });
   }
@@ -343,20 +325,30 @@ export function investigate({
             : "In progress"
           : reason(h.outcome);
     note.textContent = ms(tick) + " · " + state + (h.attempt != null ? " · Attempt " + h.attempt : "");
-    if (cityName(h.service)) {
+    if (h.service) {
       readout.title = title.textContent;
-      title.textContent = roleName(h.service) + " · " + operationName(h.route);
+      title.textContent = h.service + " · " + operationName(h.route);
       const caller = hops[index.get(h.parent)];
-      if (h.outcome === "acquire_timeout" && h.end != null && tick >= h.end && h.start != null) {
-        const subject = caller?.service ? roleName(caller.service) : "The caller";
+      if (h.outcome === "timeout" && tick >= h.end && h.start != null) {
+        const owner = caller?.service ?? "The client";
+        const continuation =
+          h.released != null && h.released > h.end
+            ? " " + h.service + " continued for " + ms(h.released - h.end) + "."
+            : "";
+        note.textContent = owner + " timed out after " + ms(h.end - h.start) + "." + continuation;
+      } else if (h.outcome === "acquire_timeout" && h.end != null && tick >= h.end && h.start != null) {
+        const subject = caller?.service ? caller.service : "The caller";
         note.textContent =
-          subject + " waited " + ms(h.end - h.start) + " for a connection. The query never started.";
+          subject +
+          " waited " +
+          ms(h.end - h.start) +
+          " for a connection. The request never reached its destination.";
       } else if (h.outcome === "downstream" && h.end != null && tick >= h.end) {
         note.textContent = "A dependency failed at " + ms(h.end) + ".";
       }
     }
     readout.replaceChildren(title, note);
-    $("#current-hop").textContent = routeName(h.route) + " · " + ms(tick) + " · " + state;
+    $("#current-hop").textContent = h.route + " · " + ms(tick) + " · " + state;
     clearTimeout(stateUpdate);
     if (page.closest(".inspecting"))
       stateUpdate = setTimeout(() => {

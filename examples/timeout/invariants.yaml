@@ -1,0 +1,2 @@
+invariants:
+  - {name: availability, target: api.submit, metric: failures, max: 0, window: 1s}

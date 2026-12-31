@@ -123,7 +123,9 @@ fn ascii(graph: &Graph) -> String {
         writeln!(
             out,
             "  {rps} rps -> {}   ({}..{} ms)",
-            w.route, w.start_ms, w.end_ms
+            w.route,
+            crate::input::ms(w.start_ps),
+            crate::input::ms(w.end_ps)
         )
         .unwrap();
     }

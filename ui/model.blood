@@ -13,7 +13,7 @@ pub struct Node {
 pub struct Pool {
     min_size: u64
     size: u64
-    acquire_timeout_ms: Option<u64>
+    acquire_timeout_ps: Option<u64>
 }
 
 @derive(std.Json)
@@ -22,7 +22,7 @@ pub struct Edge {
     target: str
     protocol: str
     balance: str
-    timeout_ms: u64
+    timeout_ps: u64
     max_attempts: u64
     steps: u64
     pool: Pool
@@ -33,7 +33,7 @@ pub struct Outcome {
     name: str
     attempts: u64
     failures: u64
-    p99_ms: Option<u64>
+    p99_ps: Option<u64>
 }
 
 @derive(std.Json)
@@ -54,12 +54,12 @@ priv fn plural(n: u64, label: str) -> str {
 
 priv fn service(m: Model) -> Sheet {
     let n = m.node
-    let kind = if n.kind == "database" { "PostgreSQL" } else { "Service" }
+    let kind = if n.kind == "mixed" { "HTTP and PostgreSQL" } else if n.kind == "database" { "PostgreSQL" } else { "HTTP" }
     let intro = "$kind · ${plural(n.replicas,"replica")} · ${num(n.workers)} workers each"
     if n.max_connections is .Some(limit) { intro.push(" · ${num(limit)} sessions per replica") }
     let routes: Vec<Item> = []
     for r in m.outcomes {
-        let p99 = if r.p99_ms is .Some(ms) { "${num(ms)} ms" } else { "—" }
+        let p99 = if r.p99_ps is .Some(ms) { "${show_ms(ms)} ms" } else { "—" }
         let note = "${plural(r.attempts,"attempt")} · successful p99 $p99"
         routes.push(Item { id: r.name.clone(), label: r.name.clone(), note, value: "${num(r.failures)} failed", bad: r.failures>0 })
     }
@@ -70,7 +70,7 @@ priv fn service(m: Model) -> Sheet {
         for e in m.edges {
             if (side==0 && e.target!=n.id) || (side==1 && e.source!=n.id) { continue }
             let peer = if side==0 { e.source.clone() } else { e.target.clone() }
-            let note = "${e.protocol} · ${e.balance} · ${plural(e.max_attempts,"max attempt")} · ${e.timeout_ms} ms timeout\nPool per client replica · minimum ${e.pool.min_size} · capacity ${e.pool.size}"
+            let note = "${e.protocol} · ${e.balance} · ${plural(e.max_attempts,"max attempt")} · ${show_ms(e.timeout_ps)} ms timeout\nPool per client replica · minimum ${e.pool.min_size} · capacity ${e.pool.size}"
             rows.push(Item {id: peer.clone(), label: move peer, note, value: plural(e.steps,"call step"), bad: false})
         }
         if !rows.is_empty() {
@@ -84,9 +84,9 @@ priv fn service(m: Model) -> Sheet {
 
 priv fn explanation(group: str) -> str {
     match group {
-        "connection-pool" => "Each client replica owns a separate pool for each destination. Idle PostgreSQL sessions still count against the database limit."
+        "connection-pool" => "Each client replica owns a separate pool for each destination and protocol. Idle PostgreSQL sessions still count against the database limit."
         "protocols" => "A connection must speak the protocol declared by the receiving endpoint or database operation."
-        "routing" => "The caller selects a destination replica when it needs a connection."
+        "routing" => "The caller tracks its own outstanding requests to each replica. Idle connections do not add to that count."
         "retry" => "The attempt limit includes the original call. A retry can recover a caller while adding work downstream."
         "deadlines" => "A timeout ends the caller’s wait. Work can continue on the receiver."
         "database" => "An idle session uses a connection slot. A query also needs a worker."
@@ -112,26 +112,26 @@ priv fn catalog(m: Model) -> Sheet {
         let value = match key {
             "connection-pool" => {
                 note = "Pool per replica · min ${e.pool.min_size}, max ${e.pool.size}"
-                if e.pool.acquire_timeout_ms is .Some(ms) { note.push(" · acquisition timeout $ms ms") }
+                if e.pool.acquire_timeout_ps is .Some(ms) { note.push(" · acquisition timeout ${show_ms(ms)} ms") }
                 e.protocol.clone()
             }
             "protocols" => e.protocol.clone()
             "routing" => e.balance.clone()
             "retry" if e.max_attempts>1 => plural(e.max_attempts,"attempt")
-            "deadlines" => { note = "Caller timeout"; "${e.timeout_ms} ms" }
+            "deadlines" => { note = "Caller timeout"; "${show_ms(e.timeout_ps)} ms" }
             _ => continue
         }
         rows.push(Item {id:e.source.clone(), label:"${e.source} → ${e.target}",note,value,bad:false})
     }
     for n in m.nodes {
-        if key!=n.kind { continue }
+        if key!=n.kind && !(n.kind=="mixed" && (key=="database" || key=="service")) { continue }
         let note = if key=="database" { "Session limit per replica" } else { "Workers per replica" }
-        let value = if n.max_connections is .Some(v) { num(v) } else { num(n.workers) }
+        let value = if key=="database" { num(n.max_connections ?? 0u64) } else { num(n.workers) }
         rows.push(Item {id:n.id.clone(),label:n.id.clone(),note,value,bad:false})
     }
     if key=="workload" {
         for w in m.workload {
-            rows.push(Item {id:w.route.split(".")[0].clone(),label:w.route.clone(),note:"Peak offered rate",value:"${num(w.max_rps)} req/s",bad:false})
+            rows.push(Item {id:w.route.split(".")[0].clone(),label:w.label.clone(),note:"Peak offered rate",value:"${num(w.max_rps)} req/s",bad:false})
         }
     }
     if !rows.is_empty() || key=="retry" || key=="database" {

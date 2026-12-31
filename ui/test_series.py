@@ -1,14 +1,23 @@
 """Verify completion-time tracks against recordings from the release engine."""
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
 
 from bridge import PROJECT, Workspace
+from test_support import steady
 
 
 class SeriesTest(unittest.TestCase):
+    def test_fractional_buckets_cover_the_recording_once(self):
+        from series import bucket_count
+
+        # The binary float quotient is 7.000000000000001.
+        self.assertEqual(bucket_count(0.07, 0.01), 7)
+        self.assertEqual(bucket_count(0.070000001, 0.01), 8)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -18,16 +27,14 @@ class SeriesTest(unittest.TestCase):
 
     def record(self, scene, traffic):
         docs = {"scene": scene, "scenarios": traffic, "invariants": "invariants: []"}
-        return self.ws.model(
-            {"docs": docs, "name": "Replay", "scenario": "load", "replicas": []}
-        )["id"]
+        return steady(self.ws, docs)
 
     def test_native_resolution_includes_drain_and_long_runs_use_whole_buckets(self):
         scene = """actors:
-  - type: service
+  - id: actor_api
     name: api
     workers: 4
-    routes: [{endpoint_name: get, protocol: http1, local_work_ms: 1}]
+    routes: [{id: route_get, endpoint_name: get, protocol: http1, latency_ms: {p0: 1, p100: 1}}]
 """
         for seconds, width, count in [(9, 50, 180), (12, 100, 120)]:
             with self.subTest(seconds=seconds):
@@ -36,7 +43,7 @@ class SeriesTest(unittest.TestCase):
                     f"""scenarios:
   - name: load
     duration: {seconds}s
-    workload: [{{journey: api.get, rps: 1000}}]
+    workload: [{{id: traffic_api_get, journey: api.get, rps: 1000}}]
 """,
                 )
                 data = self.ws.request({"action": "signals", "id": key})
@@ -48,35 +55,38 @@ class SeriesTest(unittest.TestCase):
     def test_outcomes_cross_bucket_boundaries_and_drain(self):
         key = self.record(
             """actors:
-  - type: service
+  - id: actor_edge
     name: edge
     workers: 32
     routes:
-      - {endpoint_name: get, protocol: http1, local_work_ms: 0}
-      - {endpoint_name: moved, protocol: http1, local_work_ms: 1, response_class: 3xx}
-      - {endpoint_name: lost, protocol: http1, local_work_ms: 2, response_class: 5xx}
+      - {id: route_get, endpoint_name: get, protocol: http1, latency_ms: {p0: 2, p100: 2}}
+      - {id: route_moved, endpoint_name: moved, protocol: http1, latency_ms: {p0: 1, p100: 1}, response_class: 3xx}
+      - {id: route_lost, endpoint_name: lost, protocol: http1, latency_ms: {p0: 2, p100: 2}, response_class: 5xx}
     connections:
       - {target: db, protocol: postgres_simple, timeout_ms: 10, pool: {size: 8}}
-  - type: postgres
+  - id: actor_db
     name: db
     workers: 16
     max_connections: 16
-    operations: [{operation_name: read, protocol: postgres_simple, local_work_ms: 2}]
+    operations: [{id: route_read, operation_name: read, protocol: postgres_simple, latency_ms: {p0: 2, p100: 2}}]
 """,
             """scenarios:
   - name: load
     duration: 100ms
     workload:
-      - {journey: edge.get, rps: 1000}
-      - {journey: edge.moved, rps: 1000}
-      - {journey: edge.lost, rps: 1000}
-    journeys: [{entry: edge.get, calls: [{target: db.read}]}]
+      - {id: traffic_edge_get, journey: edge.get, rps: 1000}
+      - {id: traffic_edge_moved, journey: edge.moved, rps: 1000}
+      - {id: traffic_edge_lost, journey: edge.lost, rps: 1000}
+    journeys: [{entry: edge.get, calls: [{id: step, target: db.read}]}]
 """,
         )
         # One arrival per route per ms. The two-ms reads and errors leave
         # 48 completions each in [0, 50). Redirects contribute 49 successes.
+        signals = self.ws.request({"action": "signals", "id": key})
+        signals["duration"] = math.ceil(signals["duration"])
+        signals["rows"].sort(key=lambda row: row["name"], reverse=True)
         self.assertEqual(
-            self.ws.request({"action": "signals", "id": key}),
+            signals,
             {
                 "width": 50,
                 "duration": 102,
@@ -89,21 +99,25 @@ class SeriesTest(unittest.TestCase):
 
     def test_route_limit_preserves_idle_actors_and_last_endpoint(self):
         routes = [
-            {"endpoint_name": f"get{i}", "protocol": "http1", "local_work_ms": 1}
+            {
+                "id": f"r{i}",
+                "endpoint_name": f"get{i}",
+                "protocol": "http1",
+                "latency_ms": {"p0": 1, "p100": 1},
+            }
             for i in range(16)
         ]
         actors = [
-            {"name": f"api{i}", "type": "service", "workers": 8, "routes": routes}
-            for i in range(256)
+            {"id": f"a{i}", "name": f"api{i}", "workers": 8, "routes": routes} for i in range(256)
         ]
         traffic = """scenarios:
   - name: load
     duration: 1301ms
-    workload: [{journey: api255.get15, rps: 1000}]
+    workload: [{id: traffic_api255_get15, journey: api255.get15, rps: 1000}]
 """
         key = self.record(json.dumps({"actors": actors}), traffic)
         data = self.ws.request({"action": "signals", "id": key})
-        self.assertEqual(data["duration"], 1302)
+        self.assertEqual(math.ceil(data["duration"]), 1302)
         self.assertEqual(data["width"], 50)
         rows = {r["name"]: r["calls"] for r in data["rows"]}
         self.assertEqual(len(rows), 256)

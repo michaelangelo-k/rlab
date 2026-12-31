@@ -45,75 +45,97 @@ pub struct Gauge {
     pub min: u64,
     pub max: u64,
     pub last: u64,
-    pub sum: u64,
-    pub ticks: u64,
-    pub at_capacity_ms: u64,
-    pub first_at_capacity_ms: Option<u64>,
-    pub first_peak_ms: u64,
+    pub sum: u128,
+    pub capacity_area: u128,
+    #[serde(skip)]
+    current: Option<(usize, Option<usize>)>,
+    pub duration_ps: u64,
+    pub at_capacity_ps: u64,
+    pub first_at_capacity_ps: Option<u64>,
+    pub first_peak_ps: u64,
     pub episodes: u64,
     pub first_full: bool,
     pub last_full: bool,
     pub transition_peak: Option<u64>,
-    pub first_touch_ms: Option<u64>,
+    pub first_touch_ps: Option<u64>,
     pub capacity: Option<u64>,
 }
 impl Gauge {
-    // A grant can be returned within this very millisecond. Record touches
-    // separately so they do not invent a millisecond of occupancy.
+    // A grant can be returned within a single instant. Record touches
+    // separately so they do not invent positive occupancy.
     pub fn touch(&mut self, now: u64, value: usize, cap: usize) {
         let n = value as u64;
         self.transition_peak = Some(self.transition_peak.unwrap_or(0).max(n));
         if cap > 0 && value >= cap {
-            self.first_touch_ms.get_or_insert(now);
+            self.first_touch_ps.get_or_insert(now);
         }
     }
-    pub fn sample(&mut self, now: u64, value: usize, cap: Option<usize>) {
+    // Integrate the previous value only when a resource changes or a
+    // bucket ends. A checkpoint in a quiet interval never triggers a scan.
+    pub fn update(&mut self, start: u64, now: u64, value: usize, cap: Option<usize>) {
+        self.finish(start, now);
+        // Include held values at bucket boundaries. Shorter-lived peaks
+        // are captured at grants before same-instant releases can erase them.
+        self.touch(now, value, cap.unwrap_or_default());
+        self.current = Some((value, cap));
+    }
+    fn finish(&mut self, start: u64, end: u64) {
+        let Some((value, cap)) = self.current else {
+            return;
+        };
+        let now = start + self.duration_ps;
+        let dt = end - now;
+        if dt == 0 {
+            return;
+        }
+        self.capacity_area += u128::from(dt) * cap.unwrap_or_default() as u128;
         let n = value as u64;
         let full = cap.is_some_and(|c| c > 0 && value >= c);
-        if self.ticks == 0 {
+        if self.duration_ps == 0 {
             self.first_full = full;
             self.min = n;
             self.capacity = cap.map(|c| c as u64);
         } else if self.capacity != cap.map(|c| c as u64) {
             self.capacity = None;
         }
-        if self.ticks == 0 || n > self.max {
-            self.first_peak_ms = now;
+        if self.duration_ps == 0 || n > self.max {
+            self.first_peak_ps = now;
             self.max = n;
         }
         self.min = self.min.min(n);
         self.last = n;
-        self.sum += n;
-        self.ticks += 1;
+        self.sum += u128::from(dt) * u128::from(n);
+        self.duration_ps += dt;
         if full {
-            self.first_at_capacity_ms.get_or_insert(now);
+            self.first_at_capacity_ps.get_or_insert(now);
             self.episodes += u64::from(!self.last_full);
-            self.at_capacity_ms += 1;
+            self.at_capacity_ps += dt;
         }
         self.last_full = full;
     }
     pub fn join(&mut self, b: &Self) {
-        if b.ticks == 0 {
+        if b.duration_ps == 0 {
             return;
         }
-        if self.ticks == 0 {
+        if self.duration_ps == 0 {
             *self = b.clone();
             return;
         }
         self.min = self.min.min(b.min);
         if b.max > self.max {
             self.max = b.max;
-            self.first_peak_ms = b.first_peak_ms;
+            self.first_peak_ps = b.first_peak_ps;
         }
         self.last = b.last;
         self.sum += b.sum;
-        self.ticks += b.ticks;
-        self.at_capacity_ms += b.at_capacity_ms;
-        self.first_at_capacity_ms = self.first_at_capacity_ms.or(b.first_at_capacity_ms);
+        self.capacity_area += b.capacity_area;
+        self.duration_ps += b.duration_ps;
+        self.at_capacity_ps += b.at_capacity_ps;
+        self.first_at_capacity_ps = self.first_at_capacity_ps.or(b.first_at_capacity_ps);
         self.episodes += b.episodes - u64::from(self.last_full && b.first_full);
         self.last_full = b.last_full;
         self.transition_peak = self.transition_peak.max(b.transition_peak);
-        self.first_touch_ms = self.first_touch_ms.or(b.first_touch_ms);
+        self.first_touch_ps = self.first_touch_ps.or(b.first_touch_ps);
         if self.capacity != b.capacity {
             self.capacity = None;
         }
@@ -132,7 +154,7 @@ pub struct Route {
     pub detached: u64,
     pub latency: Histogram,
     pub backoff: Histogram,
-    pub detached_ms: Histogram,
+    pub detached_ps: Histogram,
     pub outcomes: BTreeMap<String, u64>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -196,7 +218,9 @@ impl Bucket {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Event {
-    pub tick_ms: u64,
+    pub logical_root: String,
+    pub logical_operation: String,
+    pub tick_ps: u64,
     pub kind: String,
     pub target: String,
     pub count: u64,
@@ -252,16 +276,36 @@ impl Trace {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Identity {
+    pub operation: u64,
+    pub root: u64,
+    pub key: u64,
+    pub logical_root: u64,
+}
+
+impl Identity {
+    // Prefix the path draw with the exact root address. Two operations from
+    // different roots can never share an inspection anchor, even when the
+    // random draws happen to match in a high-volume recording.
+    pub fn logical_operation(self) -> String {
+        format!("{:016x}{:016x}", self.logical_root, self.key)
+    }
+}
+
 pub struct Observer {
+    pub begin_at_ps: Option<u64>,
+    pub checkpoint_ps: Option<u64>,
     pub bucket: Bucket,
     pub width: u64,
     pub events: Vec<Event>,
+    pub failed_roots: Vec<u64>,
     pub detailed: bool,
     pub collect_events: bool,
     pub trace: Option<Trace>,
     pub decisions: BTreeMap<u64, u64>,
     grouped: BTreeMap<(usize, &'static str), usize>,
-    last_tick: Option<u64>,
+    last_time: Option<u64>,
 }
 impl Observer {
     pub fn new(
@@ -283,16 +327,45 @@ impl Observer {
             );
         }
         Ok(Self {
+            begin_at_ps: None,
+            checkpoint_ps: None,
             bucket: Bucket::new(m, start),
             width,
             events: vec![],
+            failed_roots: vec![],
             detailed,
             collect_events,
             trace: None,
             decisions: BTreeMap::new(),
             grouped: BTreeMap::new(),
-            last_tick: None,
+            last_time: None,
         })
+    }
+    pub fn boundary(&self) -> u64 {
+        self.begin_at_ps
+            .filter(|&t| t > self.bucket.start)
+            .unwrap_or_else(|| self.bucket.start.saturating_add(self.width))
+    }
+    pub fn close_bucket(&mut self, end: u64) {
+        let b = &mut self.bucket;
+        b.end = end;
+        b.live.finish(b.start, end);
+        for r in &mut b.replicas {
+            for g in [
+                &mut r.busy,
+                &mut r.workers,
+                &mut r.queued,
+                &mut r.open,
+                &mut r.available,
+            ] {
+                g.finish(b.start, end)
+            }
+            for p in &mut r.pools {
+                for g in [&mut p.open, &mut p.busy, &mut p.idle, &mut p.waiting] {
+                    g.finish(b.start, end)
+                }
+            }
+        }
     }
     pub fn rotate(&mut self, m: &Model) -> Bucket {
         let next = Bucket::new(m, self.bucket.end);
@@ -305,9 +378,14 @@ impl Observer {
         t: u64,
         route: usize,
         kind: &'static str,
-        id: u64,
-        root: u64,
+        identity: Identity,
     ) {
+        let Identity {
+            operation: id,
+            root,
+            key: _,
+            logical_root,
+        } = identity;
         if !self.collect_events || self.events.len() > 200_000 {
             return;
         }
@@ -319,9 +397,9 @@ impl Observer {
             return;
         }
         if !self.detailed {
-            if self.last_tick != Some(t) {
+            if self.last_time != Some(t) {
                 self.grouped.clear();
-                self.last_tick = Some(t);
+                self.last_time = Some(t);
             }
             if let Some(idx) = self.grouped.get(&(route, kind)) {
                 self.events[*idx].count += 1;
@@ -330,7 +408,9 @@ impl Observer {
             self.grouped.insert((route, kind), self.events.len());
         }
         self.events.push(Event {
-            tick_ms: t,
+            logical_root: format!("{logical_root:016x}"),
+            logical_operation: identity.logical_operation(),
+            tick_ps: t,
             kind: kind.into(),
             target: m.routes[route].name.clone(),
             count: 1,

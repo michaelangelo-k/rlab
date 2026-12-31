@@ -1,25 +1,42 @@
 actors:
-  - type: service
-    name: checkout
-    workers: 1500
-    routes:
-      - {endpoint_name: submit, protocol: http1, local_work_ms: 2}
-    connections:
-      - target: pricing
-        protocol: http1
-        timeout_ms: 80
-        pool: {size: 800}
-      - target: payments
-        protocol: http1
-        timeout_ms: 80
-        pool: {size: 1200}
-  - type: service
-    name: pricing
-    workers: 800
-    routes:
-      - {endpoint_name: quote, protocol: http1, local_work_ms: 20}
-  - type: service
-    name: payments
-    workers: 1200
-    routes:
-      - {endpoint_name: authorize, protocol: http1, local_work_ms: 60}
+- id: checkout
+  name: checkout
+  workers: 2000
+  routes:
+  - id: submit
+    endpoint_name: submit
+    protocol: http1
+    latency_ms:
+      p0: 80
+      p100: 80
+  connections:
+  - target: pricing
+    protocol: http1
+    timeout_ms: 80
+    pool:
+      size: 1600
+  - target: payments
+    protocol: http1
+    timeout_ms: 80
+    pool:
+      size: 1600
+- id: pricing
+  name: pricing
+  workers: 1600
+  routes:
+  - id: quote
+    endpoint_name: quote
+    protocol: http1
+    latency_ms:
+      p0: 20
+      p100: 20
+- id: payments
+  name: payments
+  workers: 1600
+  routes:
+  - id: authorize
+    endpoint_name: authorize
+    protocol: http1
+    latency_ms:
+      p0: 60
+      p100: 60

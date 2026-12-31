@@ -1,97 +1,307 @@
 invariants:
-  - name: feed_page_p99
-    target: feed.page
-    metric: latency
-    window: 7s
-    percentile: 99
-    max: 100ms
-    min_samples: 1000
-  - name: feed_page_availability
-    target: feed.page
-    metric: success_rate
-    window: 7s
-    min: 99.9%
-  - { name: ranker_score_p99, target: ranker.score,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_00_candidates_p99, target: shard_00.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_01_candidates_p99, target: shard_01.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_02_candidates_p99, target: shard_02.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_03_candidates_p99, target: shard_03.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_04_candidates_p99, target: shard_04.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_05_candidates_p99, target: shard_05.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_06_candidates_p99, target: shard_06.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_07_candidates_p99, target: shard_07.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_08_candidates_p99, target: shard_08.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_09_candidates_p99, target: shard_09.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_10_candidates_p99, target: shard_10.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_11_candidates_p99, target: shard_11.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_12_candidates_p99, target: shard_12.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_13_candidates_p99, target: shard_13.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_14_candidates_p99, target: shard_14.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_15_candidates_p99, target: shard_15.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_16_candidates_p99, target: shard_16.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_17_candidates_p99, target: shard_17.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_18_candidates_p99, target: shard_18.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_19_candidates_p99, target: shard_19.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_20_candidates_p99, target: shard_20.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_21_candidates_p99, target: shard_21.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_22_candidates_p99, target: shard_22.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_23_candidates_p99, target: shard_23.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_24_candidates_p99, target: shard_24.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_25_candidates_p99, target: shard_25.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_26_candidates_p99, target: shard_26.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_27_candidates_p99, target: shard_27.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_28_candidates_p99, target: shard_28.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_29_candidates_p99, target: shard_29.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_30_candidates_p99, target: shard_30.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: shard_31_candidates_p99, target: shard_31.candidates,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: profiles_get_p99, target: profiles.get,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: preferences_read_p99, target: preferences.read,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: privacy_check_p99, target: privacy.check,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: locale_select_p99, target: locale.select,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: media_thumbnail_p99, target: media.thumbnail,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: badges_resolve_p99, target: badges.resolve,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: links_embed_p99, target: links.embed,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: translations_fill_p99, target: translations.fill,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
-  - { name: authors_describe_p99, target: authors.describe,
-      metric: latency, window: 7s, percentile: 99, max: 25ms, min_samples: 1000 }
+- name: feed_page_p99
+  target: feed.page
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 100ms
+  min_samples: 1000
+- name: feed_page_availability
+  target: feed.page
+  metric: success_rate
+  window: 7s
+  min: 99.9%
+- name: ranker_score_p99
+  target: ranker.score
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_00_candidates_p99
+  target: shard_00.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_01_candidates_p99
+  target: shard_01.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_02_candidates_p99
+  target: shard_02.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_03_candidates_p99
+  target: shard_03.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_04_candidates_p99
+  target: shard_04.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_05_candidates_p99
+  target: shard_05.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_06_candidates_p99
+  target: shard_06.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_07_candidates_p99
+  target: shard_07.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_08_candidates_p99
+  target: shard_08.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_09_candidates_p99
+  target: shard_09.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_10_candidates_p99
+  target: shard_10.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_11_candidates_p99
+  target: shard_11.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_12_candidates_p99
+  target: shard_12.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_13_candidates_p99
+  target: shard_13.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_14_candidates_p99
+  target: shard_14.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_15_candidates_p99
+  target: shard_15.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_16_candidates_p99
+  target: shard_16.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_17_candidates_p99
+  target: shard_17.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_18_candidates_p99
+  target: shard_18.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_19_candidates_p99
+  target: shard_19.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_20_candidates_p99
+  target: shard_20.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_21_candidates_p99
+  target: shard_21.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_22_candidates_p99
+  target: shard_22.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_23_candidates_p99
+  target: shard_23.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_24_candidates_p99
+  target: shard_24.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_25_candidates_p99
+  target: shard_25.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_26_candidates_p99
+  target: shard_26.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_27_candidates_p99
+  target: shard_27.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_28_candidates_p99
+  target: shard_28.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_29_candidates_p99
+  target: shard_29.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_30_candidates_p99
+  target: shard_30.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: shard_31_candidates_p99
+  target: shard_31.candidates
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: profiles_get_p99
+  target: profiles.get
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: preferences_read_p99
+  target: preferences.read
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: privacy_check_p99
+  target: privacy.check
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: locale_select_p99
+  target: locale.select
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: media_thumbnail_p99
+  target: media.thumbnail
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: badges_resolve_p99
+  target: badges.resolve
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: links_embed_p99
+  target: links.embed
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: translations_fill_p99
+  target: translations.fill
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000
+- name: authors_describe_p99
+  target: authors.describe
+  metric: latency
+  window: 7s
+  percentile: 99
+  max: 25ms
+  min_samples: 1000

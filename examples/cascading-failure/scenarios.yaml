@@ -1,178 +1,329 @@
 scenarios:
-  - name: rollout
-    duration: 5s
-    seed: 42
-    workload:
-      - {journey: open, rps: 15000, deadline_ms: 130}
-      - {journey: send, rps: 4000, deadline_ms: 180}
-      - {journey: lookup, rps: 500, deadline_ms: 180}
-      - {journey: inbox, rps: 500, deadline_ms: 180}
-      - {journey: download, rps: 500, deadline_ms: 180}
-      - {journey: meeting, rps: 500, deadline_ms: 180}
-      - {journey: links, rps: 500, deadline_ms: 180}
-      - {journey: access, rps: 500, deadline_ms: 180}
-      - {journey: upload, rps: 500, deadline_ms: 180}
-      - {journey: billing, rps: 500, deadline_ms: 180}
-      - {journey: workspace, rps: 500, deadline_ms: 180}
-      - {journey: prefs, rps: 500, deadline_ms: 180}
-      - {journey: events, rps: 1000, deadline_ms: 180}
-      - {journey: boards, rps: 1000, deadline_ms: 180}
-      - {journey: apps, rps: 1000, deadline_ms: 180}
-    journeys:
-      - entry: sync.open
-        alias: open
-        calls:
-          - target: directory.members
-          - target: channels.recent
-          - target: threads.unread
-          - target: presence.online
-          - target: workspaces.info
-          - target: preferences.read
-      - entry: messages.post
-        alias: send
-        calls:
-          - target: directory.can_post
-          - target: content.sanitize
-          - target: quotas.allow
-          - target: dedupe.check
-          - target: retention.policy
-          - target: links.scan
-      - entry: directory.can_post
-        calls:
-          - target: permissions.check
-      - entry: directory.profile
-        calls:
-          - target: identity.read
-      - entry: search.query
-        alias: lookup
-        calls:
-          - target: directory.profile
-          - target: lexicon.expand
-          - target: index.match
-          - target: snippets.extract
-          - target: relevance.score
-          - target: highlights.render
-          - target: suggestions.complete
-      - entry: notifications.list
-        alias: inbox
-        calls:
-          - target: directory.profile
-          - target: unread.count
-          - target: mentions.list
-          - target: reactions.list
-          - target: device.status
-          - target: reminders.fetch
-          - target: filters.list
-      - entry: files.get
-        alias: download
-        calls:
-          - target: directory.profile
-          - target: ownership.check
-          - target: antivirus.result
-          - target: metadata.get
-          - target: attachments.get
-          - target: signing.url
-          - target: storage.locate
-      - entry: calls.join
-        alias: meeting
-        calls:
-          - target: directory.profile
-          - target: rooms.details
-          - target: regions.nearest
-          - target: microphone.policy
-          - target: participants.list
-          - target: lobby.admit
-          - target: conferencing.token
-      - entry: previews.get
-        alias: links
-        calls:
-          - target: directory.profile
-          - target: fetcher.fetch
-          - target: cards.render
-          - target: thumbnails.load
-          - target: reputation.score
-          - target: trust.check
-          - target: bookmarks.lookup
-      - entry: sessions.login
-        alias: access
-        calls:
-          - target: directory.profile
-          - target: tokens.verify
-          - target: users.preferences
-          - target: compliance.check
-          - target: challenges.status
-          - target: geofence.check
-          - target: names.resolve
-      - entry: media.create
-        alias: upload
-        calls:
-          - target: directory.profile
-          - target: limits.upload
-          - target: scanner.submit
-          - target: buckets.select
-          - target: signatures.create
-          - target: folders.ensure
-          - target: versions.next
-      - entry: plans.status
-        alias: billing
-        calls:
-          - target: directory.profile
-          - target: invoices.list
-          - target: licenses.count
-          - target: trials.active
-          - target: planscatalog.get
-          - target: entitlements.resolve
-          - target: credits.balance
-      - entry: teams.view
-        alias: workspace
-        calls:
-          - target: directory.profile
-          - target: memberships.list
-          - target: invites.list
-          - target: groups.list
-          - target: guests.count
-          - target: owners.list
-          - target: aliases.lookup
-      - entry: settings.page
-        alias: prefs
-        calls:
-          - target: directory.profile
-          - target: themes.load
-          - target: languages.list
-          - target: announcements.list
-          - target: shortcuts.read
-          - target: privacy.read
-          - target: integrations.list
-      - entry: activity.timeline
-        alias: events
-        calls:
-          - target: directory.profile
-          - target: edits.list
-          - target: uploads.list
-          - target: events.recent
-          - target: mentions.list
-          - target: summaries.load
-          - target: priorities.sort
-      - entry: canvas.read
-        alias: boards
-        calls:
-          - target: directory.profile
-          - target: blocks.fetch
-          - target: comments.list
-          - target: history.recent
-          - target: collaborators.list
-          - target: cursors.list
-          - target: drafts.read
-      - entry: marketplace.list
-        alias: apps
-        calls:
-          - target: directory.profile
-          - target: apps.installed
-          - target: manifests.list
-          - target: categories.rank
-          - target: icons.get
-          - target: reviews.latest
-          - target: updates.list
-    # Multiply local work. Neither permissions nor identity slows down.
-    events:
-      - {at: 1s, duration: 2s, target: directory, latency_multiplier: 15}
+- name: rollout
+  duration: 5s
+  workload:
+  - id: w0001
+    journey: open
+    rps: 15000
+    timeout_ms: 130
+  - id: w0002
+    journey: send
+    rps: 4000
+    timeout_ms: 180
+  - id: w0003
+    journey: lookup
+    rps: 500
+    timeout_ms: 180
+  - id: w0004
+    journey: inbox
+    rps: 500
+    timeout_ms: 180
+  - id: w0005
+    journey: download
+    rps: 500
+    timeout_ms: 180
+  - id: w0006
+    journey: meeting
+    rps: 500
+    timeout_ms: 180
+  - id: w0007
+    journey: links
+    rps: 500
+    timeout_ms: 180
+  - id: w0008
+    journey: access
+    rps: 500
+    timeout_ms: 180
+  - id: w0009
+    journey: upload
+    rps: 500
+    timeout_ms: 180
+  - id: w0010
+    journey: billing
+    rps: 500
+    timeout_ms: 180
+  - id: w0011
+    journey: workspace
+    rps: 500
+    timeout_ms: 180
+  - id: w0012
+    journey: prefs
+    rps: 500
+    timeout_ms: 180
+  - id: w0013
+    journey: events
+    rps: 1000
+    timeout_ms: 180
+  - id: w0014
+    journey: boards
+    rps: 1000
+    timeout_ms: 180
+  - id: w0015
+    journey: apps
+    rps: 1000
+    timeout_ms: 180
+  journeys:
+  - entry: sync.open
+    alias: open
+    calls:
+    - id: c0001
+      target: directory.members
+    - id: c0002
+      target: channels.recent
+    - id: c0003
+      target: threads.unread
+    - id: c0004
+      target: presence.online
+    - id: c0005
+      target: workspaces.info
+    - id: c0006
+      target: preferences.read
+  - entry: messages.post
+    alias: send
+    calls:
+    - id: c0001
+      target: directory.can_post
+    - id: c0002
+      target: content.sanitize
+    - id: c0003
+      target: quotas.allow
+    - id: c0004
+      target: dedupe.check
+    - id: c0005
+      target: retention.policy
+    - id: c0006
+      target: links.scan
+  - entry: directory.can_post
+    calls:
+    - id: c0001
+      target: permissions.check
+  - entry: directory.profile
+    calls:
+    - id: c0001
+      target: identity.read
+  - entry: search.query
+    alias: lookup
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: lexicon.expand
+    - id: c0003
+      target: index.match
+    - id: c0004
+      target: snippets.extract
+    - id: c0005
+      target: relevance.score
+    - id: c0006
+      target: highlights.render
+    - id: c0007
+      target: suggestions.complete
+  - entry: notifications.list
+    alias: inbox
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: unread.count
+    - id: c0003
+      target: mentions.list
+    - id: c0004
+      target: reactions.list
+    - id: c0005
+      target: device.status
+    - id: c0006
+      target: reminders.fetch
+    - id: c0007
+      target: filters.list
+  - entry: files.get
+    alias: download
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: ownership.check
+    - id: c0003
+      target: antivirus.result
+    - id: c0004
+      target: metadata.get
+    - id: c0005
+      target: attachments.get
+    - id: c0006
+      target: signing.url
+    - id: c0007
+      target: storage.locate
+  - entry: calls.join
+    alias: meeting
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: rooms.details
+    - id: c0003
+      target: regions.nearest
+    - id: c0004
+      target: microphone.policy
+    - id: c0005
+      target: participants.list
+    - id: c0006
+      target: lobby.admit
+    - id: c0007
+      target: conferencing.token
+  - entry: previews.get
+    alias: links
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: fetcher.fetch
+    - id: c0003
+      target: cards.render
+    - id: c0004
+      target: thumbnails.load
+    - id: c0005
+      target: reputation.score
+    - id: c0006
+      target: trust.check
+    - id: c0007
+      target: bookmarks.lookup
+  - entry: sessions.login
+    alias: access
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: tokens.verify
+    - id: c0003
+      target: users.preferences
+    - id: c0004
+      target: compliance.check
+    - id: c0005
+      target: challenges.status
+    - id: c0006
+      target: geofence.check
+    - id: c0007
+      target: names.resolve
+  - entry: media.create
+    alias: upload
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: limits.upload
+    - id: c0003
+      target: scanner.submit
+    - id: c0004
+      target: buckets.select
+    - id: c0005
+      target: signatures.create
+    - id: c0006
+      target: folders.ensure
+    - id: c0007
+      target: versions.next
+  - entry: plans.status
+    alias: billing
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: invoices.list
+    - id: c0003
+      target: licenses.count
+    - id: c0004
+      target: trials.active
+    - id: c0005
+      target: planscatalog.get
+    - id: c0006
+      target: entitlements.resolve
+    - id: c0007
+      target: credits.balance
+  - entry: teams.view
+    alias: workspace
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: memberships.list
+    - id: c0003
+      target: invites.list
+    - id: c0004
+      target: groups.list
+    - id: c0005
+      target: guests.count
+    - id: c0006
+      target: owners.list
+    - id: c0007
+      target: aliases.lookup
+  - entry: settings.page
+    alias: prefs
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: themes.load
+    - id: c0003
+      target: languages.list
+    - id: c0004
+      target: announcements.list
+    - id: c0005
+      target: shortcuts.read
+    - id: c0006
+      target: privacy.read
+    - id: c0007
+      target: integrations.list
+  - entry: activity.timeline
+    alias: events
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: edits.list
+    - id: c0003
+      target: uploads.list
+    - id: c0004
+      target: events.recent
+    - id: c0005
+      target: mentions.list
+    - id: c0006
+      target: summaries.load
+    - id: c0007
+      target: priorities.sort
+  - entry: canvas.read
+    alias: boards
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: blocks.fetch
+    - id: c0003
+      target: comments.list
+    - id: c0004
+      target: history.recent
+    - id: c0005
+      target: collaborators.list
+    - id: c0006
+      target: cursors.list
+    - id: c0007
+      target: drafts.read
+  - entry: marketplace.list
+    alias: apps
+    calls:
+    - id: c0001
+      target: directory.profile
+    - id: c0002
+      target: apps.installed
+    - id: c0003
+      target: manifests.list
+    - id: c0004
+      target: categories.rank
+    - id: c0005
+      target: icons.get
+    - id: c0006
+      target: reviews.latest
+    - id: c0007
+      target: updates.list
+  events:
+  - at: 1s
+    duration: 2s
+    target: directory
+    latency_multiplier: 15

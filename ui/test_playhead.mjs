@@ -73,3 +73,26 @@ test("compare isolated parallel call trees only when structure actually matches"
   assert.equal(alignTrees(nodes, links.slice(1)), false);
   assert.equal(alignTrees(nodes, [...links, { source: "0a", target: "1b" }]), false);
 });
+
+test("pool readings keep each protocol's grants and limit as the map combines traffic", () => {
+  const edges = ["http1", "postgres_simple"].map((protocol, i) => ({
+    source: "api",
+    target: "mix",
+    protocol,
+    limit: 5 + i,
+    grants: [10],
+    busy: [2],
+    waiting: [0],
+    full: [0],
+    touch: [0],
+  }));
+  const motion = indexMotion({ edges, rows: [] });
+  assert.equal([...motion.links.values()][0].grants[0], 20);
+  assert.deepEqual(
+    [...motion.pools.values()].map((p) => [p.grants[0], p.busy[0], p.limit]),
+    [
+      [10, 2, 5],
+      [10, 2, 6],
+    ],
+  );
+});
